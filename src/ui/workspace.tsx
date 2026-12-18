@@ -93,6 +93,7 @@ import { needsAuth } from './feed'
 import { matchesTerms, searchTerms, type WorkspaceFilter } from './filters'
 import { statusNames, WorkspaceFilters, type Facets } from './workspaceFilter'
 import { BotFace, resolveEntryBot, useRefresh } from './home'
+import { ThreadQuickActionsSheet } from './conversationSheets'
 import { useAgentCatalog, useOptimisticHosts, useStabilizedConnections } from './useLocalStability'
 
 export const ThreadRow = memo(function ThreadRow({
@@ -115,7 +116,8 @@ export const ThreadRow = memo(function ThreadRow({
   reveal?: boolean
 }) {
   const { open, selection } = useFlow()
-  const { t, c, reduceMotion } = useKit()
+  const { t, c, reduceMotion, feedback } = useKit()
+  const [actionsOpen, setActionsOpen] = useState(false)
   const title = x.title || t('新对话', 'New conversation')
   const pending = pendingByConversation(h.pending).get(x.id)
   const preview = threadPreview(x, pending, query)
@@ -141,6 +143,11 @@ export const ThreadRow = memo(function ThreadRow({
     () => open({ name: 'chat', hostId: h.key, conversationId: x.id }),
     [open, h.key, x.id],
   )
+  const handleLongPress = useCallback(() => {
+    if (h.status !== 'online' || !h.writable) return
+    feedback('select')
+    setActionsOpen(true)
+  }, [h.status, h.writable, feedback])
   const rowContent = (
     <View style={{ paddingStart: indent ? 34 : 0 }}>
       {indent && (
@@ -214,7 +221,11 @@ export const ThreadRow = memo(function ThreadRow({
         }
         onIntent={handleIntent}
         onPress={handlePress}
+        onLongPress={h.status === 'online' && h.writable ? handleLongPress : undefined}
       />
+      {actionsOpen && (
+        <ThreadQuickActionsSheet host={h} thread={x} onClose={() => setActionsOpen(false)} />
+      )}
     </View>
   )
   return reveal ? (

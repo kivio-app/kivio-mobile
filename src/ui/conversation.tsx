@@ -29,6 +29,7 @@ import { FocusablePressable as Pressable } from './gestures'
 import { useFocusEffect, useIsFocused } from '@react-navigation/native'
 import * as Clipboard from 'expo-clipboard'
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
@@ -44,17 +45,22 @@ import {
   Files,
   Folder,
   FolderGit2,
+  GitFork,
   Globe,
   Info,
   ListPlus,
   MessageCircle,
   MessageSquareQuote,
   Pencil,
+  Pin,
+  PinOff,
   RefreshCw,
   RotateCcw,
   ScanText,
+  Sparkles,
   Square,
   Terminal,
+  Trash2,
   X,
   Zap,
   type LucideIcon,
@@ -133,6 +139,24 @@ import { Reply, ReplyFileHandlerContext, ReplyImageContext } from './reply'
 import { FilePreviewSheet } from './filePreviewSheet'
 import { ArtifactStrip, AttachmentImageTile, InlineHtmlRenderCard, isImageName } from './richMedia'
 import { CompactionDivider, ContextUsageCard, RuntimePickerSheet, WorkProgressStrip } from './conversationWorkState'
+import { ChatEmptyCanvas, JumpToLatestOverlay, MissedAnchorBanner, QueuedFollowUpBar } from './conversationChrome'
+import {
+  CopyFeedbackButton,
+  DeliverableDiffCard,
+  InlineDeliveryIssue,
+  SubagentNoticeRow,
+  TurnFold,
+  subagentCardStyles,
+  subagentStatusVisual,
+} from './conversationBlocks'
+import {
+  FollowUpQueueSheet,
+  ForkConversationSheet,
+  MessageActionsSheet,
+  MessageSelectQuoteSheet,
+  RenameConversationSheet,
+  WorkspaceTools,
+} from './conversationSheets'
 import type { FileLink } from './markdown'
 import { Question } from './interaction'
 import {
@@ -211,729 +235,6 @@ function useDelayedFlag(active: boolean, delayMs: number): boolean {
   return active && shown
 }
 
-const InlineDeliveryIssue = memo(function InlineDeliveryIssue({
-  hostKey,
-  writable,
-  issue,
-}: {
-  hostKey: string
-  writable: boolean
-  issue: MessageDeliveryIssue
-}) {
-  const { c, t, feedback } = useKit()
-  const { busy, run } = useAction()
-  const restoreToComposer = () =>
-    run(async () => {
-      const preHost = routesOf(mobile.snapshot()).find((x) => x.key === hostKey)
-      if (preHost) await flushLiveDraft(preHost, issue.delivery.conversationId)
-      await mobile.cancel(hostKey, issue.delivery.id, true)
-      const latestHost = routesOf(mobile.snapshot()).find((x) => x.key === hostKey)
-      if (latestHost) {
-        const cid = issue.delivery.conversationId
-        replaceLiveDraft(latestHost, cid, latestHost.drafts[cid] || '', true)
-      }
-    })
-  if (issue.kind === 'queued') {
-    return (
-      <View style={[styles.row, { alignSelf: 'flex-end', gap: 8, paddingTop: 4, minHeight: 24 }]}>
-        <Txt kind="meta" style={{ fontSize: 11.5, color: c.muted }}>
-          {t('等待连接后自动发送', 'Will send when connected')}
-        </Txt>
-        {writable && (
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy}
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            onPress={() => {
-              feedback('select')
-              restoreToComposer()
-            }}
-            style={({ pressed }) => ({ opacity: busy ? 0.45 : pressed ? 0.65 : 1 })}
-          >
-            <Txt kind="meta" style={{ fontSize: 11.5, fontWeight: '600', color: c.accent }}>
-              {t('撤回', 'Undo')}
-            </Txt>
-          </Pressable>
-        )}
-      </View>
-    )
-  }
-  return (
-    <View style={[styles.row, { alignSelf: 'flex-end', flexWrap: 'wrap', gap: 10, paddingTop: 4, minHeight: 24 }]}>
-      <Txt kind="meta" style={{ fontSize: 11.5, fontWeight: '500', color: c.danger }}>
-        {t('未送达', 'Not delivered')}
-      </Txt>
-      {writable && (
-        <>
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy}
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            onPress={() => {
-              feedback('select')
-              restoreToComposer()
-            }}
-            style={({ pressed }) => ({ opacity: busy ? 0.45 : pressed ? 0.65 : 1 })}
-          >
-            <Txt kind="meta" style={{ fontSize: 11.5, fontWeight: '600', color: c.accent }}>
-              {t('移回输入框', 'Edit in input')}
-            </Txt>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy}
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            onPress={() => {
-              feedback('select')
-              run(() => mobile.cancel(hostKey, issue.delivery.id, false))
-            }}
-            style={({ pressed }) => ({ opacity: busy ? 0.45 : pressed ? 0.65 : 1 })}
-          >
-            <Txt kind="meta" style={{ fontSize: 11.5, color: c.muted }}>
-              {t('移除', 'Dismiss')}
-            </Txt>
-          </Pressable>
-        </>
-      )}
-    </View>
-  )
-})
-
-// T3 Turn-Fold style compact expandable pill row with elastic press & smooth chevron rotation.
-const TurnFold = memo(function TurnFold({
-  icon: Icon,
-  title,
-  expanded,
-  toggle,
-  warning,
-}: {
-  icon: LucideIcon
-  title: string
-  expanded: boolean
-  toggle: () => void
-  warning?: boolean
-}) {
-  const { c, feedback, reduceMotion } = useKit()
-  const chevronStyle = useRotation(expanded, reduceMotion, '0deg', '90deg')
-  const springPress = useScalePress(reduceMotion, 0.968)
-  const press = usePress(() => {
-    feedback('select')
-    toggle()
-  })
-  return (
-    <Animated.View style={{ alignSelf: 'flex-start', maxWidth: '100%', transform: [{ scale: springPress.scale }] }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded }}
-        hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
-        {...press}
-        onPressIn={() => {
-          press.onPressIn?.()
-          springPress.onPressIn()
-        }}
-        onPressOut={springPress.onPressOut}
-        style={({ pressed }) => [
-          styles.row,
-          {
-            minHeight: 28,
-            maxWidth: '100%',
-            paddingHorizontal: 4,
-            paddingVertical: 3,
-            marginHorizontal: -4,
-            borderRadius: 6,
-            backgroundColor: pressed ? c.surface : 'transparent',
-            gap: 6,
-          },
-        ]}
-      >
-        <Icon size={13.5} strokeWidth={1.75} color={warning ? c.danger : c.muted} />
-        <Txt
-          kind="meta"
-          numberOfLines={1}
-          style={{
-            color: warning ? c.danger : c.muted,
-            fontSize: 13.5,
-            lineHeight: 19,
-            fontWeight: '500',
-            flexShrink: 1,
-          }}
-        >
-          {title}
-        </Txt>
-        <Animated.View style={chevronStyle}>
-          <ChevronRight size={13.5} strokeWidth={2} color={c.muted} />
-        </Animated.View>
-      </Pressable>
-    </Animated.View>
-  )
-})
-
-const DeliverableDiffCard = memo(function DeliverableDiffCard({ onPress }: { onPress: () => void }) {
-  const { c, t, feedback, reduceMotion } = useKit()
-  const springPress = useScalePress(reduceMotion, 0.975)
-  const press = usePress(() => {
-    feedback('select')
-    onPress()
-  })
-  return (
-    <Animated.View style={{ transform: [{ scale: springPress.scale }] }}>
-      <Pressable
-        {...press}
-        onPressIn={() => {
-          press.onPressIn?.()
-          springPress.onPressIn()
-        }}
-        onPressOut={springPress.onPressOut}
-        accessibilityRole="button"
-        accessibilityLabel={t('查看本轮代码改动', 'View changes for this turn')}
-        style={({ pressed }) => [
-          styles.row,
-          {
-            gap: 10,
-            padding: 10,
-            borderRadius: 14,
-            borderCurve: 'continuous',
-            backgroundColor: pressed ? c.surface : c.card,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: c.border,
-          },
-        ]}
-      >
-        <View
-          style={[
-            styles.centered,
-            {
-              width: 32,
-              height: 32,
-              borderRadius: 8,
-              borderCurve: 'continuous',
-              backgroundColor: c.surface,
-            },
-          ]}
-        >
-          <FileDiff size={16} strokeWidth={1.75} color={c.secondary} />
-        </View>
-        <View style={{ flex: 1, gap: 1 }}>
-          <Txt kind="label" style={{ fontSize: 13.5, lineHeight: 18 }}>
-            {t('查看本轮改动', 'View turn changes')}
-          </Txt>
-          <Txt kind="meta" style={{ fontSize: 11.5, lineHeight: 15 }}>
-            {t('打开代码差异对比视图', 'Open code diff viewer')}
-          </Txt>
-        </View>
-        <ChevronRight size={15} strokeWidth={1.75} color={c.muted} />
-      </Pressable>
-    </Animated.View>
-  )
-})
-
-const CopyFeedbackButton = memo(function CopyFeedbackButton({ text, label }: { text: string; label: string }) {
-  const { c, t, feedback, notice } = useKit()
-  const [copied, setCopied] = useState(false)
-  useEffect(() => {
-    if (!copied) return
-    const timer = setTimeout(() => setCopied(false), 1600)
-    return () => clearTimeout(timer)
-  }, [copied])
-  const handleCopy = useCallback(() => {
-    Clipboard.setStringAsync(text)
-      .then(() => {
-        setCopied(true)
-        feedback('confirm')
-        notice(t('已复制', 'Copied'))
-      })
-      .catch(() => notice(t('复制失败', 'Could not copy')))
-  }, [text, feedback, notice, t])
-  return (
-    <IconButton
-      icon={copied ? Check : Copy}
-      size={14}
-      compact
-      color={copied ? c.success : c.muted}
-      label={label}
-      onPress={handleCopy}
-    />
-  )
-})
-
-function subagentStatusVisual(
-  status: SubagentTaskStatus,
-  c: ReturnType<typeof useKit>['c'],
-  dark: boolean,
-  waitingForInput = false,
-) {
-  if (waitingForInput) {
-    return {
-      color: c.warning,
-      badgeBg: dark ? 'rgba(251, 191, 36, 0.16)' : 'rgba(217, 119, 6, 0.11)',
-      iconBg: dark ? 'rgba(251, 191, 36, 0.14)' : 'rgba(217, 119, 6, 0.09)',
-      isLive: true,
-      isFailed: false,
-    }
-  }
-  switch (status) {
-    case 'running':
-      return {
-        color: c.sky,
-        badgeBg: c.soft,
-        iconBg: c.soft,
-        isLive: true,
-        isFailed: false,
-      }
-    case 'completed':
-      return {
-        color: c.success,
-        badgeBg: dark ? 'rgba(52, 211, 153, 0.14)' : 'rgba(22, 163, 74, 0.10)',
-        iconBg: dark ? 'rgba(52, 211, 153, 0.12)' : 'rgba(22, 163, 74, 0.08)',
-        isLive: false,
-        isFailed: false,
-      }
-    case 'failed':
-      return {
-        color: c.danger,
-        badgeBg: c.dangerSoft,
-        iconBg: c.dangerSoft,
-        isLive: false,
-        isFailed: true,
-      }
-    default:
-      return {
-        color: c.muted,
-        badgeBg: c.surface,
-        iconBg: c.surface,
-        isLive: false,
-        isFailed: false,
-      }
-  }
-}
-
-const subagentCardStyles = StyleSheet.create({
-  card: {
-    borderRadius: 14,
-    borderCurve: 'continuous',
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: 'hidden',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  iconBox: {
-    width: 26,
-    height: 26,
-    borderRadius: 8,
-    borderCurve: 'continuous',
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-    marginTop: 1,
-  },
-  headerMain: {
-    flex: 1,
-    minWidth: 0,
-    gap: 3,
-  },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  title: {
-    fontSize: 13.5,
-    lineHeight: 18,
-    fontWeight: '600',
-    flexShrink: 1,
-  },
-  badge: {
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    borderRadius: 999,
-    borderCurve: 'continuous',
-    flexShrink: 0,
-  },
-  badgeText: {
-    fontSize: 11,
-    lineHeight: 14,
-    fontWeight: '600',
-  },
-  trailing: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flexShrink: 0,
-    paddingTop: 2,
-  },
-  duration: {
-    fontSize: 11.5,
-    lineHeight: 16,
-    fontVariant: ['tabular-nums'],
-  },
-  preview: {
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  divider: {
-    height: StyleSheet.hairlineWidth,
-    marginHorizontal: 12,
-  },
-  body: {
-    paddingHorizontal: 12,
-    paddingTop: 10,
-    paddingBottom: 10,
-    gap: 8,
-  },
-  errorBox: {
-    borderRadius: 10,
-    borderCurve: 'continuous',
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  footer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingTop: 2,
-  },
-  batchHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingBottom: 2,
-  },
-  statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  cancelPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    minHeight: 26,
-    paddingHorizontal: 8,
-    borderRadius: 999,
-    borderCurve: 'continuous',
-  },
-  openThreadPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    minHeight: 26,
-    paddingHorizontal: 8,
-    borderRadius: 999,
-    borderCurve: 'continuous',
-  },
-})
-
-const SubagentResultCard = memo(function SubagentResultCard({ result }: { result: ParsedTaskResult }) {
-  const { c, dark, t, zh, feedback, reduceMotion } = useKit()
-  const [open, setOpen] = useState(false)
-  const st = subagentStatusVisual(result.status, c, dark)
-  const displayName = result.label || result.id
-  const showRoleTag = Boolean(
-    result.agent &&
-      result.agent !== 'task' &&
-      result.agent.toLowerCase() !== displayName.toLowerCase(),
-  )
-  const previewSource = result.error || result.abortReason || result.output || result.mergeSummary
-  const previewText = useMemo(
-    () => (previewSource ? stripPreviewMarkdown(previewSource) : ''),
-    [previewSource],
-  )
-  const previewIsError = Boolean((result.error || result.abortReason) && !result.output)
-  const hasDetails = Boolean(
-    result.output || result.error || result.abortReason || result.mergeSummary || result.agentRef,
-  )
-  const copyPayload = result.output || result.error || result.abortReason || result.mergeSummary || ''
-  const refLine = join(
-    result.agentRef,
-    result.jobId && result.jobId !== displayName ? result.jobId : undefined,
-  )
-
-  const chevronStyle = useRotation(open, reduceMotion, '0deg', '90deg')
-  const springPress = useScalePress(reduceMotion, 0.985)
-  const toggle = useCallback(() => {
-    if (!hasDetails) return
-    feedback('select')
-    setOpen((v) => !v)
-  }, [hasDetails, feedback])
-  const press = usePress(toggle)
-
-  return (
-    <Animated.View style={{ transform: [{ scale: springPress.scale }] }}>
-      <View
-        style={[
-          subagentCardStyles.card,
-          {
-            backgroundColor: c.card,
-            borderColor: st.isFailed ? c.dangerSoft : c.border,
-          },
-        ]}
-      >
-        <Pressable
-          accessibilityRole={hasDetails ? 'button' : 'text'}
-          accessibilityState={hasDetails ? { expanded: open } : undefined}
-          disabled={!hasDetails}
-          {...(hasDetails ? press : {})}
-          onPressIn={
-            hasDetails
-              ? () => {
-                  press.onPressIn?.()
-                  springPress.onPressIn()
-                }
-              : undefined
-          }
-          onPressOut={hasDetails ? springPress.onPressOut : undefined}
-          style={({ pressed }) => [
-            subagentCardStyles.header,
-            pressed && hasDetails ? { backgroundColor: c.surface } : undefined,
-          ]}
-        >
-          <View style={[subagentCardStyles.iconBox, { backgroundColor: st.iconBg }]}>
-            {st.isLive ? (
-              <ThinkingOrb size={13} color={st.color} />
-            ) : (
-              <Cpu size={13.5} strokeWidth={1.85} color={st.color} />
-            )}
-          </View>
-          <View style={subagentCardStyles.headerMain}>
-            <View style={subagentCardStyles.titleRow}>
-              <Txt kind="label" numberOfLines={1} style={[subagentCardStyles.title, { color: c.text }]}>
-                {displayName}
-              </Txt>
-              {showRoleTag && (
-                <Txt kind="meta" numberOfLines={1} style={{ fontSize: 11.5, color: c.muted }}>
-                  {result.agent}
-                </Txt>
-              )}
-              <View style={[subagentCardStyles.badge, { backgroundColor: st.badgeBg }]}>
-                <Txt kind="meta" style={[subagentCardStyles.badgeText, { color: st.color }]}>
-                  {formatSubagentStatus(result.status, zh)}
-                </Txt>
-              </View>
-            </View>
-            {!open && !!previewText && (
-              <Txt
-                kind="meta"
-                numberOfLines={2}
-                style={[subagentCardStyles.preview, { color: previewIsError ? c.danger : c.secondary }]}
-              >
-                {previewText}
-              </Txt>
-            )}
-          </View>
-          <View style={subagentCardStyles.trailing}>
-            {!!result.duration && (
-              <Txt kind="meta" style={[subagentCardStyles.duration, { color: c.muted }]}>
-                {result.duration}
-              </Txt>
-            )}
-            {hasDetails && (
-              <Animated.View style={chevronStyle}>
-                <ChevronRight size={14} strokeWidth={2} color={c.muted} />
-              </Animated.View>
-            )}
-          </View>
-        </Pressable>
-        {open && hasDetails && (
-          <RevealMotion animate reduce={reduceMotion} offset={-4} duration={150}>
-            <View style={[subagentCardStyles.divider, { backgroundColor: c.border }]} />
-            <View style={subagentCardStyles.body}>
-              {!!(result.error || result.abortReason) && (
-                <View style={[subagentCardStyles.errorBox, { backgroundColor: c.dangerSoft }]}>
-                  <Txt selectable style={{ fontSize: 13, lineHeight: 19, color: c.danger }}>
-                    {result.error || result.abortReason}
-                  </Txt>
-                </View>
-              )}
-              {!!result.output && <Reply body={result.output} streaming={false} />}
-              {!!result.mergeSummary && (
-                <View style={{ gap: 4 }}>
-                  <Txt kind="meta" style={{ fontSize: 11.5, fontWeight: '600', color: c.muted }}>
-                    {t('合并摘要', 'Merge summary')}
-                  </Txt>
-                  <Reply body={result.mergeSummary} streaming={false} />
-                </View>
-              )}
-              {result.truncated && (
-                <Txt kind="meta" style={{ fontSize: 11.5, color: c.muted }}>
-                  {join(
-                    t('输出已截断', 'Output truncated'),
-                    result.meta?.lines ? t(`${result.meta.lines} 行`, `${result.meta.lines} lines`) : undefined,
-                    result.meta?.size,
-                  )}
-                </Txt>
-              )}
-              {(!!refLine || !!copyPayload) && (
-                <View style={subagentCardStyles.footer}>
-                  <Txt
-                    kind="mono"
-                    numberOfLines={1}
-                    style={{ fontSize: 11, color: c.muted, flexShrink: 1 }}
-                  >
-                    {refLine || ''}
-                  </Txt>
-                  {!!copyPayload && (
-                    <CopyFeedbackButton text={copyPayload} label={t('复制结果', 'Copy result')} />
-                  )}
-                </View>
-              )}
-            </View>
-          </RevealMotion>
-        )}
-      </View>
-    </Animated.View>
-  )
-})
-
-const SubagentNoticeRow = memo(function SubagentNoticeRow({
-  parsed,
-  highlight,
-  gap,
-  timestampDivider,
-  hasTimestamp,
-  animateEntry,
-  fromUser,
-  deliveryIssue,
-  hostId,
-  writable,
-  compaction,
-}: {
-  parsed: ParsedSubagentNotice
-  highlight: boolean
-  gap: number
-  timestampDivider: ReactNode
-  hasTimestamp: boolean
-  animateEntry: boolean
-  fromUser: boolean
-  deliveryIssue?: MessageDeliveryIssue
-  hostId: string
-  writable: boolean
-  compaction?: CompactionMarker
-}) {
-  const { c, t, zh, reduceMotion } = useKit()
-  const [expanded, setExpanded] = useState(false)
-  const toggle = useCallback(() => setExpanded((v) => !v), [])
-
-  if (parsed.kind === 'system_notice' && parsed.variant === 'hidden_context') {
-    return null
-  }
-
-  const rowContainerStyle = {
-    marginHorizontal: highlight ? 8 : 0,
-    paddingHorizontal: highlight ? 8 : 16,
-    paddingTop: hasTimestamp ? 0 : gap,
-    paddingBottom: highlight ? 8 : 0,
-    gap: 8,
-    borderRadius: highlight ? 16 : 0,
-    borderCurve: 'continuous' as const,
-    backgroundColor: highlight ? c.soft : undefined,
-  }
-
-  let content: ReactNode
-  if (parsed.kind === 'task_results') {
-    content = (
-      <View style={{ gap: 8 }}>
-        {parsed.results.length > 1 && (
-          <View style={subagentCardStyles.batchHeader}>
-            <Cpu size={13} strokeWidth={1.85} color={c.muted} />
-            <Txt kind="meta" style={{ fontSize: 12, fontWeight: '500', color: c.muted }}>
-              {zh
-                ? `${parsed.results.length} 个后台任务结果`
-                : `${parsed.results.length} background job results`}
-            </Txt>
-          </View>
-        )}
-        {parsed.results.map((res, idx) => (
-          <SubagentResultCard key={`${res.jobId ?? res.id}-${idx}`} result={res} />
-        ))}
-        {!!parsed.note && (
-          <Txt kind="meta" selectable style={{ color: c.muted, fontSize: 12.5, lineHeight: 18 }}>
-            {parsed.note}
-          </Txt>
-        )}
-      </View>
-    )
-  } else if (parsed.kind === 'irc_message') {
-    const preview = stripPreviewMarkdown(parsed.body)
-    const pillTitle = join(
-      zh ? `来自 ${parsed.from}` : `From ${parsed.from}`,
-      parsed.progress ? t('进度', 'Progress') : undefined,
-      !expanded && preview ? preview : undefined,
-    )
-    content = (
-      <View style={{ gap: 6 }}>
-        <TurnFold icon={MessageCircle} title={pillTitle} expanded={expanded} toggle={toggle} />
-        {expanded && (
-          <RevealMotion animate reduce={reduceMotion} offset={-4} duration={140}>
-            <View
-              style={[
-                subagentCardStyles.card,
-                {
-                  backgroundColor: c.card,
-                  borderColor: c.border,
-                  paddingHorizontal: 12,
-                  paddingVertical: 10,
-                },
-              ]}
-            >
-              <Reply body={parsed.body} streaming={false} />
-            </View>
-          </RevealMotion>
-        )}
-      </View>
-    )
-  } else if (parsed.kind === 'delegation_wake') {
-    const pillTitle = join(t('委派任务已结束', 'Delegated task ended'), parsed.taskId)
-    content = (
-      <View style={{ gap: 6 }}>
-        <TurnFold icon={Zap} title={pillTitle} expanded={expanded} toggle={toggle} />
-        {expanded && (
-          <RevealMotion animate reduce={reduceMotion} offset={-4} duration={135}>
-            <Txt kind="meta" selectable style={{ color: c.muted, fontSize: 12.5, lineHeight: 18 }}>
-              {parsed.body}
-            </Txt>
-          </RevealMotion>
-        )}
-      </View>
-    )
-  } else {
-    const label =
-      parsed.variant === 'reminder' ? t('系统提醒', 'System reminder') : t('系统提示', 'System notice')
-    const preview = stripPreviewMarkdown(parsed.body)
-    const pillTitle = join(label, !expanded && preview ? preview : undefined)
-    content = (
-      <View style={{ gap: 6 }}>
-        <TurnFold icon={Info} title={pillTitle} expanded={expanded} toggle={toggle} />
-        {expanded && (
-          <RevealMotion animate reduce={reduceMotion} offset={-4} duration={135}>
-            <Txt kind="meta" selectable style={{ color: c.secondary, fontSize: 12.5, lineHeight: 18 }}>
-              {parsed.body}
-            </Txt>
-          </RevealMotion>
-        )}
-      </View>
-    )
-  }
-
-  return (
-    <StreamEntryMotion animate={animateEntry} fromUser={fromUser}>
-      {timestampDivider}
-      <View style={rowContainerStyle}>
-        {content}
-        {deliveryIssue && (
-          <InlineDeliveryIssue hostKey={hostId} writable={writable} issue={deliveryIssue} />
-        )}
-      </View>
-      {compaction && <CompactionDivider marker={compaction} />}
-    </StreamEntryMotion>
-  )
-})
 
 const bubbleBase = {
   borderRadius: 20,
@@ -1292,6 +593,7 @@ const MessageRow = memo(function MessageRow({
   animateEntry,
   onOpenTools,
   onOpenFile,
+  onOpenConversation,
   onOpenMemoryAttachment,
   onSendPrompt,
   onQuote,
@@ -1320,6 +622,7 @@ const MessageRow = memo(function MessageRow({
   animateEntry: boolean
   onOpenTools: (initial: 'files' | 'diff', diffId?: string) => void
   onOpenFile: (link: FileLink) => void
+  onOpenConversation?: (conversationId: string) => void
   onOpenMemoryAttachment?: (att: { name: string; content: string }) => void
   onSendPrompt?: (prompt: string) => void
   onQuote?: (content: string) => void
@@ -1569,6 +872,7 @@ const MessageRow = memo(function MessageRow({
             content={displayUserContent}
             selectable={!onOpenActions}
             onOpenFile={stage >= 2 ? onOpenFile : undefined}
+            onOpenConversation={onOpenConversation}
           />
         ) : (
           <FirstTokenHandoff animate={hadWaitingPhaseRef.current}>
@@ -1709,10 +1013,12 @@ const UserMessageBody = memo(function UserMessageBody({
   content,
   selectable = true,
   onOpenFile,
+  onOpenConversation,
 }: {
   content: string
   selectable?: boolean
   onOpenFile?: (link: FileLink) => void
+  onOpenConversation?: (conversationId: string) => void
 }) {
   const { c, dark, feedback } = useKit()
   const segments = useMemo(() => segmentUserMessageTokens(content), [content])
@@ -1726,33 +1032,38 @@ const UserMessageBody = memo(function UserMessageBody({
       {segments.map((seg, idx) => {
         if (seg.kind === 'text') return seg.text
         if (seg.kind === 'mention') {
+          const convId = seg.conversationId
           const filePath = seg.filePath
-          const tappable = !!filePath && !!onOpenFile
+          const onTap =
+            convId && onOpenConversation
+              ? () => {
+                  feedback('select')
+                  onOpenConversation(convId)
+                }
+              : filePath && onOpenFile
+                ? () => {
+                    feedback('select')
+                    const lineMatch = filePath.match(/:(\d+)(?::\d+)?$/)
+                    const hasLine = Boolean(lineMatch && !/^[A-Za-z]:\d+$/.test(filePath))
+                    const cleanPath = hasLine ? filePath.slice(0, lineMatch!.index) : filePath
+                    const line = hasLine ? Number(lineMatch![1]) : undefined
+                    const trimmed = cleanPath.replace(/[\\/]+$/, '')
+                    const displayName = trimmed.slice(trimmed.lastIndexOf('/') + 1) || cleanPath
+                    onOpenFile({
+                      label: displayName,
+                      path: cleanPath,
+                      displayName,
+                      isDir: /[\\/]$/.test(cleanPath),
+                      line: line && Number.isFinite(line) && line > 0 ? line : undefined,
+                      rawTarget: filePath,
+                    })
+                  }
+                : undefined
           return (
             <Txt
               key={idx}
               kind="mono"
-              onPress={
-                tappable
-                  ? () => {
-                      feedback('select')
-                      const lineMatch = filePath.match(/:(\d+)(?::\d+)?$/)
-                      const hasLine = Boolean(lineMatch && !/^[A-Za-z]:\d+$/.test(filePath))
-                      const cleanPath = hasLine ? filePath.slice(0, lineMatch!.index) : filePath
-                      const line = hasLine ? Number(lineMatch![1]) : undefined
-                      const trimmed = cleanPath.replace(/[\\/]+$/, '')
-                      const displayName = trimmed.slice(trimmed.lastIndexOf('/') + 1) || cleanPath
-                      onOpenFile({
-                        label: displayName,
-                        path: cleanPath,
-                        displayName,
-                        isDir: /[\\/]$/.test(cleanPath),
-                        line: line && Number.isFinite(line) && line > 0 ? line : undefined,
-                        rawTarget: filePath,
-                      })
-                    }
-                  : undefined
-              }
+              onPress={onTap}
               style={{
                 fontSize: 13.5,
                 fontWeight: '600',
@@ -2325,442 +1636,6 @@ function stabilizeCompactions(
   return map
 }
 
-const MissedAnchorBannerInner = memo(function MissedAnchorBannerInner({
-  missed,
-  anchor,
-  onRetry,
-  onHidden,
-}: {
-  missed: boolean
-  anchor?: string
-  onRetry: () => void
-  onHidden: () => void
-}) {
-  const { c, t, feedback, reduceMotion } = useKit()
-  const missedPill = usePresence(missed, reduceMotion)
-  const missedPillSpring = useScalePress(reduceMotion, 0.97)
-  const translateY = useMemo(
-    () =>
-      missedPill.progress.interpolate({
-        inputRange: [0, 1],
-        outputRange: [-8, 0],
-      }),
-    [missedPill.progress],
-  )
-  const scale = useMemo(
-    () =>
-      Animated.multiply(
-        missedPill.progress.interpolate({
-          inputRange: [0, 1],
-          outputRange: [0.96, 1],
-        }),
-        missedPillSpring.scale,
-      ),
-    [missedPill.progress, missedPillSpring.scale],
-  )
-
-  useEffect(() => {
-    if (!missed && !missedPill.mounted) onHidden()
-  }, [missed, missedPill.mounted, onHidden])
-
-  if (!missedPill.mounted) return null
-  const label = anchor
-    ? t('重新定位原消息', 'Locate original message')
-    : t('恢复上次阅读位置', 'Restore reading position')
-  return (
-    <Animated.View
-      pointerEvents={missed ? 'box-none' : 'none'}
-      style={{
-        position: 'absolute',
-        top: 8,
-        left: 0,
-        right: 0,
-        zIndex: 14,
-        alignItems: 'center',
-        opacity: missedPill.progress,
-        transform: [{ translateY }, { scale }],
-      }}
-    >
-      <Pressable
-        accessibilityRole="button"
-        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-        accessibilityLabel={label}
-        onPressIn={missedPillSpring.onPressIn}
-        onPressOut={missedPillSpring.onPressOut}
-        onPress={() => {
-          feedback('select')
-          onRetry()
-        }}
-        style={({ pressed }) => [
-          styles.row,
-          {
-            height: 34,
-            paddingHorizontal: 14,
-            borderRadius: 999,
-            borderCurve: 'continuous',
-            backgroundColor: pressed ? c.hover : c.elevated,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: c.border,
-            boxShadow: `0 2px 10px ${c.shadow}`,
-          },
-        ]}
-      >
-        <Txt kind="meta" style={{ fontSize: 12.5, fontWeight: '600', color: c.accent }}>
-          {label}
-        </Txt>
-      </Pressable>
-    </Animated.View>
-  )
-})
-
-const MissedAnchorBanner = memo(function MissedAnchorBanner({
-  missed,
-  anchor,
-  onRetry,
-}: {
-  missed: boolean
-  anchor?: string
-  onRetry: () => void
-}) {
-  const [active, setActive] = useState(missed)
-  if (missed && !active) setActive(true)
-  const handleHidden = useCallback(() => setActive(false), [])
-  if (!active) return null
-  return <MissedAnchorBannerInner missed={missed} anchor={anchor} onRetry={onRetry} onHidden={handleHidden} />
-})
-
-const JumpToLatestOverlayInner = memo(function JumpToLatestOverlayInner({
-  mark,
-  messages,
-  answeringInput,
-  hasActiveRun,
-  onJumpLatest,
-  onHidden,
-}: {
-  mark?: { id?: string; size: number }
-  messages: Message[]
-  answeringInput: boolean
-  hasActiveRun: boolean
-  onJumpLatest: () => void
-  onHidden: () => void
-}) {
-  const { c, t, feedback, reduceMotion } = useKit()
-  const visible = Boolean(mark && !answeringInput)
-  const presence = usePresence(visible, reduceMotion)
-  const spring = useScalePress(reduceMotion, 0.94)
-
-  useEffect(() => {
-    if (!mark && !presence.mounted) onHidden()
-  }, [mark, presence.mounted, onHidden])
-
-  const added = mark ? messages.findIndex((m) => m.id === mark.id) : 0
-  const grew = Boolean(mark && added === 0 && (messages[0]?.content.length ?? 0) > mark.size)
-  const hasUnread = added > 0 || grew || hasActiveRun
-  const jumpLabel = join(
-    t('回到最新', 'Jump to latest'),
-    added > 0 ? t(added + ' 条新消息', added + ' new') : grew && t('有新内容', 'Updated'),
-  )
-
-  const handlePress = useCallback(() => {
-    feedback('select')
-    onJumpLatest()
-  }, [feedback, onJumpLatest])
-
-  const translateY = useMemo(
-    () => presence.progress.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }),
-    [presence.progress],
-  )
-  const scale = useMemo(
-    () =>
-      Animated.multiply(
-        presence.progress.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }),
-        spring.scale,
-      ),
-    [presence.progress, spring.scale],
-  )
-
-  if (!presence.mounted) return null
-
-  return (
-    <Animated.View
-      pointerEvents={visible ? 'box-none' : 'none'}
-      style={{
-        position: 'absolute',
-        bottom: 10,
-        alignSelf: 'center',
-        zIndex: 12,
-        opacity: presence.progress,
-        transform: [{ translateY }, { scale }],
-      }}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={jumpLabel}
-        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-        onPressIn={spring.onPressIn}
-        onPressOut={spring.onPressOut}
-        onPress={handlePress}
-        style={({ pressed }) => [
-          styles.centered,
-          {
-            width: 36,
-            height: 36,
-            borderRadius: 18,
-            borderCurve: 'continuous',
-            backgroundColor: pressed ? c.hover : c.elevated,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: c.border,
-            boxShadow: `0 2px 10px ${c.shadow}`,
-          },
-        ]}
-      >
-        <ArrowDown size={17} strokeWidth={2.05} color={c.text} />
-        {hasUnread && (
-          <View
-            pointerEvents="none"
-            style={{
-              position: 'absolute',
-              top: 5,
-              right: 5,
-              width: 6,
-              height: 6,
-              borderRadius: 3,
-              backgroundColor: c.accent,
-            }}
-          />
-        )}
-      </Pressable>
-    </Animated.View>
-  )
-})
-
-const JumpToLatestOverlay = memo(function JumpToLatestOverlay({
-  mark,
-  messages,
-  answeringInput,
-  hasActiveRun,
-  onJumpLatest,
-}: {
-  mark?: { id?: string; size: number }
-  messages: Message[]
-  answeringInput: boolean
-  hasActiveRun: boolean
-  onJumpLatest: () => void
-}) {
-  const [active, setActive] = useState(Boolean(mark))
-  if (mark && !active) setActive(true)
-  const handleHidden = useCallback(() => setActive(false), [])
-  if (!active) return null
-  return (
-    <JumpToLatestOverlayInner
-      mark={mark}
-      messages={messages}
-      answeringInput={answeringInput}
-      hasActiveRun={hasActiveRun}
-      onJumpLatest={onJumpLatest}
-      onHidden={handleHidden}
-    />
-  )
-})
-
-const StarterPromptChip = memo(function StarterPromptChip({
-  prompt,
-  onPress,
-}: {
-  prompt: string
-  onPress: (prompt: string) => void
-}) {
-  const { c, reduceMotion } = useKit()
-  const spring = useScalePress(reduceMotion, 0.97)
-  return (
-    <Animated.View style={{ transform: [{ scale: spring.scale }] }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={prompt}
-        onPressIn={spring.onPressIn}
-        onPressOut={spring.onPressOut}
-        onPress={() => onPress(prompt)}
-        style={({ pressed }) => [
-          styles.row,
-          {
-            minHeight: 36,
-            paddingHorizontal: 14,
-            paddingVertical: 8,
-            borderRadius: 999,
-            borderCurve: 'continuous',
-            backgroundColor: pressed ? c.hover : c.card,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: c.border,
-          },
-        ]}
-      >
-        <Txt kind="meta" style={{ fontSize: 13.5, lineHeight: 18, fontWeight: '500', color: c.secondary }}>
-          {prompt}
-        </Txt>
-      </Pressable>
-    </Animated.View>
-  )
-})
-
-const ChatEmptyCanvas = memo(function ChatEmptyCanvas({
-  bot,
-  tintHalo,
-  title,
-  projectName,
-  botSubtitle,
-  runtimeLabel,
-  canSwitchRuntime,
-  archived,
-  extraPad,
-  onOpenRuntime,
-  onSelectPrompt,
-}: {
-  bot?: Bot
-  tintHalo?: string
-  title: string
-  projectName?: string
-  botSubtitle?: string
-  runtimeLabel?: string
-  canSwitchRuntime: boolean
-  archived: boolean
-  extraPad: number
-  onOpenRuntime: () => void
-  onSelectPrompt: (prompt: string) => void
-}) {
-  const { c, dark, t, feedback, reduceMotion } = useKit()
-  const modelSpring = useScalePress(reduceMotion, 0.97, !canSwitchRuntime)
-  const starters = useMemo(
-    () =>
-      bot
-        ? [
-            t('你现在能帮我做什么？', 'What can you help me with?'),
-            t('整理一下当前进展', 'Summarize current progress'),
-            t('列出待处理事项', 'List pending action items'),
-          ]
-        : [
-            t('总结最近的代码改动', 'Summarize recent code changes'),
-            t('梳理当前项目结构', 'Walk through the project structure'),
-            t('帮我排查一个问题', 'Help me debug an issue'),
-          ],
-    [bot, t],
-  )
-  const haloBorder = dark ? 'rgba(255,255,255,0.08)' : 'rgba(28,28,30,0.06)'
-
-  return (
-    <ScrollView
-      style={StyleSheet.absoluteFill}
-      contentContainerStyle={{
-        flexGrow: 1,
-        justifyContent: 'center',
-        alignItems: 'center',
-        paddingHorizontal: 24 + extraPad,
-        paddingTop: 20,
-        paddingBottom: 34,
-        gap: 12,
-      }}
-      showsVerticalScrollIndicator={false}
-      keyboardShouldPersistTaps="handled"
-      keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-    >
-      {bot ? (
-        <View
-          style={[
-            styles.centered,
-            {
-              width: 68,
-              height: 68,
-              borderRadius: 24,
-              borderCurve: 'continuous',
-              backgroundColor: tintHalo ?? c.surface,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: haloBorder,
-              marginBottom: 2,
-            },
-          ]}
-        >
-          <BotFace bot={bot} size={52} />
-        </View>
-      ) : (
-        <View style={{ marginBottom: 2 }}>
-          <ProjectBadge name={projectName || title} size={44} />
-        </View>
-      )}
-      <View style={{ alignItems: 'center', gap: 6, maxWidth: 320 }}>
-        <Txt
-          kind="title"
-          numberOfLines={2}
-          style={{
-            fontSize: bot ? 19 : 18,
-            lineHeight: bot ? 25 : 24,
-            fontWeight: '600',
-            letterSpacing: -0.25,
-            textAlign: 'center',
-          }}
-        >
-          {title}
-        </Txt>
-        {bot ? (
-          !!botSubtitle && (
-            <Txt kind="meta" numberOfLines={1} style={{ fontSize: 13, lineHeight: 18, textAlign: 'center' }}>
-              {botSubtitle}
-            </Txt>
-          )
-        ) : (
-          (!!runtimeLabel || canSwitchRuntime) && (
-            <Animated.View style={{ transform: [{ scale: modelSpring.scale }] }}>
-              <Pressable
-                disabled={!canSwitchRuntime}
-                accessibilityRole={canSwitchRuntime ? 'button' : 'text'}
-                accessibilityLabel={runtimeLabel || t('默认模型', 'Default model')}
-                onPressIn={modelSpring.onPressIn}
-                onPressOut={modelSpring.onPressOut}
-                onPress={() => {
-                  if (!canSwitchRuntime) return
-                  feedback('select')
-                  onOpenRuntime()
-                }}
-                style={({ pressed }) => [
-                  styles.row,
-                  {
-                    gap: 4,
-                    paddingHorizontal: 11,
-                    paddingVertical: 5,
-                    borderRadius: 999,
-                    borderCurve: 'continuous',
-                    backgroundColor: pressed ? c.hover : c.surface,
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: c.border,
-                  },
-                ]}
-              >
-                <Txt kind="meta" numberOfLines={1} style={{ fontSize: 12.5, fontWeight: '500', color: c.secondary }}>
-                  {runtimeLabel || t('默认模型', 'Default model')}
-                </Txt>
-                {canSwitchRuntime && <ChevronDown size={12.5} strokeWidth={2} color={c.muted} />}
-              </Pressable>
-            </Animated.View>
-          )
-        )}
-      </View>
-      {!archived && (
-        <View
-          style={{
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            justifyContent: 'center',
-            gap: 8,
-            maxWidth: 340,
-            marginTop: 8,
-          }}
-        >
-          {starters.map((prompt) => (
-            <StarterPromptChip key={prompt} prompt={prompt} onPress={onSelectPrompt} />
-          ))}
-        </View>
-      )}
-    </ScrollView>
-  )
-})
 
 export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) {
   const { t, c, dark, feedback, reduceMotion, notice } = useKit()
@@ -2780,10 +1655,13 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
   const [previewFile, setPreviewFile] = useState<FileLink | null>(null)
   const [memoryAttachment, setMemoryAttachment] = useState<{ name: string; content: string } | null>(null)
   const [runtimeOpen, setRuntimeOpen] = useState(false)
+  const [renameOpen, setRenameOpen] = useState(false)
+  const [forkAnchorId, setForkAnchorId] = useState<string | null>(null)
   const [queueSheetOpen, setQueueSheetOpen] = useState(false)
   const [actionMessage, setActionMessage] = useState<Message | null>(null)
   const [selectMessage, setSelectMessage] = useState<Message | null>(null)
   const [interruptingQueue, setInterruptingQueue] = useState(false)
+  const convAction = useAction()
   const id = page.conversationId
   const rawChat = h.chats[id]
   const chat = useOptimisticChatRuntime(h, id, rawChat)
@@ -3335,6 +2213,143 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     Keyboard.dismiss()
     setRuntimeOpen(true)
   }, [])
+  const handleOpenMentionedConversation = useCallback(
+    (targetId: string) => {
+      if (!targetId || targetId === id) return
+      flow.open({ name: 'chat', hostId: h.key, conversationId: targetId })
+    },
+    [flow, h.key, id],
+  )
+  const canMutateConversation = isOnline && h.writable && !chat?.archived
+  const canForkConversation = Boolean(canMutateConversation && !botId && mobile.forkConversation)
+  const canForkWorktree = Boolean(
+    canForkConversation &&
+      h.full &&
+      (chat?.projectId || thread?.projectId) &&
+      !chat?.setId &&
+      !thread?.setId,
+  )
+  const latestForkableMessageId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i]
+      if (msg && !msg.streaming && !msg.id.startsWith('local:')) return msg.id
+    }
+    return undefined
+  }, [messages])
+  const handleRenameConversation = useCallback(
+    (nextTitle: string) => {
+      void convAction
+        .run(async () => {
+          await mobile.updateConversation?.(h.key, id, { title: nextTitle })
+          feedback('confirm')
+          notice(t('已重命名对话', 'Conversation renamed'))
+          setRenameOpen(false)
+        })
+        .catch((e) => notice(problem(e, t)))
+    },
+    [convAction, h.key, id, feedback, notice, t],
+  )
+  const handleTogglePin = useCallback(() => {
+    const nextPinned = !thread?.pinned
+    show(false)
+    void convAction
+      .run(async () => {
+        await mobile.updateConversation?.(h.key, id, { pinned: nextPinned })
+        feedback('confirm')
+        notice(nextPinned ? t('已置顶对话', 'Conversation pinned') : t('已取消置顶', 'Unpinned'))
+      })
+      .catch((e) => notice(problem(e, t)))
+  }, [convAction, thread?.pinned, h.key, id, feedback, notice, t])
+  const handleArchiveConversation = useCallback(() => {
+    show(false)
+    void convAction
+      .run(async () => {
+        await mobile.updateConversation?.(h.key, id, { archived: true })
+        feedback('confirm')
+        notice(t('已归档对话', 'Conversation archived'))
+        flow.back()
+      })
+      .catch((e) => notice(problem(e, t)))
+  }, [convAction, h.key, id, feedback, notice, t, flow])
+  const handleDeleteConversation = useCallback(() => {
+    show(false)
+    Alert.alert(
+      t('删除对话？', 'Delete conversation?'),
+      t(
+        '将从电脑端永久删除该对话及消息记录，不可撤销。',
+        'Permanently delete this conversation from your computer. This cannot be undone.',
+      ),
+      [
+        { text: t('取消', 'Cancel'), style: 'cancel' },
+        {
+          text: t('删除', 'Delete'),
+          style: 'destructive',
+          onPress: () =>
+            void convAction
+              .run(async () => {
+                await mobile.deleteConversation?.(h.key, id)
+                feedback('confirm')
+                notice(t('已删除对话', 'Conversation deleted'))
+                flow.back()
+              })
+              .catch((e) => notice(problem(e, t))),
+        },
+      ],
+    )
+  }, [convAction, h.key, id, feedback, notice, t, flow])
+  const handleForkConfirm = useCallback(
+    ({ createWorktree }: { createWorktree: boolean }) => {
+      const anchorMsgId = forkAnchorId
+      if (!anchorMsgId) return
+      void convAction
+        .run(async () => {
+          const forked = await mobile.forkConversation?.(h.key, id, anchorMsgId, { createWorktree })
+          setForkAnchorId(null)
+          if (forked?.id) {
+            feedback('confirm')
+            notice(forked.warning || t('已创建分叉对话', 'Forked into new conversation'))
+            flow.open({ name: 'chat', hostId: h.key, conversationId: forked.id })
+          }
+        })
+        .catch((e) => notice(problem(e, t)))
+    },
+    [forkAnchorId, convAction, h.key, id, feedback, notice, t, flow],
+  )
+  const handleCompactContext = useCallback(() => {
+    void convAction
+      .run(async () => {
+        await mobile.compressContext?.(h.key, id)
+        feedback('confirm')
+        notice(t('已触发上下文压缩', 'Context compaction started'))
+        show(false)
+      })
+      .catch((e) => notice(problem(e, t)))
+  }, [convAction, h.key, id, feedback, notice, t])
+  const handleClearContext = useCallback(() => {
+    Alert.alert(
+      t('清空当前上下文？', 'Clear conversation context?'),
+      t(
+        '将在对话中插入清空分割线，后续消息从零上下文继续。',
+        'Inserts a context clear boundary so future turns start fresh.',
+      ),
+      [
+        { text: t('取消', 'Cancel'), style: 'cancel' },
+        {
+          text: t('清空上下文', 'Clear context'),
+          style: 'destructive',
+          onPress: () =>
+            void convAction
+              .run(async () => {
+                await mobile.clearContext?.(h.key, id)
+                feedback('confirm')
+                notice(t('已清空上下文', 'Context cleared'))
+                show(false)
+              })
+              .catch((e) => notice(problem(e, t))),
+        },
+      ],
+    )
+  }, [convAction, h.key, id, feedback, notice, t])
 
   const item = useCallback(
     ({ item: m }: { item: Message }) => {
@@ -3365,6 +2380,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
           animateEntry={animateEntry}
           onOpenTools={handleOpenTools}
           onOpenFile={setPreviewFile}
+          onOpenConversation={handleOpenMentionedConversation}
           onOpenMemoryAttachment={setMemoryAttachment}
           onSendPrompt={handleSendPrompt}
           onQuote={!chat?.archived ? handleQuote : undefined}
@@ -3392,6 +2408,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
       hasActiveRun,
       chat?.archived,
       handleOpenTools,
+      handleOpenMentionedConversation,
       handleSendPrompt,
       handleQuote,
     ],
@@ -3600,6 +2617,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
       !showOfflineEmpty &&
       !hasHeaderSubagents &&
       !turn.activity.needsHeaderIndicator &&
+      !chat?.compactionError &&
       !requestNoticeHost &&
       !showMissingAnchor
     ) {
@@ -3614,6 +2632,18 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
             title={t('本机暂无对话记录', 'No local history')}
             body={t('可以先写草稿，重新连接后继续。', 'You can draft a message while offline.')}
           />
+        )}
+        {!!chat?.compactionError && (
+          <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
+            <SurfaceCard style={{ padding: 12, borderColor: c.danger }}>
+              <Txt kind="meta" style={{ color: c.danger, lineHeight: 18 }}>
+                {t(
+                  `上下文压缩未完成：${chat.compactionError}`,
+                  `Context compaction failed: ${chat.compactionError}`,
+                )}
+              </Txt>
+            </SurfaceCard>
+          </View>
         )}
         {subagentPlacement.headerSubagents.map((x) => (
           <Delegation
@@ -3667,6 +2697,8 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     subagentPlacement.headerSubagents,
     turn.activity,
     headerIndicatorSince,
+    chat?.compactionError,
+    c.danger,
     c.warning,
     c.indigo,
     c.accent,
@@ -3860,7 +2892,24 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
                   {join(owner !== title && owner, h.label, agent, chat?.model, chat?.reasoningEffort)}
                 </Txt>
               </View>
-              {chat?.contextUsage && <ContextUsageCard usage={chat.contextUsage} />}
+              {chat?.contextUsage && (
+                <ContextUsageCard
+                  usage={chat.contextUsage}
+                  compacting={chat.compacting}
+                  compactionError={chat.compactionError}
+                  busy={convAction.busy}
+                  onCompact={
+                    canMutateConversation && !chat.runId && hasMessages && mobile.compressContext
+                      ? handleCompactContext
+                      : undefined
+                  }
+                  onClear={
+                    canMutateConversation && !chat.runId && hasMessages && mobile.clearContext
+                      ? handleClearContext
+                      : undefined
+                  }
+                />
+              )}
               {!!chat?.runId && (
                 <View style={[styles.row, { justifyContent: 'space-between', paddingTop: 4 }]}>
                   <Txt kind="meta">{t('当前状态', 'Current status')}</Txt>
@@ -3929,6 +2978,45 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
               }}
             />
           )}
+          {canMutateConversation && !!mobile.updateConversation && (
+            <Row
+              icon={Pencil}
+              title={t('重命名对话', 'Rename conversation')}
+              onPress={() => {
+                show(false)
+                setRenameOpen(true)
+              }}
+            />
+          )}
+          {canMutateConversation && !!mobile.updateConversation && (
+            <Row
+              icon={thread?.pinned ? PinOff : Pin}
+              title={thread?.pinned ? t('取消置顶', 'Unpin conversation') : t('置顶对话', 'Pin conversation')}
+              onPress={handleTogglePin}
+            />
+          )}
+          {canForkConversation && !!latestForkableMessageId && (
+            <Row
+              icon={GitFork}
+              title={t('分叉新对话', 'Fork conversation')}
+              subtitle={
+                canForkWorktree
+                  ? t('可选择创建独立 Git Worktree 并行推进', 'Optional isolated Git worktree for parallel edits')
+                  : t('从当前进度复制上下文到新对话', 'Copy current history into a new conversation')
+              }
+              onPress={() => {
+                show(false)
+                setForkAnchorId(latestForkableMessageId)
+              }}
+            />
+          )}
+          {canMutateConversation && !chat?.contextUsage && !chat?.runId && hasMessages && !!mobile.compressContext && (
+            <Row
+              icon={Sparkles}
+              title={t('压缩上下文', 'Compact context')}
+              onPress={handleCompactContext}
+            />
+          )}
           <Row
             icon={RefreshCw}
             title={t('刷新对话', 'Refresh conversation')}
@@ -3937,7 +3025,38 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
               void read()
             }}
           />
+          {canMutateConversation && !botId && !!mobile.updateConversation && (
+            <Row
+              icon={Archive}
+              title={t('归档对话', 'Archive conversation')}
+              onPress={handleArchiveConversation}
+            />
+          )}
+          {isOnline && h.writable && !botId && !!mobile.deleteConversation && (
+            <Row
+              icon={Trash2}
+              iconColor={c.danger}
+              title={t('删除对话', 'Delete conversation')}
+              onPress={handleDeleteConversation}
+            />
+          )}
         </Sheet>
+      )}
+      {renameOpen && (
+        <RenameConversationSheet
+          initialTitle={title}
+          busy={convAction.busy}
+          onSubmit={handleRenameConversation}
+          onClose={() => setRenameOpen(false)}
+        />
+      )}
+      {forkAnchorId && (
+        <ForkConversationSheet
+          canWorktree={canForkWorktree}
+          busy={convAction.busy}
+          onConfirm={handleForkConfirm}
+          onClose={() => setForkAnchorId(null)}
+        />
       )}
       {runtimeOpen && (
         <RuntimePickerSheet
@@ -4017,6 +3136,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
         <MessageActionsSheet
           message={actionMessage}
           archived={Boolean(chat?.archived)}
+          canFork={Boolean(canForkConversation && !actionMessage.streaming && !actionMessage.id.startsWith('local:'))}
           onCopy={(text) => {
             Clipboard.setStringAsync(text)
               .then(() => {
@@ -4046,6 +3166,11 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
                 }
               : undefined
           }
+          onForkFromHere={() => {
+            const anchorId = actionMessage.id
+            setActionMessage(null)
+            setTimeout(() => setForkAnchorId(anchorId), 60)
+          }}
           onClose={() => setActionMessage(null)}
         />
       )}
@@ -4073,452 +3198,3 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
   )
 }
 
-const QueuedFollowUpBar = memo(function QueuedFollowUpBar({
-  items,
-  running,
-  waitingOnPrompt,
-  interrupting,
-  canInterrupt,
-  onInterrupt,
-  onEditFirst,
-  onOpenQueue,
-}: {
-  items: readonly QueuedFollowUp[]
-  running: boolean
-  waitingOnPrompt: boolean
-  interrupting: boolean
-  canInterrupt: boolean
-  onInterrupt: () => void
-  onEditFirst: () => void
-  onOpenQueue: () => void
-}) {
-  const { c, t, feedback, reduceMotion } = useKit()
-  const pillSpring = useScalePress(reduceMotion, 0.98)
-  const first = items[0]
-  if (!first) return null
-  const preview =
-    first.text.replace(/\s+/g, ' ').trim() ||
-    (first.uploads.length ? t(`${first.uploads.length} 个附件`, `${first.uploads.length} attachments`) : '')
-  const countBadge =
-    items.length > 1
-      ? t(`${items.length} 条待发`, `${items.length} queued`)
-      : t('待发', 'Queued')
-  const subtitle = interrupting
-    ? t('正在停止本轮并准备发送…', 'Stopping turn to send now…')
-    : waitingOnPrompt
-      ? t('处理上方确认后继续发送', 'Waiting for prompt above')
-      : running
-        ? preview
-        : t('正在发送…', 'Sending…')
-
-  return (
-    <View style={{ paddingHorizontal: 12, paddingTop: 4, paddingBottom: 2 }}>
-      <Animated.View style={{ transform: [{ scale: pillSpring.scale }] }}>
-        <View
-          style={[
-            styles.row,
-            {
-              minHeight: 40,
-              paddingLeft: 12,
-              paddingRight: 6,
-              paddingVertical: 5,
-              gap: 8,
-              borderRadius: 16,
-              borderCurve: 'continuous',
-              backgroundColor: c.surface,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: c.border,
-            },
-          ]}
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t('管理待发队列', 'Manage queued messages')}
-            onPressIn={pillSpring.onPressIn}
-            onPressOut={pillSpring.onPressOut}
-            onPress={() => {
-              feedback('select')
-              onOpenQueue()
-            }}
-            style={[styles.row, { flex: 1, minWidth: 0, gap: 7 }]}
-          >
-            <ListPlus size={14} strokeWidth={2} color={c.accent} />
-            <Txt kind="meta" style={{ fontSize: 12, fontWeight: '700', color: c.accent, flexShrink: 0 }}>
-              {countBadge}
-            </Txt>
-            <Txt
-              kind="meta"
-              numberOfLines={1}
-              style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: c.secondary }}
-            >
-              {subtitle}
-            </Txt>
-          </Pressable>
-          {canInterrupt && !interrupting && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t('立即打断并发送', 'Interrupt and send now')}
-              onPress={onInterrupt}
-              style={({ pressed }) => [
-                styles.row,
-                {
-                  height: 28,
-                  paddingHorizontal: 10,
-                  gap: 4,
-                  borderRadius: 14,
-                  borderCurve: 'continuous',
-                  backgroundColor: pressed ? c.text : c.prominent,
-                },
-              ]}
-            >
-              <ArrowUp size={12} strokeWidth={2.4} color={c.onProminent} />
-              <Txt kind="meta" style={{ fontSize: 11.5, fontWeight: '600', color: c.onProminent }}>
-                {t('立即发', 'Send now')}
-              </Txt>
-            </Pressable>
-          )}
-          {items.length === 1 && !interrupting && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t('撤回并编辑', 'Edit queued message')}
-              onPress={onEditFirst}
-              style={({ pressed }) => [
-                styles.centered,
-                {
-                  width: 30,
-                  height: 30,
-                  borderRadius: 15,
-                  backgroundColor: pressed ? c.hover : 'transparent',
-                },
-              ]}
-            >
-              <Pencil size={13.5} strokeWidth={1.9} color={c.muted} />
-            </Pressable>
-          )}
-        </View>
-      </Animated.View>
-    </View>
-  )
-})
-
-function FollowUpQueueSheet({
-  queueKey,
-  items,
-  running,
-  waitingOnPrompt,
-  canInterrupt,
-  interrupting,
-  onInterrupt,
-  onEdit,
-  onClose,
-}: {
-  queueKey: string
-  items: readonly QueuedFollowUp[]
-  running: boolean
-  waitingOnPrompt: boolean
-  canInterrupt: boolean
-  interrupting: boolean
-  onInterrupt: () => void
-  onEdit: (id: string) => void
-  onClose: () => void
-}) {
-  const { c, t, feedback } = useKit()
-  return (
-    <Sheet title={t('待发队列', 'Queued messages')} close={onClose}>
-      <View style={[styles.pad, { gap: 10 }]}>
-        <Txt kind="meta" style={{ color: c.muted }}>
-          {waitingOnPrompt
-            ? t('当前有待处理的确认或提问，完成后将按顺序自动发送。', 'Waiting on the prompt above; messages will send in order once resolved.')
-            : running
-              ? t('当前回复完成后将按顺序自动发出，也可以立即打断并发送。', 'Messages send automatically in order after this turn, or interrupt to send now.')
-              : t('正在准备发送队列中的消息…', 'Preparing to dispatch queued messages…')}
-        </Txt>
-        {canInterrupt && !interrupting && items.length > 0 && (
-          <Button
-            variant="primary"
-            icon={Zap}
-            label={t('立即停止当前回复并发送首条', 'Stop active turn & send first now')}
-            onPress={onInterrupt}
-          />
-        )}
-        {items.map((entry, index) => {
-          const preview =
-            entry.text.trim() ||
-            (entry.uploads.length ? t(`${entry.uploads.length} 个附件`, `${entry.uploads.length} attachments`) : '')
-          return (
-            <SurfaceCard key={entry.id} style={{ padding: 12, gap: 10 }}>
-              <View style={[styles.row, { justifyContent: 'space-between' }]}>
-                <Txt kind="meta" style={{ fontWeight: '600', color: c.accent }}>
-                  {t(`第 ${index + 1} 条`, `Queued #${index + 1}`)}
-                </Txt>
-                <View style={[styles.row, { gap: 2 }]}>
-                  {items.length > 1 && index > 0 && (
-                    <IconButton
-                      icon={ChevronUp}
-                      size={15}
-                      compact
-                      color={c.muted}
-                      label={t('上移', 'Move up')}
-                      onPress={() => {
-                        feedback('select')
-                        moveQueuedFollowUp(queueKey, entry.id, 'up')
-                      }}
-                    />
-                  )}
-                  {items.length > 1 && index < items.length - 1 && (
-                    <IconButton
-                      icon={ChevronDown}
-                      size={15}
-                      compact
-                      color={c.muted}
-                      label={t('下移', 'Move down')}
-                      onPress={() => {
-                        feedback('select')
-                        moveQueuedFollowUp(queueKey, entry.id, 'down')
-                      }}
-                    />
-                  )}
-                  <IconButton
-                    icon={Pencil}
-                    size={14}
-                    compact
-                    color={c.secondary}
-                    label={t('撤回并编辑', 'Edit in composer')}
-                    onPress={() => onEdit(entry.id)}
-                  />
-                  <IconButton
-                    icon={X}
-                    size={15}
-                    compact
-                    color={c.danger}
-                    label={t('移除', 'Remove')}
-                    onPress={() => {
-                      feedback('select')
-                      removeQueuedFollowUp(queueKey, entry.id)
-                    }}
-                  />
-                </View>
-              </View>
-              <Txt numberOfLines={4} style={{ fontSize: 14.5, lineHeight: 20 }}>
-                {preview}
-              </Txt>
-            </SurfaceCard>
-          )
-        })}
-      </View>
-    </Sheet>
-  )
-}
-
-function MessageActionsSheet({
-  message,
-  archived,
-  onCopy,
-  onSelectText,
-  onQuote,
-  onReuseInComposer,
-  onClose,
-}: {
-  message: Message
-  archived: boolean
-  onCopy: (text: string) => void
-  onSelectText: () => void
-  onQuote: () => void
-  onReuseInComposer?: () => void
-  onClose: () => void
-}) {
-  const { t } = useKit()
-  const hasText = Boolean(message.content.trim())
-  return (
-    <Sheet
-      title={message.role === 'user' ? t('你的消息', 'Your message') : t('回复操作', 'Reply actions')}
-      close={onClose}
-    >
-      {hasText && (
-        <Row
-          icon={Copy}
-          title={t('复制全文', 'Copy full message')}
-          onPress={() => onCopy(message.content)}
-        />
-      )}
-      {hasText && (
-        <Row
-          icon={ScanText}
-          title={t('自由选词与分段复制', 'Select text or pick passage')}
-          subtitle={t('支持跨段落原生拖选文字，或按段落/代码块一键引用', 'Drag handles to select any phrase, or tap a passage')}
-          onPress={onSelectText}
-        />
-      )}
-      {hasText && !archived && (
-        <Row
-          icon={MessageSquareQuote}
-          title={t('引用追问', 'Quote into composer')}
-          onPress={onQuote}
-        />
-      )}
-      {onReuseInComposer && (
-        <Row
-          icon={RotateCcw}
-          title={t('重新填入输入框', 'Put back into composer')}
-          onPress={onReuseInComposer}
-        />
-      )}
-    </Sheet>
-  )
-}
-
-function MessageSelectQuoteSheet({
-  message,
-  archived,
-  onCopy,
-  onQuote,
-  onClose,
-}: {
-  message: Message
-  archived: boolean
-  onCopy: (text: string) => void
-  onQuote: (passage: string) => void
-  onClose: () => void
-}) {
-  const { c, dark, t } = useKit()
-  const [range, setRange] = useState<{ start: number; end: number }>({ start: 0, end: 0 })
-  const passages = useMemo(() => extractQuotablePassages(message.content), [message.content])
-  const selectedSlice =
-    range.end > range.start ? message.content.slice(range.start, range.end).trim() : ''
-  const activeText = selectedSlice || message.content
-
-  return (
-    <Sheet title={t('自由选词与引用', 'Select & quote')} tall close={onClose}>
-      <View style={[styles.pad, { gap: 12 }]}>
-        <View style={[styles.row, { justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }]}>
-          <Txt kind="meta" style={{ color: selectedSlice ? c.accent : c.muted, fontWeight: selectedSlice ? '600' : '400' }}>
-            {selectedSlice
-              ? t(`已选中 ${selectedSlice.length} 字`, `${selectedSlice.length} chars selected`)
-              : t('长按下方文本可自由拖选词句', 'Long-press below to drag-select any text')}
-          </Txt>
-          <View style={[styles.row, { gap: 8 }]}>
-            <Button
-              variant="secondary"
-              icon={Copy}
-              label={selectedSlice ? t('复制所选', 'Copy selected') : t('复制全文', 'Copy all')}
-              onPress={() => onCopy(activeText)}
-            />
-            {!archived && (
-              <Button
-                variant="primary"
-                icon={MessageSquareQuote}
-                label={selectedSlice ? t('引用所选', 'Quote selected') : t('引用全文', 'Quote all')}
-                onPress={() => onQuote(activeText)}
-              />
-            )}
-          </View>
-        </View>
-
-        <SurfaceCard style={{ padding: 12 }}>
-          <TextInput
-            editable={false}
-            multiline
-            scrollEnabled={false}
-            selectTextOnFocus={false}
-            contextMenuHidden={false}
-            cursorColor={c.accent}
-            selectionColor={c.accent}
-            keyboardAppearance={dark ? 'dark' : 'light'}
-            value={message.content}
-            onSelectionChange={({ nativeEvent: { selection } }) => {
-              const start = Math.min(selection.start, selection.end)
-              const end = Math.max(selection.start, selection.end)
-              setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }))
-            }}
-            style={[
-              styles.body,
-              {
-                color: c.text,
-                fontSize: 15,
-                lineHeight: 22,
-                padding: 0,
-              },
-            ]}
-          />
-        </SurfaceCard>
-
-        {passages.length > 1 && (
-          <View style={{ gap: 8, paddingTop: 4 }}>
-            <Txt kind="meta" style={{ fontWeight: '600', color: c.muted }}>
-              {t('按段落或代码块快捷操作', 'Quick passages & code blocks')}
-            </Txt>
-            {passages.map((p, idx) => (
-              <SurfaceCard key={p.id} style={{ padding: 11, gap: 8 }}>
-                <View style={[styles.row, { justifyContent: 'space-between' }]}>
-                  <Txt kind="meta" style={{ fontSize: 11.5, color: c.muted, fontWeight: '600' }}>
-                    {p.kind === 'code'
-                      ? (p.label ? `${t('代码', 'Code')} · ${p.label}` : t('代码块', 'Code block'))
-                      : t(`段落 ${idx + 1}`, `Passage ${idx + 1}`)}
-                  </Txt>
-                  <View style={[styles.row, { gap: 4 }]}>
-                    <Button
-                      variant="plain"
-                      label={t('复制', 'Copy')}
-                      onPress={() => onCopy(p.text)}
-                    />
-                    {!archived && (
-                      <Button
-                        variant="secondary"
-                        label={t('引用', 'Quote')}
-                        onPress={() => onQuote(p.text)}
-                      />
-                    )}
-                  </View>
-                </View>
-                <Txt
-                  kind={p.kind === 'code' ? 'mono' : 'body'}
-                  numberOfLines={4}
-                  style={{ fontSize: p.kind === 'code' ? 12.5 : 14, lineHeight: p.kind === 'code' ? 18 : 20, color: c.secondary }}
-                >
-                  {p.text}
-                </Txt>
-              </SurfaceCard>
-            ))}
-          </View>
-        )}
-      </View>
-    </Sheet>
-  )
-}
-
-function WorkspaceTools({
-  host,
-  id,
-  open,
-}: {
-  host: Host
-  id: string
-  open: (mode: 'terminal' | 'preview') => void
-}) {
-  const { t } = useKit()
-  const permitted = host.status === 'online' && host.full && host.writable
-  const state = useLoad(
-    () => workspaceAccess(mobile.development, host.key, id),
-    [host.key, id, host.chats[id]?.cwd, permitted],
-    permitted,
-  )
-  if (permitted && (state.busy || state.failure)) return <Loading state={state} />
-  const terminal = canUseDock('terminal', state.data?.cap ?? {}, stage, permitted)
-  const preview = canUseDock('preview', state.data?.cap ?? {}, stage, permitted)
-  if (!terminal && !preview)
-    return (
-      <Txt kind="meta" style={{ paddingHorizontal: 20, paddingVertical: 8 }}>
-        {host.status === 'online'
-          ? t('电脑未授权交互终端或开发预览。', 'This computer has not granted terminal or preview access.')
-          : t('重新连接后可检查更多开发工具。', 'Reconnect to check for more development tools.')}
-      </Txt>
-    )
-  return (
-    <>
-      {terminal && <Row icon={Terminal} title={t('交互终端', 'Terminal')} onPress={() => open('terminal')} />}
-      {preview && (
-        <Row icon={Globe} title={t('开发预览', 'Project preview')} onPress={() => open('preview')} />
-      )}
-    </>
-  )
-}

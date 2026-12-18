@@ -555,6 +555,7 @@ function restore(window: Window, s: ChatRunSnapshot) {
   const contextUsage = parseContextUsage(s.contextUsage) ?? chat.contextUsage
   const compactionMarker = parseCompactionMarker(s.compaction?.boundary)
   const compactions = compactionMarker ? update(chat.compactions ?? [], compactionMarker) : chat.compactions
+  const compactionError = str(s.compaction?.error)
   window.chat = {
     ...chat,
     messages,
@@ -563,6 +564,7 @@ function restore(window: Window, s: ChatRunSnapshot) {
     statusNote: !terminal ? (s.statusNote ?? undefined) : runId ? chat.statusNote : undefined,
     retryStatus: !terminal ? s.retryStatus : runId ? chat.retryStatus : undefined,
     compacting: !terminal ? isCompactingPhase(s.compaction?.phase) : runId ? chat.compacting : false,
+    compactionError: compactionError ?? (s.compaction && !isCompactingPhase(s.compaction.phase) ? undefined : chat.compactionError),
     cliConnectingAgent: !terminal
       ? (s.cliConnectingAgent ?? undefined)
       : runId
@@ -624,6 +626,7 @@ export function applyEvent(w: Window, event: ChatProtocolEvent): 'gap' | 'change
     statusNote = chat.statusNote,
     retryStatus = chat.retryStatus,
     compacting = chat.compacting,
+    compactionError = chat.compactionError,
     cliConnectingAgent = chat.cliConnectingAgent,
     todos = chat.todos,
     plan = chat.plan,
@@ -635,6 +638,7 @@ export function applyEvent(w: Window, event: ChatProtocolEvent): 'gap' | 'change
       statusNote = undefined
       retryStatus = undefined
       compacting = false
+      compactionError = undefined
       cliConnectingAgent = undefined
       break
     case 'text_delta':
@@ -663,6 +667,11 @@ export function applyEvent(w: Window, event: ChatProtocolEvent): 'gap' | 'change
       break
     case 'compaction_updated': {
       compacting = isCompactingPhase(event.phase)
+      const errText = str(event.error)
+      if (errText) compactionError = errText
+      else if (compacting || event.boundary || /^(completed|done|idle)$/i.test(event.phase)) {
+        compactionError = undefined
+      }
       const marker = parseCompactionMarker(event.boundary)
       if (marker) compactions = update(compactions ?? [], marker)
       break
@@ -707,6 +716,7 @@ export function applyEvent(w: Window, event: ChatProtocolEvent): 'gap' | 'change
     chat.statusNote === statusNote &&
     chat.retryStatus === retryStatus &&
     chat.compacting === compacting &&
+    chat.compactionError === compactionError &&
     chat.cliConnectingAgent === cliConnectingAgent &&
     chat.todos === todos &&
     chat.plan === plan &&
@@ -723,6 +733,7 @@ export function applyEvent(w: Window, event: ChatProtocolEvent): 'gap' | 'change
     statusNote,
     retryStatus,
     compacting,
+    compactionError,
     cliConnectingAgent,
     todos,
     plan,

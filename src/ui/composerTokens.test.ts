@@ -5,12 +5,14 @@ import {
   buildMentionSuggestions,
   buildSlashSuggestions,
   findActiveComposerToken,
+  formatComposerConversationMention,
   formatComposerFileMention,
   formatComposerPluginMention,
   inferExternalAgentId,
   insertTriggerAtCursor,
   isTokenAtMessageStart,
   popoverGroupLabel,
+  prettifyConversationMentions,
   scoreQueryMatch,
   segmentUserMessageTokens,
 } from './composerTokens'
@@ -114,4 +116,40 @@ test('replaces active token and segments sent user messages into command, skill,
       { kind: 'mention', text: '@`src/测试 file/a.ts`', display: '@a.ts', filePath: 'src/测试 file/a.ts' },
     ],
   )
+})
+
+test('formats, parses, and prettifies @[Title](chat:id) historical conversation mentions matching Desktop protocol', () => {
+  assert.equal(formatComposerConversationMention('Refactor dock', 'conv_123'), '@[Refactor dock](chat:conv_123)')
+  assert.equal(formatComposerConversationMention('Fix [bug]\nnow', 'conv-42'), '@[Fix [bug) now](chat:conv-42)')
+
+  const suggestions = buildMentionSuggestions({
+    query: 'Refactor',
+    zh: true,
+    bots: [],
+    plugins: [],
+    threads: [{ id: 'conv_123', title: 'Refactor dock', createdAt: 1, updatedAt: 2 }],
+    files: [],
+  })
+  assert.equal(suggestions[0]?.kind, 'thread')
+  assert.equal(suggestions[0]?.insert, '@[Refactor dock](chat:conv_123)')
+
+  const text = '请参考@[Refactor dock](chat:conv_123) 继续排查，忽略 `@[Code](chat:conv_999)`'
+  const segs = segmentUserMessageTokens(text)
+  assert.deepEqual(
+    segs.filter((s) => s.kind !== 'text'),
+    [
+      {
+        kind: 'mention',
+        text: '@[Refactor dock](chat:conv_123)',
+        display: '@Refactor dock',
+        conversationId: 'conv_123',
+      },
+    ],
+  )
+  assert.equal(
+    prettifyConversationMentions(text),
+    '请参考@Refactor dock 继续排查，忽略 `@[Code](chat:conv_999)`',
+  )
+  // Already-inserted conversation mention should not re-trigger the composer popover
+  assert.equal(findActiveComposerToken('参考 @[Refactor dock](chat:conv_123) 后面', 10), null)
 })

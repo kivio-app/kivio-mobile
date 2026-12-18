@@ -130,6 +130,70 @@ export function formatComposerPluginMention(name: string): string {
   return `@${fence}${trimmed}${fence}`
 }
 
+const VALID_CONVERSATION_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
+
+export function isValidConversationMentionId(id: string): boolean {
+  const clean = id.trim()
+  return Boolean(clean && !clean.includes('..') && VALID_CONVERSATION_ID_RE.test(clean))
+}
+
+/**
+ * Formats a historical conversation reference using Desktop Kivio's wire syntax
+ * `@[Title](chat:<conversationId>)` so the host injects `<kivio_referenced_conversations>`.
+ */
+export function formatComposerConversationMention(title: string, conversationId: string): string {
+  const id = conversationId.trim()
+  const safeTitle = title.replace(/[\r\n]+/g, ' ').replace(/\]/g, ')').trim() || id
+  if (!isValidConversationMentionId(id)) return formatComposerPluginMention(safeTitle)
+  return `@[${safeTitle}](chat:${id})`
+}
+
+function matchConversationMentionAt(
+  value: string,
+  index: number,
+): { end: number; title: string; conversationId: string } | null {
+  if (value[index] !== '@' || value[index + 1] !== '[') return null
+  const sepIdx = value.indexOf('](chat:', index + 2)
+  if (sepIdx < 0) return null
+  const title = value.slice(index + 2, sepIdx)
+  if (!title.trim() || title.includes('\n') || title.includes('\r') || title.includes(']')) return null
+  const idStart = sepIdx + '](chat:'.length
+  const closeIdx = value.indexOf(')', idStart)
+  if (closeIdx < 0) return null
+  const conversationId = value.slice(idStart, closeIdx).trim()
+  if (!isValidConversationMentionId(conversationId)) return null
+  return { end: closeIdx + 1, title: title.trim(), conversationId }
+}
+
+/** Replaces `@[Title](chat:conv_id)` with `@Title` outside code fences for compact previews. */
+export function prettifyConversationMentions(value: string): string {
+  if (!value.includes('@[')) return value
+  let out = ''
+  let cursor = 0
+  let codeFence = ''
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '`') {
+      let end = i + 1
+      while (value[end] === '`') end++
+      const fence = value.slice(i, end)
+      if (!codeFence) codeFence = fence
+      else if (fence === codeFence) codeFence = ''
+      i = end - 1
+      continue
+    }
+    if (codeFence) continue
+    if (value[i] === '@' && value[i + 1] === '[' && isComposerBoundary(value, i)) {
+      const m = matchConversationMentionAt(value, i)
+      if (m) {
+        out += value.slice(cursor, i) + `@${m.title}`
+        cursor = m.end
+        i = m.end - 1
+      }
+    }
+  }
+  return cursor === 0 ? value : out + value.slice(cursor)
+}
+
 export function skillSlashSlug(skill: { id: string; name: string }): string {
   const slug = skill.name
     .toLowerCase()
@@ -162,6 +226,13 @@ export function scanComposerTokens(value: string): ComposerToken[] {
     if (value.slice(lineStart, i).trimStart().startsWith('>')) continue
     if (ch === '$' && /[0-9]/.test(value[i + 1] ?? '')) continue
     if (ch === '@' && value[i + 1] === '`') continue
+    if (ch === '@' && value[i + 1] === '[') {
+      const m = matchConversationMentionAt(value, i)
+      if (m) {
+        i = m.end - 1
+        continue
+      }
+    }
 
     let end = i + 1
     if (ch === '@') {
@@ -630,7 +701,7 @@ export function buildMentionSuggestions(opts: {
             kind: 'thread' as const,
             label: th.title,
             subtitle: th.agent || t('对话', 'Chat'),
-            insert: formatComposerPluginMention(th.title),
+            insert: formatComposerConversationMention(th.title, th.id),
             threadId: th.id,
           },
         },
@@ -660,7 +731,7 @@ export type InlineMessageSegment =
   | { kind: 'text'; text: string }
   | { kind: 'command'; text: string }
   | { kind: 'skill'; text: string }
-  | { kind: 'mention'; text: string; display: string; filePath?: string }
+  | { kind: 'mention'; text: string; display: string; filePath?: string; conversationId?: string }
 
 const LIKELY_PATH_RE = /(?:\/|\.[a-z0-9]{1,8}$)/i
 
@@ -690,6 +761,22 @@ export function segmentUserMessageTokens(value: string): InlineMessageSegment[] 
     if (codeFence) continue
     const ch = value[i]
     if ((ch !== '/' && ch !== '$' && ch !== '@') || !isComposerBoundary(value, i)) continue
+
+    if (ch === '@' && value[i + 1] === '[') {
+      const m = matchConversationMentionAt(value, i)
+      if (m) {
+        pushText(i)
+        out.push({
+          kind: 'mention',
+          text: value.slice(i, m.end),
+          display: `@${m.title}`,
+          conversationId: m.conversationId,
+        })
+        cursor = m.end
+        i = m.end - 1
+        continue
+      }
+    }
 
     if (ch === '@' && value[i + 1] === '`') {
       let fEnd = i + 2

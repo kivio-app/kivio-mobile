@@ -18,6 +18,8 @@ export { source } from './catalog'
 import { formatRunStatus, makeDirectorySnapshot, makeTimelineSnapshot, runTone } from './feed'
 import { Button, EASE_OUT, IconButton, SurfaceCard, Txt, styles, useKit, type Translate } from './kit'
 import { ShimmerLabel, SectionSkeleton, useMotionActive, type LoadingVariant } from './chatLoading'
+import { DeviceEmblem } from './deviceEmblem'
+import { FocusablePressable as Pressable } from './gestures'
 import { formatElapsed, useAppActive, useElapsed, useScreenFocused } from './motionClock'
 export { formatElapsed, useElapsed }
 
@@ -358,17 +360,38 @@ export const HostAction = memo(function HostAction({ host, compact }: { host: Ho
 })
 export function Device({ host, compact }: { host: Host; compact?: boolean }) {
   const { open } = useFlow(),
-    { c, t } = useKit()
-  const connecting = host.status === 'connecting' || host.status === 'approval'
+    { c, t, feedback } = useKit()
+  const directory = useDirectory()
+  const allIds = directory.hosts.map((h) => h.environmentId)
+  const online = host.status === 'online'
+  const label = join(host.label, deviceStatus(host, t), t('查看电脑', 'Computer details'))
   return (
-    <IconButton
-      label={join(host.label, deviceStatus(host, t), t('查看电脑', 'Computer details'))}
-      color={host.status === 'online' ? c.secondary : connecting ? c.sky : c.danger}
-      size={compact ? 17 : 18}
-      compact={compact}
-      icon={machine(host)}
-      onPress={() => open({ name: 'device', hostId: host.key })}
-    />
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={8}
+      onPress={() => {
+        feedback('select')
+        open({ name: 'device', hostId: host.key })
+      }}
+      style={({ pressed }) => [
+        styles.centered,
+        {
+          width: compact ? 32 : 36,
+          height: compact ? 32 : 36,
+          borderRadius: 10,
+          borderCurve: 'continuous',
+          backgroundColor: pressed ? c.hover : 'transparent',
+        },
+      ]}
+    >
+      <DeviceEmblem
+        environmentId={host.environmentId}
+        allIds={allIds}
+        online={online}
+        size={compact ? 22 : 24}
+      />
+    </Pressable>
   )
 }
 

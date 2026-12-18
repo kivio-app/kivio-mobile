@@ -36,7 +36,21 @@ import { formatTokenCount, goalStatusInfo } from './richMediaUtils'
 import { useAgentCatalog } from './useLocalStability'
 export { formatTokenCount } from './richMediaUtils'
 
-export const ContextUsageCard = memo(function ContextUsageCard({ usage }: { usage: ContextUsage }) {
+export const ContextUsageCard = memo(function ContextUsageCard({
+  usage,
+  compacting,
+  compactionError,
+  busy,
+  onCompact,
+  onClear,
+}: {
+  usage: ContextUsage
+  compacting?: boolean
+  compactionError?: string
+  busy?: boolean
+  onCompact?: () => void
+  onClear?: () => void
+}) {
   const { c, t } = useKit()
   const used = Math.max(0, usage.usedTokens)
   const limit = Math.max(0, usage.contextWindowTokens ?? 0)
@@ -77,6 +91,38 @@ export const ContextUsageCard = memo(function ContextUsageCard({ usage }: { usag
         <Txt kind="meta" style={{ fontSize: 11.5, color: c.muted, fontVariant: ['tabular-nums'] }}>
           {t(`缓存命中 ${formatTokenCount(usage.cacheReadTokens)}`, `Cache read ${formatTokenCount(usage.cacheReadTokens)}`)}
         </Txt>
+      )}
+      {!!compactionError && (
+        <Txt kind="meta" style={{ fontSize: 12, color: c.danger, lineHeight: 17 }}>
+          {t(`上次压缩失败：${compactionError}`, `Last compaction failed: ${compactionError}`)}
+        </Txt>
+      )}
+      {(onCompact || onClear) && (
+        <View style={[styles.row, { gap: 8, paddingTop: 4 }]}>
+          {onCompact && (
+            <View style={{ flex: 1 }}>
+              <Button
+                variant="secondary"
+                icon={Sparkles}
+                busy={busy || compacting}
+                disabled={busy || compacting}
+                label={compacting ? t('正在压缩…', 'Compacting…') : t('压缩上下文', 'Compact')}
+                onPress={onCompact}
+              />
+            </View>
+          )}
+          {onClear && (
+            <View style={{ flex: 1 }}>
+              <Button
+                variant="secondary"
+                icon={Eraser}
+                disabled={busy || compacting}
+                label={t('清空上下文', 'Clear')}
+                onPress={onClear}
+              />
+            </View>
+          )}
+        </View>
       )}
     </View>
   )

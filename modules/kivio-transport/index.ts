@@ -172,8 +172,23 @@ export type NetworkProxyConfig = {
   url: string
   bypass: string
 }
-export type NetworkProxyTestResult = {
+export interface NetworkProxyTestResult {
   latencyMs: number
+}
+
+export interface DiscoveredLanHost {
+  environmentId: string
+  label: string
+  source: 'lan' | 'lan+tailscale' | string
+  tailscaleHttpsUrl?: string
+  lanAddress?: string
+  os?: string
+  machine?: string
+  version?: string
+}
+
+export function discoverLanHosts(timeoutMs = 1600): Promise<DiscoveredLanHost[]> {
+  return call<DiscoveredLanHost[]>('discoverLanHosts', { timeoutMs })
 }
 
 export function getNetworkProxy(): Promise<NetworkProxyConfig> {

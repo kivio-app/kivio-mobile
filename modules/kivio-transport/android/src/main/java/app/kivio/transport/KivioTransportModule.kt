@@ -189,6 +189,11 @@ class KivioTransportModule : Module() {
         return json("latencyMs" to wire.testProxy(candidate, target))
       }
       "fetchPreview" -> return wire.fetchPreview(base(), params.text("path"))
+      "discoverLanHosts" -> {
+        val ctx = checkNotNull(appContext.reactContext).applicationContext
+        val timeout = params.optLong("timeoutMs", 1600L)
+        return LanDiscovery.discover(ctx, timeout)
+      }
       "verificationCode" -> return files.vault().host(params.text("id")).key().verificationCode
       "pushState" -> return push.state()
       "enablePush" -> {

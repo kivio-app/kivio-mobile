@@ -2,14 +2,14 @@
 
 在手机上继续电脑里的 Agent 对话、处理 Bot 事项、查看项目改动与任务运行。手机同时连接多台电脑，每条消息、草稿和操作都绑定原电脑和原话题。电脑上的 Kivio 负责运行，手机退出后工作仍可继续。请保持对应电脑开机且 Host 在线。
 
-本地签名版为 **1.0.6（13）**。同一台电脑可以同时使用 Link 和可信 HTTPS，首次联网核验环境和宿主密钥后只显示一次。点开电脑详情可选择线路。已打开的会话、待核对操作和草稿各自保留原授权。参见[本轮验收](docs/integration-13.md)和[升级前后截图](docs/integration-13.html)。未上传商店或发布。
+当前版本为 **1.0.11（18）**。同一台电脑可以同时使用 Link 和可信 HTTPS（支持 Tailscale HTTPS 与局域网 mDNS `_kivio._tcp.local.` 自动发现），首次联网核验环境和宿主密钥后只显示一次。点开电脑详情可选择线路；多设备环境下使用与桌面端一致的确定性配色与几何徽章区分电脑。已打开的会话、待核对操作和草稿各自保留原授权，离线缓存按目录与单会话独立分区增量落盘。未上传商店或发布。
 
 ## 第一次使用
 
-1. 在 Android 7.0 及以上设备安装 [Kivio-1.0.6-13.apk](artifacts/Kivio-1.0.6-13.apk)，版本号及校验值见[验收记录](docs/evidence/apk13.txt)。使用同一签名的较早内部版可直接覆盖，保留配对、历史和草稿。不要卸载旧版来解决签名不一致。
+1. 在 Android 7.0 及以上设备安装 `artifacts/Kivio-1.0.11-18.apk`（历史验收参考 [apk13.txt](docs/evidence/apk13.txt)）。使用同一签名的较早内部版可直接覆盖，保留配对、历史和草稿。不要卸载旧版来解决签名不一致。
 2. 暂时没有电脑时，点「先体验一下」即可完成一轮离线示例。需要远程连接时，在电脑端「设置 → 远程访问 → Kivio Link」登录并开启「允许远程访问本机」。只有具备相应能力和授权的电脑才提供条件停止、群组、分段读取和任务取消等功能。[独立 Host 启动与配对指南](docs/host-start.md)附 Apple 芯片 Mac 用法。请勿同时让两个进程写同一份桌面数据。
 3. 手机点「登录并连接」，使用与电脑相同的账号。如需批准，核对两端验证码，在电脑上点「批准设备」。也可通过「扫码配对」扫描电脑生成的二维码，或手动输入可信 HTTPS 地址，核对电脑后输入一次性配对码。直连需能访问原电脑，且网关要转发 WebSocket。手机上的 localhost 指手机自身。
-4. 在「工作台 → 项目」选择原电脑的项目，选择可用代理和模型，创建对话。已有 Bot 从「Bots」进入，沿用它的配置。「首页」处理待回复问题并查看结果。「任务」可区分计划、运行和送达。
+4. 在「工作台 → 项目」选择原电脑的项目，选择可用代理和模型，创建对话。对话内支持 `@` 引用文件、历史会话上下文（`@[标题](chat:id)`）、Bot 与插件，支持重命名、置顶、分叉（含独立 Git Worktree）、压缩/清空上下文、归档与删除；开发面板支持文件、工作区改动、提交历史、分支与交互终端。已有 Bot 从「Bots」进入，沿用它的配置。「首页」处理待回复问题并查看结果。「任务」可区分计划、运行和送达。「设置 → 诊断与排查」可一键复制或分享脱敏诊断报告。
 5. 点击电脑标记检查授权、在线状态和设备名。没有推送权限也能回到首页补读。系统推送依赖 Link 和可用的分发服务，详见[通知限制](docs/transport-checks.md)。[自托管 Link 服务](docs/link-service.md)是可选组件。
 
 ### 断网或操作未确认时
@@ -33,7 +33,7 @@ Android 第一次建立自己的签名身份时单独运行 `bash scripts/apk.sh
 ```sh
 KIVIO_CLEAN=1 npm run android:apk
 bash scripts/verify-apk.sh
-adb install -r artifacts/Kivio-1.0.6-13.apk
+adb install -r artifacts/Kivio-1.0.11-18.apk
 ```
 
 正式包包含三种 ABI、Hermes 字节码、字体与图标，不依赖 Expo Go 或 Metro。实验室包另用 .lab.integration 应用 ID，仅对受控回环测试地址使用临时证书。正常构建不要设置 KIVIO_TEST_CERT。生成的 android/ 和 ios/ 目录可重建，只修改配置插件、原生模块及源文件。
@@ -49,7 +49,7 @@ adb install -r artifacts/Kivio-1.0.6-13.apk
 |[host](host/README.md)、[scripts](scripts)|主仓整合基线、构建和隔离测试|
 |[docs](docs/acceptance.md)|原始 PRD、验收矩阵、自动化结果和复现步骤|
 
-常规应用构建使用已入库的协议产物。更新协议基线时才需要桌面源码和 `npm run protocol:generate -- ../Kivio`。当前整合基线为 [`c14e7cfd`](host/desktop-revision)。独立 Host 和 Link 从指定工作区的实际源码构建，脚本也支持传入现成二进制。[联调步骤](host/README.md)包括双 Host、回执核对、预览和通知验证。
+常规应用构建使用已入库的协议产物。更新协议基线时才需要桌面源码和 `npm run protocol:generate -- ../Kivio`。当前整合基线为 [`7f0ce7a9`](host/desktop-revision)。独立 Host 和 Link 从指定工作区的实际源码构建，脚本也支持传入现成二进制。[联调步骤](host/README.md)包括双 Host、回执核对、预览和通知验证。iOS 构建提供[未签名侧载工作流](.github/workflows/ios-sideload-ipa.yml)与[签名发布/TestFlight 工作流](.github/workflows/ios-release-ipa.yml)。
 
 ## 验证入口
 

@@ -14,6 +14,7 @@ import {
   Linking,
   Platform,
   ScrollView,
+  Share,
   StyleSheet,
   View,
 } from 'react-native'
@@ -38,19 +39,23 @@ import {
   ShieldCheck,
   ShieldOff,
   Unlink,
+  Wifi,
 } from 'lucide-react-native'
 import { FocusablePressable as Pressable } from './gestures'
 import {
   defaultLink,
+  discoverLanHosts,
   getNetworkProxy,
   parsePairingUrl,
   setNetworkProxy,
   testNetworkProxy,
   transport,
   type DeviceAuth,
+  type DiscoveredLanHost,
   type NetworkProxyConfig,
   type NetworkProxyMode,
 } from '../../modules/kivio-transport'
+import { DeviceEmblem } from './deviceEmblem'
 import {
   DEFAULT_NETWORK_PROXY,
   formatProxySummary,
@@ -60,6 +65,7 @@ import {
 } from '../core/networkProxy'
 import { stage } from '../stage'
 import { mobile, type Host } from '../core'
+import { formatDiagnosticsReport } from '../core/diagnostics'
 import { platform } from './catalog'
 import { ShimmerLabel, ThinkingOrb, TopSyncBar, useMotionActive } from './chatLoading'
 import { formatElapsed, useSecondClock } from './motionClock'
@@ -201,6 +207,9 @@ export function Pair() {
   const [step, show] = useState<PairStep>({ kind: 'choose' })
   const [error, fail] = useState('')
   const [edited, checkAddress] = useState(false)
+  const [lanHosts, setLanHosts] = useState<DiscoveredLanHost[]>([])
+  const [lanScanning, setLanScanning] = useState(false)
+  const [lanScanned, setLanScanned] = useState(false)
   const { run, busy } = useAction()
   const stepId = useRef(0)
   const id = stepId.current
@@ -330,6 +339,43 @@ export function Pair() {
       else if (step.kind !== 'choose') move({ kind: 'choose' })
     }, failHere)
   const manual = () => move({ kind: 'manual', address: '' })
+  const scanLan = useCallback(() => {
+    setLanScanning(true)
+    void discoverLanHosts(1600)
+      .then((found) => {
+        setLanHosts(Array.isArray(found) ? found : [])
+        setLanScanned(true)
+      })
+      .catch(() => {
+        setLanHosts([])
+        setLanScanned(true)
+      })
+      .finally(() => setLanScanning(false))
+  }, [])
+  useEffect(() => {
+    if (visible && step.kind === 'choose' && !lanScanned && !lanScanning) {
+      scanLan()
+    }
+  }, [visible, step.kind, lanScanned, lanScanning, scanLan])
+  const probeAddress = useCallback(
+    (rawAddress: string) => {
+      const address = httpsAddress(rawAddress)
+      if (!address) return
+      void run(async () => {
+        fail('')
+        const target = await transport.probe(address)
+        if (id !== stepId.current) return
+        move({
+          kind: 'confirm',
+          address,
+          target,
+          code: '',
+          scanned: false,
+        })
+      }, failHere)
+    },
+    [id, move, run],
+  )
   function verify() {
     if (step.kind !== 'manual' && step.kind !== 'review') return
     Keyboard.dismiss()
@@ -416,6 +462,76 @@ export function Pair() {
                   'Use a trusted HTTPS address (recommended: enable Tailscale HTTPS on your computer and scan).',
                 )}
               </Txt>
+            </SurfaceCard>
+            <SurfaceCard style={{ padding: 14, gap: 10 }}>
+              <View style={[styles.row, { justifyContent: 'space-between', gap: 8 }]}>
+                <View style={[styles.row, { gap: 8, flex: 1 }]}>
+                  <Wifi size={16} strokeWidth={1.85} color={c.accent} />
+                  <Txt kind="label" style={{ color: c.text }}>
+                    {t('附近局域网电脑', 'Nearby on local network')}
+                  </Txt>
+                </View>
+                <Button
+                  variant="plain"
+                  icon={RefreshCw}
+                  busy={lanScanning}
+                  disabled={lanScanning || busy}
+                  label={lanScanning ? t('扫描中…', 'Scanning…') : t('重新扫描', 'Rescan')}
+                  onPress={scanLan}
+                />
+              </View>
+              {lanHosts.length > 0 ? (
+                <View style={{ marginHorizontal: -14 }}>
+                  {lanHosts.map((host, idx) => {
+                    const httpsUrl = host.tailscaleHttpsUrl
+                    const meta = join(
+                      host.os ? platform(host.os) : undefined,
+                      host.machine,
+                      httpsUrl
+                        ? t('支持 Tailscale HTTPS 直连', 'Tailscale HTTPS ready')
+                        : t('仅局域网 HTTP · 需开启 Tailscale HTTPS 或用 Link', 'LAN HTTP only · enable Tailscale HTTPS or use Link'),
+                    )
+                    return (
+                      <Row
+                        key={host.environmentId}
+                        inset={false}
+                        hideBorder={idx === lanHosts.length - 1}
+                        leading={
+                          <DeviceEmblem
+                            environmentId={host.environmentId}
+                            allIds={lanHosts.map((h) => h.environmentId)}
+                            online={Boolean(httpsUrl)}
+                            size={24}
+                          />
+                        }
+                        leadingWidth={24}
+                        title={host.label}
+                        subtitle={meta}
+                        chevron={Boolean(httpsUrl)}
+                        disabled={busy}
+                        onPress={() => {
+                          if (httpsUrl) {
+                            probeAddress(httpsUrl)
+                          } else {
+                            fail(
+                              t(
+                                `已发现「${host.label}」，但该电脑仅开启了局域网 HTTP。请在电脑端「设置 → 远程访问」开启 Tailscale HTTPS，或改用 Kivio Link 连接。`,
+                                `Found "${host.label}" over LAN HTTP only. Enable Tailscale HTTPS in desktop Remote Access settings, or sign in with Kivio Link.`,
+                              ),
+                            )
+                          }
+                        }}
+                      />
+                    )
+                  })}
+                </View>
+              ) : (
+                <Txt kind="meta" style={{ color: c.muted }}>
+                  {lanScanning
+                    ? t('正在扫描同一 Wi-Fi 下开启远程访问的 Kivio 电脑…', 'Searching for Kivio computers on this Wi-Fi…')
+                    : t('暂未发现附近电脑。请确保电脑在同一 Wi-Fi 且已开启远程访问。', 'No computers found nearby. Ensure Remote Access is enabled on the same Wi-Fi.')}
+                </Txt>
+              )}
             </SurfaceCard>
             {denied && (
               <Txt accessibilityLiveRegion="polite" kind="label" style={{ color: c.secondary }}>
@@ -1174,7 +1290,7 @@ function notifyProxyListeners(config: NetworkProxyConfig) {
 export function Settings({ asTab = false }: { asTab?: boolean } = {}) {
   const state = useDirectory()
   const { open, back, selection } = useFlow()
-  const { t, c, settings, change, reduceMotion } = useKit()
+  const { t, c, settings, change, reduceMotion, notice, feedback } = useKit()
   const { rail } = useLayoutMetrics()
   const insets = useSafeAreaInsets()
   const scroll = useRef<React.ElementRef<typeof ScrollView>>(null)
@@ -1353,6 +1469,45 @@ export function Settings({ asTab = false }: { asTab?: boolean } = {}) {
             </View>
           )
         })}
+        <Section title={t('诊断与排查', 'Diagnostics')} />
+        <Row
+          icon={Copy}
+          title={t('复制脱敏诊断报告', 'Copy sanitized diagnostics')}
+          subtitle={t(
+            '仅含版本号、连接状态、错误码与最近会话事件，不包含聊天内容与凭证',
+            'Version, connection status, and recent error codes only — no chat content or tokens',
+          )}
+          onPress={() => {
+            const report = formatDiagnosticsReport(mobile.snapshot(), {
+              version: '1.0.11 (18)',
+              os: Platform.OS,
+              osVersion: Platform.Version,
+              proxyMode: proxySummary.mode,
+            })
+            void Clipboard.setStringAsync(report)
+              .then(() => {
+                feedback('confirm')
+                notice(t('已复制脱敏诊断报告', 'Diagnostics report copied'))
+              })
+              .catch(() => notice(t('复制失败', 'Could not copy')))
+          }}
+        />
+        <Row
+          icon={ExternalLink}
+          title={t('分享脱敏诊断报告', 'Share diagnostics report')}
+          onPress={() => {
+            const report = formatDiagnosticsReport(mobile.snapshot(), {
+              version: '1.0.11 (18)',
+              os: Platform.OS,
+              osVersion: Platform.Version,
+              proxyMode: proxySummary.mode,
+            })
+            void Share.share({
+              title: 'Kivio Mobile Diagnostics',
+              message: report,
+            }).catch(() => {})
+          }}
+        />
         {state.account && (
           <View style={[layout.group, { marginTop: 16 }]}>
             <Button

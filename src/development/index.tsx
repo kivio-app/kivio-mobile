@@ -23,6 +23,8 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  GitBranch,
+  GitCommitHorizontal,
   MessageSquareQuote,
   RefreshCw,
   Square,
@@ -41,6 +43,7 @@ import {
   ListPaneWidth,
   Row,
   SearchBar,
+  Segments,
   SurfaceCard,
   Txt,
   styles,
@@ -700,6 +703,68 @@ function Document({
   )
 }
 
+type GitCommitRow = {
+  sha: string
+  shortSha: string
+  subject: string
+  authorName: string
+  authorDate: string
+  refs: string[]
+}
+
+type GitBranchRow = {
+  name: string
+  current: boolean
+  upstream: string
+  ahead: number
+  behind: number
+}
+
+function parseGitCommits(raw: unknown): GitCommitRow[] {
+  const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined
+  const list = Array.isArray(rec?.commits) ? rec.commits : []
+  const out: GitCommitRow[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const r = item as Record<string, unknown>
+    const sha = typeof r.sha === 'string' ? r.sha : ''
+    if (!sha) continue
+    out.push({
+      sha,
+      shortSha: typeof r.shortSha === 'string' && r.shortSha ? r.shortSha : sha.slice(0, 7),
+      subject: typeof r.subject === 'string' ? r.subject : sha.slice(0, 7),
+      authorName: typeof r.authorName === 'string' ? r.authorName : '',
+      authorDate: typeof r.authorDate === 'string' ? r.authorDate : '',
+      refs: Array.isArray(r.refs) ? r.refs.filter((x): x is string => typeof x === 'string') : [],
+    })
+  }
+  return out
+}
+
+function parseGitBranches(raw: unknown): { branches: GitBranchRow[]; defaultBranch: string; remotes: string[] } {
+  const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined
+  const list = Array.isArray(rec?.branches) ? rec.branches : []
+  const branches: GitBranchRow[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const r = item as Record<string, unknown>
+    const name = typeof r.name === 'string' ? r.name : ''
+    if (!name) continue
+    branches.push({
+      name,
+      current: r.current === true,
+      upstream: typeof r.upstream === 'string' ? r.upstream : '',
+      ahead: typeof r.ahead === 'number' && Number.isFinite(r.ahead) ? r.ahead : 0,
+      behind: typeof r.behind === 'number' && Number.isFinite(r.behind) ? r.behind : 0,
+    })
+  }
+  return {
+    branches,
+    defaultBranch: typeof rec?.defaultBranch === 'string' ? rec.defaultBranch : '',
+    remotes: Array.isArray(rec?.remotes) ? rec.remotes.filter((x): x is string => typeof x === 'string') : [],
+  }
+}
+
 function Changes({ dock, props, goBack, online, cap }: Navigable) {
   const { t, c } = useKit()
   const insets = useSafeAreaInsets()
@@ -707,31 +772,62 @@ function Changes({ dock, props, goBack, online, cap }: Navigable) {
   const split = detailWidth >= 700
   const listWidth = Math.min(300, Math.max(240, Math.round(detailWidth * 0.34)))
   const { busy, run } = useAction()
+  const [gitTab, setGitTab] = useState<'changes' | 'commits' | 'branches'>('changes')
+  const [selectedCommit, setSelectedCommit] = useState<GitCommitRow | null>(null)
   const [path, choose] = useState<string>()
   const [context, expand] = useState<{ file: PatchFile; source: string[] }>()
   const state = useLoad(
     async () => {
-      const current = props.diffId ? undefined : object(await dock('dock_git_diff', { mode: 'working_tree' }))
-      const patch = current ? current.patch : await dock('chat_get_turn_diff', { diffId: props.diffId })
+      if (props.diffId) {
+        const patch = await dock('chat_get_turn_diff', { diffId: props.diffId })
+        check(typeof patch === 'string')
+        return { files: parsePatch(patch), truncated: false, patch }
+      }
+      if (gitTab === 'commits' && selectedCommit) {
+        const res = object(await dock('dock_git_commit_diff', { commit: selectedCommit.sha }))
+        const patch = res.patch
+        check(typeof patch === 'string')
+        return { files: parsePatch(patch), truncated: res.truncated === true, patch }
+      }
+      const current = object(await dock('dock_git_diff', { mode: 'working_tree' }))
+      const patch = current.patch
       check(typeof patch === 'string')
-      return { files: parsePatch(patch), truncated: current?.truncated === true, patch }
+      return { files: parsePatch(patch), truncated: current.truncated === true, patch }
     },
-    [dock, props.diffId],
-    online,
+    [dock, props.diffId, gitTab, selectedCommit?.sha],
+    online && (Boolean(props.diffId) || gitTab === 'changes' || (gitTab === 'commits' && Boolean(selectedCommit))),
+  )
+  const commitsState = useLoad(
+    async () => parseGitCommits(await dock('dock_git_log', { limit: 40, skip: 0, allBranches: false })),
+    [dock],
+    online && !props.diffId && gitTab === 'commits' && !selectedCommit,
+  )
+  const branchesState = useLoad(
+    async () => parseGitBranches(await dock('dock_git_branches', {})),
+    [dock],
+    online && !props.diffId && gitTab === 'branches',
   )
   const chosenFile = state.data?.files.find((x) => x.path === path)
   const file = chosenFile ?? (split ? state.data?.files[0] : undefined)
   useEffect(() => {
     goBack.current = () => {
-      if (split || !chosenFile) return false
-      choose(undefined)
-      expand(undefined)
-      return true
+      if (!split && chosenFile) {
+        choose(undefined)
+        expand(undefined)
+        return true
+      }
+      if (gitTab === 'commits' && selectedCommit) {
+        setSelectedCommit(null)
+        choose(undefined)
+        expand(undefined)
+        return true
+      }
+      return false
     }
     return () => {
       goBack.current = null
     }
-  }, [split, chosenFile])
+  }, [split, chosenFile, gitTab, selectedCommit])
   useEffect(() => {
     if (!state.busy && state.data && !chosenFile && path) choose(undefined)
   }, [state.data, state.busy, chosenFile, path])
@@ -740,9 +836,121 @@ function Changes({ dock, props, goBack, online, cap }: Navigable) {
     () => (file && expanded ? contextLines(file.lines, expanded) : file?.lines),
     [file, expanded],
   )
-  if (!state.data && !online) return <Empty title={t('重新连接后查看改动', 'Reconnect to view changes')} />
+  const gitTabs = ['changes', 'commits', 'branches'] as const
+  const tabHeader = !props.diffId ? (
+    <View style={{ paddingHorizontal: 20, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: c.border }}>
+      <Segments
+        noMargin
+        variant="pill"
+        index={gitTabs.indexOf(gitTab)}
+        onChange={(i) => {
+          const next = gitTabs[i] ?? 'changes'
+          setGitTab(next)
+          setSelectedCommit(null)
+          choose(undefined)
+          expand(undefined)
+        }}
+        items={[t('当前改动', 'Changes'), t('提交历史', 'Commits'), t('分支', 'Branches')]}
+      />
+    </View>
+  ) : null
+
+  if (!props.diffId && gitTab === 'branches') {
+    return (
+      <>
+        {tabHeader}
+        {!branchesState.data && !online ? (
+          <Empty title={t('重新连接后查看分支', 'Reconnect to view branches')} />
+        ) : !branchesState.data || branchesState.failure ? (
+          <Loading state={branchesState} variant="code" label={t('正在读取分支…', 'Loading branches…')} />
+        ) : (
+          <FlatList
+            data={branchesState.data.branches}
+            contentContainerStyle={{ paddingBottom: 24 + insets.bottom, flexGrow: 1 }}
+            keyExtractor={(b) => b.name}
+            ListEmptyComponent={<Empty icon={GitBranch} title={t('未找到本地分支', 'No local branches')} />}
+            renderItem={({ item }) => {
+              const sync = join(
+                item.upstream || undefined,
+                item.ahead > 0 ? `↑${item.ahead}` : undefined,
+                item.behind > 0 ? `↓${item.behind}` : undefined,
+                item.name === branchesState.data?.defaultBranch ? t('默认', 'Default') : undefined,
+              )
+              return (
+                <Row
+                  icon={GitBranch}
+                  iconColor={item.current ? c.accent : c.muted}
+                  title={item.name}
+                  subtitle={sync || undefined}
+                  right={
+                    item.current ? (
+                      <Txt kind="meta" style={{ color: c.accent, fontWeight: '600' }}>
+                        {t('当前', 'Current')}
+                      </Txt>
+                    ) : undefined
+                  }
+                />
+              )
+            }}
+          />
+        )}
+      </>
+    )
+  }
+
+  if (!props.diffId && gitTab === 'commits' && !selectedCommit) {
+    return (
+      <>
+        {tabHeader}
+        {!commitsState.data && !online ? (
+          <Empty title={t('重新连接后查看提交历史', 'Reconnect to view commits')} />
+        ) : !commitsState.data || commitsState.failure ? (
+          <Loading state={commitsState} variant="code" label={t('正在读取提交历史…', 'Loading commits…')} />
+        ) : (
+          <FlatList
+            data={commitsState.data}
+            contentContainerStyle={{ paddingBottom: 24 + insets.bottom, flexGrow: 1 }}
+            keyExtractor={(item) => item.sha}
+            ListEmptyComponent={<Empty icon={GitCommitHorizontal} title={t('暂无提交记录', 'No commits found')} />}
+            renderItem={({ item }) => (
+              <Row
+                icon={GitCommitHorizontal}
+                title={item.subject}
+                titleLines={2}
+                subtitle={join(item.shortSha, item.authorName, item.refs.slice(0, 2).join(', '))}
+                right={
+                  <Txt kind="meta" style={{ fontVariant: ['tabular-nums'] }}>
+                    {item.authorDate.slice(0, 10)}
+                  </Txt>
+                }
+                chevron
+                onPress={() => {
+                  choose(undefined)
+                  expand(undefined)
+                  setSelectedCommit(item)
+                }}
+              />
+            )}
+          />
+        )}
+      </>
+    )
+  }
+
+  if (!state.data && !online)
+    return (
+      <>
+        {tabHeader}
+        <Empty title={t('重新连接后查看改动', 'Reconnect to view changes')} />
+      </>
+    )
   if (!state.data || state.failure)
-    return <Loading state={state} variant="code" label={t('正在读取改动…', 'Loading diff…')} />
+    return (
+      <>
+        {tabHeader}
+        <Loading state={state} variant="code" label={t('正在读取改动…', 'Loading diff…')} />
+      </>
+    )
   const diffView = file && lines ? (
     <View style={styles.page}>
       <View
@@ -775,7 +983,7 @@ function Changes({ dock, props, goBack, online, cap }: Navigable) {
         <Empty icon={FileCode} title={t('没有文本改动', 'No text changes')} />
       ) : (
         <>
-          {!props.diffId && !expanded && (
+          {!props.diffId && !selectedCommit && !expanded && (
             <View style={{ paddingHorizontal: 20, paddingTop: 8, paddingBottom: 4 }}>
               <Button
                 label={t('展开前后 8 行上下文', 'Expand 8 context lines')}
@@ -836,6 +1044,38 @@ function Changes({ dock, props, goBack, online, cap }: Navigable) {
   )
   return (
     <>
+      {tabHeader}
+      {selectedCommit && (
+        <View
+          style={[
+            styles.row,
+            {
+              paddingHorizontal: 20,
+              paddingVertical: 8,
+              backgroundColor: c.surface,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderColor: c.border,
+              gap: 8,
+            },
+          ]}
+        >
+          <Txt kind="mono" style={{ fontSize: 12, color: c.accent, fontWeight: '600' }}>
+            {selectedCommit.shortSha}
+          </Txt>
+          <Txt kind="meta" numberOfLines={1} style={{ flex: 1, color: c.text }}>
+            {selectedCommit.subject}
+          </Txt>
+          <Button
+            variant="plain"
+            label={t('返回列表', 'Back')}
+            onPress={() => {
+              setSelectedCommit(null)
+              choose(undefined)
+              expand(undefined)
+            }}
+          />
+        </View>
+      )}
       {state.data.truncated && (
         <Txt style={{ color: c.danger, paddingHorizontal: 20, paddingVertical: 6 }}>
           {t('电脑截断了这份差异', 'Patch truncated by host')}

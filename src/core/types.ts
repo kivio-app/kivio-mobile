@@ -249,6 +249,7 @@ export interface Chat {
   statusNote?: string
   retryStatus?: RetryStatus
   compacting?: boolean
+  compactionError?: string
   cliConnectingAgent?: string
   todos?: TodoItem[]
   plan?: PlanState
@@ -523,4 +524,18 @@ export interface Mobile {
     conversationId: string,
     input: { agentId: string; model?: string; providerId?: string; reasoning?: string },
   ): Promise<void>
+  updateConversation?(
+    key: string,
+    conversationId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean },
+  ): Promise<void>
+  deleteConversation?(key: string, conversationId: string): Promise<void>
+  forkConversation?(
+    key: string,
+    conversationId: string,
+    messageId: string,
+    options?: { excludeAnchor?: boolean; createWorktree?: boolean; worktreeRepository?: string },
+  ): Promise<{ id: string; warning?: string }>
+  compressContext?(key: string, conversationId: string): Promise<void>
+  clearContext?(key: string, conversationId: string): Promise<void>
 }

@@ -1151,10 +1151,10 @@ test('A4 malformed caches cannot advance shell resume cursor, independent journa
   await mobile.open('B', 'conv')
   await wait(525)
   mobile.stop()
-  const key = 'mobile.1.A.cache'
-  const cache = JSON.parse(store.saved.get(key)!)
-  cache.chats.conv.messages[0].content = { bad: true }
-  store.saved.set(key, JSON.stringify(cache))
+  const chatKey = 'mobile.1.A.chat.conv'
+  const chatEntry = JSON.parse(store.saved.get(chatKey)!)
+  chatEntry.chat.messages[0].content = { bad: true }
+  store.saved.set(chatKey, JSON.stringify(chatEntry))
   const cursors = new Map<string, number | undefined>()
   const subscribe = native.subscribe!
   native.subscribe = async (...args) => {
@@ -2674,4 +2674,69 @@ test('attachment uploads route supported pasted image MIME types to chat_save_pa
     { cmd: 'chat_save_pasted_attachment', name: 'modern.avif', mimeType: undefined },
     { cmd: 'chat_save_pasted_attachment', name: 'notes.pdf', mimeType: undefined },
   ])
+})
+
+test('partitioned offline cache writes shell and individual chat files incrementally and supports conversation mutations', async (t) => {
+  const { mobile, native, start, host, store } = environment()
+  t.after(() => mobile.stop())
+  const writes: string[] = []
+  const origWrite = native.write!
+  native.write = async (k, v) => {
+    writes.push(k)
+    return origWrite(k, v)
+  }
+  const calls: { cmd: string; args: Record<string, unknown> }[] = []
+  const origRpc = native.rpc!
+  native.rpc = async (...p) => {
+    const [, , cmd, args] = p
+    if (
+      cmd === 'chat_update_conversation' ||
+      cmd === 'chat_delete_conversation' ||
+      cmd === 'chat_fork_conversation' ||
+      cmd === 'chat_compress_context' ||
+      cmd === 'chat_clear_context'
+    ) {
+      calls.push({ cmd, args: args ?? {} })
+      if (cmd === 'chat_fork_conversation') {
+        return { success: true, conversation: { id: 'conv-forked' }, warning: 'Worktree created' }
+      }
+      return { success: true }
+    }
+    return origRpc(...p)
+  }
+
+  await start()
+  await mobile.open('A', 'conv')
+  mobile.prepareBackground?.()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(store.saved.has('mobile.1.A.cache'))
+  assert.ok(store.saved.has('mobile.1.A.chat.conv'))
+  const shellJson = JSON.parse(store.saved.get('mobile.1.A.cache')!)
+  assert.equal(shellJson.schema, 2)
+  assert.deepEqual(shellJson.chatIds, ['conv'])
+  assert.equal(shellJson.chats, undefined)
+
+  // Calling flush again without changes performs zero redundant disk writes
+  writes.length = 0
+  mobile.prepareBackground?.()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(writes.length, 0)
+
+  await mobile.updateConversation?.('A', 'conv', { title: 'Renamed', pinned: true })
+  const forked = await mobile.forkConversation?.('A', 'conv', 'm1', { createWorktree: true })
+  assert.deepEqual(forked, { id: 'conv-forked', warning: 'Worktree created' })
+  await mobile.compressContext?.('A', 'conv')
+  await mobile.clearContext?.('A', 'conv')
+  await mobile.deleteConversation?.('A', 'conv')
+  assert.equal(host('A').chats.conv, undefined)
+  assert.deepEqual(
+    calls.map((c) => c.cmd),
+    [
+      'chat_update_conversation',
+      'chat_fork_conversation',
+      'chat_compress_context',
+      'chat_clear_context',
+      'chat_delete_conversation',
+    ],
+  )
 })

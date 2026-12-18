@@ -213,6 +213,9 @@ actor Hub {
       let latencyMs = try await wire.testProxy(candidate, target: target)
       return ["latencyMs": latencyMs]
     case "fetchPreview": return try await wire.fetchPreview(base(), p.text("path"))
+    case "discoverLanHosts":
+      let timeoutMs = (p["timeoutMs"] as? NSNumber)?.intValue ?? 1600
+      return await LanDiscovery.discover(timeoutMs: timeoutMs)
     case "verificationCode": return try Proof(stored: device(id).text("proof")).verification
     case "probe": return try await wire.probe(base())
     case "pair": return try await pair(p)

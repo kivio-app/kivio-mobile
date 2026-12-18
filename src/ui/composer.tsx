@@ -107,6 +107,7 @@ import {
   IconButton,
   Row,
   Sheet,
+  Toggle,
   Txt,
   styles,
   touch,
@@ -182,7 +183,11 @@ const composerStyles = StyleSheet.create({
   },
 })
 
-async function pick(source: AttachmentSource, existingEncodedBytes = 0): Promise<Upload[]> {
+async function pick(
+  source: AttachmentSource,
+  existingEncodedBytes = 0,
+  compressImages = true,
+): Promise<Upload[]> {
   let picked: PickedAsset[]
   if (source === 'files') {
     const result = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true })
@@ -191,14 +196,16 @@ async function pick(source: AttachmentSource, existingEncodedBytes = 0): Promise
   } else {
     if (source === 'camera' && !(await Picker.requestCameraPermissionsAsync()).granted)
       throw new Error('PERMISSION')
+    const quality = compressImages ? 0.72 : 1
     const result =
       source === 'camera'
-        ? await Picker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.82 })
+        ? await Picker.launchCameraAsync({ mediaTypes: ['images'], quality, exif: false })
         : await Picker.launchImageLibraryAsync({
             mediaTypes: ['images'],
             allowsMultipleSelection: true,
             selectionLimit: 8,
-            quality: 0.85,
+            quality,
+            exif: false,
             preferredAssetRepresentationMode:
               Picker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
           })
@@ -602,6 +609,7 @@ export const Composer = memo(function Composer({
   const files = useAction()
   const [undo, allowUndo] = useState<{ name: string; before: Upload[]; after: Upload[] | null }>()
   const [menu, setMenu] = useState<'add' | 'skills' | 'sendMode' | number>()
+  const [compressImages, setCompressImages] = useState(true)
   const [menuDismissing, setMenuDismissing] = useState(false)
   const restoreSheetFocusRef = useRef(true)
   const dismissWaiterRef = useRef<DismissWaiter | null>(null)
@@ -1127,7 +1135,7 @@ export const Composer = memo(function Composer({
       load(true)
       const latestBefore = routesOf(mobile.snapshot()).find((x) => x.key === h.key)
       const currentUploads = latestBefore?.uploads[id] ?? uploads
-      const added = await pick(source, encodedUploadsBytes(currentUploads))
+      const added = await pick(source, encodedUploadsBytes(currentUploads), compressImages)
       if (!mounted.current || scopeRef.current !== scope || attachSeqRef.current !== op || !added.length) return
       const latestAfter = routesOf(mobile.snapshot()).find((x) => x.key === h.key)
       const baseUploads = latestAfter?.uploads[id] ?? currentUploads
@@ -2111,6 +2119,16 @@ export const Composer = memo(function Composer({
                     icon={FileText}
                     onPress={() => attach('files')}
                   />
+                  <Row
+                    title={t('压缩图片上传', 'Compress photos')}
+                    subtitle={
+                      compressImages
+                        ? t('标准压缩，更省流量与内存（推荐）', 'Balanced compression for faster uploads')
+                        : t('发送原图，可能更快触及 16MB 附件上限', 'Original quality; may hit the 16MB cap sooner')
+                    }
+                    right={<Toggle value={compressImages} onValueChange={setCompressImages} />}
+                    onPress={() => setCompressImages((v) => !v)}
+                  />
                 </>
               ) : (
                 <Row
@@ -2131,7 +2149,7 @@ export const Composer = memo(function Composer({
                     }}
                   />
                   <Row
-                    title={t('引用文件、Bot 或插件 (@)', 'Mention file, Bot, or plugin (@)')}
+                    title={t('引用文件、历史对话、Bot 或插件 (@)', 'Mention file, chat, Bot, or plugin (@)')}
                     icon={AtSign}
                     onPress={() => {
                       show(undefined)

@@ -840,5 +840,78 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
         void s.resync()
       })
     },
+    async updateConversation(key, cid, patch) {
+      const s = session(key)
+      id(cid)
+      const args: Record<string, unknown> = { conversationId: cid }
+      if (patch.title !== undefined) {
+        const clean = patch.title.trim()
+        check(clean.length > 0 && clean.length <= 200, 'INVALID')
+        args.title = clean
+      }
+      if (patch.pinned !== undefined) args.pinned = patch.pinned
+      if (patch.archived !== undefined) args.archived = patch.archived
+      return s.exclusive('conv-update:' + cid, async () => {
+        await s.request(true)('chat_update_conversation', args, s.uuid())
+        if (patch.archived === true) {
+          s.removeConversationLocal(cid)
+        } else if (s.state.chats[cid]) {
+          await s.open(cid, undefined, true, false).catch(ignored)
+        }
+        void s.resync()
+      })
+    },
+    async deleteConversation(key, cid) {
+      const s = session(key)
+      id(cid)
+      return s.exclusive('conv-delete:' + cid, async () => {
+        await s.request(true)('chat_delete_conversation', { conversationId: cid }, s.uuid())
+        s.removeConversationLocal(cid)
+        void s.resync()
+      })
+    },
+    async forkConversation(key, cid, messageId, options) {
+      const s = session(key)
+      id(cid)
+      id(messageId)
+      return s.exclusive('conv-fork:' + cid, async () => {
+        const raw = object(
+          await s.request(true)(
+            'chat_fork_conversation',
+            {
+              conversationId: cid,
+              messageId,
+              excludeAnchor: options?.excludeAnchor ?? null,
+              createWorktree: options?.createWorktree ?? false,
+              worktreeRepository: options?.worktreeRepository ?? null,
+            },
+            s.uuid(),
+          ),
+        )
+        const conv = record(raw.conversation) ? raw.conversation : raw
+        const nextId = str(conv.id)
+        if (raw.success === false || !nextId) {
+          throw Object.assign(new Error(str(raw.error) || 'FORK_FAILED'), { code: 'INVALID' })
+        }
+        void s.resync()
+        return { id: nextId, ...(str(raw.warning) ? { warning: str(raw.warning) } : {}) }
+      })
+    },
+    async compressContext(key, cid) {
+      const s = session(key)
+      id(cid)
+      return s.exclusive('conv-compact:' + cid, async () => {
+        await s.request(true)('chat_compress_context', { conversationId: cid }, s.uuid())
+        await s.open(cid, undefined, true, false).catch(ignored)
+      })
+    },
+    async clearContext(key, cid) {
+      const s = session(key)
+      id(cid)
+      return s.exclusive('conv-clear:' + cid, async () => {
+        await s.request(true)('chat_clear_context', { conversationId: cid }, s.uuid())
+        await s.open(cid, undefined, true, false).catch(ignored)
+      })
+    },
   }
 }

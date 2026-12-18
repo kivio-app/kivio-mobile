@@ -32,12 +32,14 @@ import {
   type Write,
 } from './journal'
 import * as work from './work'
-import { readCache } from './cache'
+import { readCache, readChatCache } from './cache'
+import { recordDiagnostic } from './diagnostics'
 
 type Timer = ReturnType<typeof setTimeout>
 const drop = () => {}
 const failure = (code: string) => Object.assign(new Error(code), { code })
 const snapshotKey = (key: string) => 'mobile.1.' + key + '.cache'
+const chatSnapshotKey = (key: string, cid: string) => 'mobile.1.' + key + '.chat.' + cid
 const previewLifetime = 3000
 function blank(r: Registration): Host {
   return {
@@ -120,6 +122,9 @@ export class Session {
   private watchId = 0
   private watchWrites = Promise.resolve()
   private dockFlags = new Map<string, Row>()
+  private cachedShellJson = ''
+  private cachedChatIds = new Set<string>()
+  private cachedChatRefs = new Map<string, Chat>()
   constructor(
     r: Registration,
     private native: Transport,
@@ -211,85 +216,114 @@ export class Session {
   private persist() {
     this.timer('cache', 450, () => this.flushCache())
   }
+  private compactChatForCache(c: Chat) {
+    const {
+      statusNote: _statusNote,
+      retryStatus: _retryStatus,
+      compacting: _compacting,
+      compactionError: _compactionError,
+      cliConnectingAgent: _cliConnectingAgent,
+      todos,
+      plan,
+      goal,
+      contextUsage,
+      compactions,
+      ...persisted
+    } = c
+    return {
+      ...persisted,
+      ...(todos?.length ? { todos: todos.slice(0, 40) } : {}),
+      ...(plan
+        ? {
+            plan: {
+              mode: plan.mode,
+              status: plan.status,
+              updatedAt: plan.updatedAt,
+              ...(plan.title ? { title: plan.title.slice(0, 240) } : {}),
+              ...(plan.path ? { path: plan.path.slice(0, 512) } : {}),
+              ...(plan.plan ? { plan: plan.plan.slice(0, 16384) } : {}),
+            },
+          }
+        : {}),
+      ...(goal
+        ? {
+            goal: {
+              id: goal.id,
+              objective: goal.objective.slice(0, 1024),
+              status: goal.status,
+              updatedAt: goal.updatedAt,
+              ...(goal.progressSummary ? { progressSummary: goal.progressSummary.slice(0, 512) } : {}),
+              ...(goal.statusReason ? { statusReason: goal.statusReason.slice(0, 512) } : {}),
+              criteria: goal.criteria.slice(0, 30).map((cr) => ({
+                id: cr.id,
+                text: cr.text.slice(0, 512),
+                verified: cr.verified,
+                ...(cr.evidence ? { evidence: cr.evidence.slice(0, 512) } : {}),
+              })),
+            },
+          }
+        : {}),
+      ...(contextUsage ? { contextUsage } : {}),
+      ...(compactions?.length
+        ? {
+            compactions: compactions.slice(-24).map((cm) => ({
+              ...cm,
+              ...(cm.summary ? { summary: cm.summary.slice(0, 2048) } : {}),
+            })),
+          }
+        : {}),
+      messages: c.messages.slice(-48).map(({ artifacts: _artifacts, ...m }) => ({
+        ...m,
+        ...(m.reasoning ? { reasoning: m.reasoning.slice(0, 8192) } : {}),
+        tools: m.tools?.map(({ name, id, status }) => ({ name, id, status })),
+        attachments: m.attachments?.map(({ name, mimeType }) =>
+          mimeType ? { name, mimeType } : { name },
+        ),
+      })),
+      hasMore: c.hasMore || c.messages.length > 48,
+    }
+  }
   private flushCache() {
     const { threads, sets, bots, projects, lastSync, tasks, notices, unread, pending, chats } = this.state
     if (!this.directory || !lastSync) return
     const recent = Object.values(chats)
       .sort((a, b) => Number(b.id === this.focus) - Number(a.id === this.focus) || b.updatedAt - a.updatedAt)
       .slice(0, 16)
-    const compact = Object.fromEntries(
-      recent.map((c) => {
-        const {
-          statusNote: _statusNote,
-          retryStatus: _retryStatus,
-          compacting: _compacting,
-          cliConnectingAgent: _cliConnectingAgent,
-          todos,
-          plan,
-          goal,
-          contextUsage,
-          compactions,
-          ...persisted
-        } = c
-        return [
-          c.id,
+    const nextChatIds = recent.map((c) => c.id)
+    const nextChatIdSet = new Set(nextChatIds)
+
+    // Host content can contain short-lived URLs. Never persist signed URLs or credentials.
+    const sanitize = (_key: string, value: unknown) =>
+      typeof value === 'string' && !isPlain(value) ? '…' : value
+
+    const dirtyWrites: { key: string; payload: string }[] = []
+    for (const c of recent) {
+      if (this.cachedChatRefs.get(c.id) !== c) {
+        const payload = JSON.stringify(
           {
-            ...persisted,
-            ...(todos?.length ? { todos: todos.slice(0, 40) } : {}),
-            ...(plan
-              ? {
-                  plan: {
-                    mode: plan.mode,
-                    status: plan.status,
-                    updatedAt: plan.updatedAt,
-                    ...(plan.title ? { title: plan.title.slice(0, 240) } : {}),
-                    ...(plan.path ? { path: plan.path.slice(0, 512) } : {}),
-                    ...(plan.plan ? { plan: plan.plan.slice(0, 16384) } : {}),
-                  },
-                }
-              : {}),
-            ...(goal
-              ? {
-                  goal: {
-                    id: goal.id,
-                    objective: goal.objective.slice(0, 1024),
-                    status: goal.status,
-                    updatedAt: goal.updatedAt,
-                    ...(goal.progressSummary ? { progressSummary: goal.progressSummary.slice(0, 512) } : {}),
-                    ...(goal.statusReason ? { statusReason: goal.statusReason.slice(0, 512) } : {}),
-                    criteria: goal.criteria.slice(0, 30).map((cr) => ({
-                      id: cr.id,
-                      text: cr.text.slice(0, 512),
-                      verified: cr.verified,
-                      ...(cr.evidence ? { evidence: cr.evidence.slice(0, 512) } : {}),
-                    })),
-                  },
-                }
-              : {}),
-            ...(contextUsage ? { contextUsage } : {}),
-            ...(compactions?.length
-              ? {
-                  compactions: compactions.slice(-24).map((cm) => ({
-                    ...cm,
-                    ...(cm.summary ? { summary: cm.summary.slice(0, 2048) } : {}),
-                  })),
-                }
-              : {}),
-            messages: c.messages.slice(-48).map(({ artifacts: _artifacts, ...m }) => ({
-              ...m,
-              ...(m.reasoning ? { reasoning: m.reasoning.slice(0, 8192) } : {}),
-              tools: m.tools?.map(({ name, id, status }) => ({ name, id, status })),
-              attachments: m.attachments?.map(({ name, mimeType }) =>
-                mimeType ? { name, mimeType } : { name },
-              ),
-            })),
-            hasMore: c.hasMore || c.messages.length > 48,
+            schema: 2,
+            key: this.key,
+            environmentId: this.state.environmentId,
+            chat: this.compactChatForCache(c),
           },
-        ]
-      }),
-    )
-    const cache = {
-      schema: 1,
+          sanitize,
+        )
+        dirtyWrites.push({ key: chatSnapshotKey(this.key, c.id), payload })
+        this.cachedChatRefs.set(c.id, c)
+      }
+    }
+
+    const evicted: string[] = []
+    for (const oldId of this.cachedChatIds) {
+      if (!nextChatIdSet.has(oldId)) {
+        evicted.push(oldId)
+        this.cachedChatRefs.delete(oldId)
+      }
+    }
+    this.cachedChatIds = nextChatIdSet
+
+    const shellEnvelope = {
+      schema: 2,
       hostKeyId: this.state.hostKeyId,
       subjectId: this.subjectId,
       access: this.access,
@@ -314,15 +348,34 @@ export class Session {
         kind,
         createdAt,
       })),
-      chats: compact,
+      chatIds: nextChatIds,
     }
-    // Host content can contain short-lived URLs. Never persist signed URLs or credentials.
-    const snapshot = JSON.stringify(cache, (_key, value) =>
-      typeof value === 'string' && !isPlain(value) ? '…' : value,
-    )
+    const shellSnapshot = JSON.stringify(shellEnvelope, sanitize)
+    const shellChanged = shellSnapshot !== this.cachedShellJson
+    if (shellChanged) this.cachedShellJson = shellSnapshot
+
+    if (!shellChanged && !dirtyWrites.length && !evicted.length) return
+
     this.storage = this.storage
-      .then(() => this.native.write(snapshotKey(this.key), snapshot))
+      .then(async () => {
+        for (const item of dirtyWrites) {
+          await this.native.write(item.key, item.payload)
+        }
+        if (shellChanged) {
+          await this.native.write(snapshotKey(this.key), shellSnapshot)
+        }
+        for (const oldId of evicted) {
+          await this.native.removeFile(chatSnapshotKey(this.key, oldId)).catch(drop)
+        }
+      })
       .catch(() => this.patch({ error: '无法保存离线缓存' }))
+  }
+  private async clearPartitionedChatFiles() {
+    const ids = Array.from(this.cachedChatIds)
+    this.cachedChatIds.clear()
+    this.cachedChatRefs.clear()
+    this.cachedShellJson = ''
+    await Promise.all(ids.map((cid) => this.native.removeFile(chatSnapshotKey(this.key, cid)).catch(drop)))
   }
   private async restore() {
     try {
@@ -340,11 +393,25 @@ export class Session {
       }
       check(!cached.subjectId || cached.subjectId === this.subjectId)
       check(!cached.hostKeyId || cached.hostKeyId === this.state.hostKeyId)
-      const { shell, tasks, notices, unread, pending, chats, lastSync } = readCache(
+      const { shell, tasks, notices, unread, pending, chats: inlineChats, chatIds, lastSync } = readCache(
         cached,
         this.key,
         this.state.environmentId,
       )
+      let chats: Record<string, Chat> = inlineChats
+      if (chatIds) {
+        const loaded = await Promise.all(
+          chatIds.map(async (cid) => {
+            const rawChat = await this.native.read(chatSnapshotKey(this.key, cid))
+            if (!rawChat) throw failure('INVALID')
+            return [cid, readChatCache(JSON.parse(rawChat), this.key, this.state.environmentId, cid)] as const
+          }),
+        )
+        chats = Object.fromEntries(loaded)
+        this.cachedChatIds = new Set(chatIds)
+        this.cachedChatRefs = new Map(loaded)
+        this.cachedShellJson = text
+      }
       this.access = str(cached.access)
       this.directory = shell
       this.cachedAt = lastSync
@@ -440,11 +507,21 @@ export class Session {
     if (previous) await previous.catch(drop)
     await Promise.all([this.storage, this.journal.detach()])
     if (clear) {
-      await Promise.all([this.native.removeFile(snapshotKey(this.key)), this.journal.clear()])
+      await Promise.all([
+        this.native.removeFile(snapshotKey(this.key)),
+        this.clearPartitionedChatFiles(),
+        this.journal.clear(),
+      ])
     }
   }
   private lost(error: unknown) {
     const code = errorCode(error)
+    recordDiagnostic({
+      category: 'session',
+      event: code === 'REVOKED' ? 'revoked' : 'lost',
+      hostKind: this.state.kind,
+      code: code ?? 'NETWORK',
+    })
     if (code === 'REVOKED') {
       this.revoked()
       return
@@ -470,7 +547,10 @@ export class Session {
       this.positions = {}
       this.timeZone = undefined
       this.storage = this.storage
-        .then(() => this.native.write(snapshotKey(this.key), JSON.stringify({ restricted: status })))
+        .then(async () => {
+          await this.clearPartitionedChatFiles()
+          await this.native.write(snapshotKey(this.key), JSON.stringify({ restricted: status }))
+        })
         .catch(drop)
       this.patch({
         projects: [],
@@ -550,7 +630,12 @@ export class Session {
         this.models = []
         this.focus = undefined
         this.timeZone = undefined
-        this.storage = this.storage.then(() => this.native.removeFile(snapshotKey(this.key))).catch(drop)
+        this.storage = this.storage
+          .then(async () => {
+            await this.clearPartitionedChatFiles()
+            await this.native.removeFile(snapshotKey(this.key))
+          })
+          .catch(drop)
         this.patch({
           projects: [],
           sets: [],
@@ -606,6 +691,12 @@ export class Session {
         serverVersion: d.serverVersion,
         capabilities,
         error: this.journal.ready ? undefined : '本地记录不可用，已暂停发送',
+      })
+      recordDiagnostic({
+        category: 'session',
+        event: 'connected',
+        hostKind: this.state.kind,
+        detail: d.serverVersion,
       })
       const cursor = Date.now() - this.cachedAt < 86400000 ? this.directory?.sequence : undefined
       this.timer('watch', 4500, () => void this.resync())
@@ -1138,6 +1229,18 @@ export class Session {
         true,
       )
     })
+  }
+  removeConversationLocal(cid: string) {
+    this.windows.delete(cid)
+    if (this.focus === cid) this.focus = undefined
+    const nextChats = { ...this.state.chats }
+    delete nextChats[cid]
+    const nextThreads = this.state.threads.filter((t) => t.id !== cid)
+    if (this.directory) {
+      this.directory = { ...this.directory, threads: nextThreads }
+    }
+    this.patch({ chats: nextChats, threads: nextThreads })
+    this.persist()
   }
   async open(cid: string, anchor?: string, force = false, focus = true): Promise<void> {
     if (focus) this.focus = cid

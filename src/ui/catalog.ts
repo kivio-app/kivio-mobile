@@ -2,6 +2,7 @@ import { resourceKey } from '../core/devices'
 import type { Host, Group, Pending, Thread } from '../core/types'
 import { needsAuth } from './feed'
 import { folded, matchesTerms, searchTerms, type WorkspaceFilter } from './filters'
+import { prettifyConversationMentions } from './composerTokens'
 import { summarizeSubagentNotice } from './subagentNotice'
 
 const byArray = new WeakMap<{ id: string; name: string }[], Map<string, string>>()
@@ -115,7 +116,7 @@ export function pendingByConversation(pending: Pending[]) {
 }
 
 export function stripPreviewMarkdown(input: string) {
-  return input
+  return prettifyConversationMentions(input)
     .replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/|sandbox:|\/|[A-Za-z]:[\\/])[^)\n]*\)?/gi, '$1')
     .replace(/`([^`\n]+)`/g, '$1')
     .replace(/\*\*([^*\n]+)\*\*/g, '$1')

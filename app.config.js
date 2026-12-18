@@ -59,6 +59,7 @@ module.exports = {
       KivioAppGroup: appGroup,
       ...(apns ? { KivioAPNsEnvironment: apns } : {}),
       NSLocalNetworkUsageDescription: '连接你选择的本地 Kivio 电脑，读取项目并继续对话。',
+      NSBonjourServices: ['_kivio._tcp'],
       NSSpeechRecognitionUsageDescription: '将语音在设备上转为可编辑的草稿。',
       NSMicrophoneUsageDescription: '听写对话草稿，确认后才会发给电脑。',
       NSSupportsLiveActivities: true,

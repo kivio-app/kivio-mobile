@@ -1,6 +1,6 @@
 import type { Host, Bot, Thread } from './types'
 import { agent, check, id, integer, object, record, rows, str, time, unique, type Row } from './decode'
-import { applyConversationPins, type ConversationPin } from './shared/conversationPins'
+import { applyConversationPins, partitionPinnedFirst, type ConversationPin } from './shared/conversationPins'
 import {
   applyShellStreamEventsWithStatus,
   normalizeShellResolvedChangeRow,
@@ -99,9 +99,11 @@ export function orderThreads(threads: Thread[], positions: Pins): Thread[] {
     grouped.set(group, list)
   }
   return Array.from(grouped, ([group, items]) =>
-    applyConversationPins(
-      items.sort((a, b) => b.updatedAt - a.updatedAt),
-      positions[group] ?? [],
+    partitionPinnedFirst(
+      applyConversationPins(
+        items.sort((a, b) => b.updatedAt - a.updatedAt),
+        positions[group] ?? [],
+      ),
     ),
   ).flat()
 }
