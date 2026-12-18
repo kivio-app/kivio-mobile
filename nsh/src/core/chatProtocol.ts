@@ -1,0 +1,512 @@
+// Mirrored from Desktop Kivio chat protocol v1 (`src/generated/chatProtocol.ts`).
+// Shared across `nsh/src/core`, `nsh/packages/kivio-ai-chat`, and `nsh/src/screens`.
+export const CHAT_PROTOCOL_VERSION = 1 as const
+
+export type JsonValue = unknown
+
+export type CapabilitySupport = 'native' | 'fallback' | 'unavailable'
+
+export type ProviderCapabilities = {
+  steering: CapabilitySupport
+  followUp: CapabilitySupport
+  imageInput: CapabilitySupport
+  rewind: CapabilitySupport
+  conversationBranch: CapabilitySupport
+  importHistory: CapabilitySupport
+  account: CapabilitySupport
+}
+
+export type AgentStatus = 'running' | 'idle' | 'parked' | 'aborted'
+
+export type SubagentView = {
+  id: string
+  parentId: string
+  generation: number
+  displayName: string
+  agentType: string
+  status: AgentStatus
+  depth: number
+  lastActivity: number
+  activity: string | null
+  model: string | null
+  progress: JsonValue | null
+  revivable: boolean
+  reviveError: string | null
+}
+
+export type SubagentRoster = { agents: Array<SubagentView>; runningCount: number }
+
+export type SubagentTranscriptCursor = { fileId: string; offset: number }
+
+export type SubagentTranscriptKind = 'message' | 'compaction' | 'init' | 'notice'
+
+export type SubagentTranscriptEntry = {
+  id: string
+  kind: SubagentTranscriptKind
+  role: string
+  content: string
+  timestamp: number | null
+}
+
+export type SubagentTranscriptPage = {
+  id: string
+  generation: number
+  cursor: SubagentTranscriptCursor
+  reset: boolean
+  entries: Array<SubagentTranscriptEntry>
+  hasMore: boolean
+}
+
+export type SubagentSendReceipt = { id: string; recipient: string; status: string }
+
+export type SubagentIrcMessage = {
+  id: string
+  conversationId: string
+  fromAgent: string
+  toAgent: string
+  content: string
+  replyTo: string | null
+  progress: boolean
+  broadcast: boolean
+  wakeRelay?: boolean
+  observation: boolean
+  timestamp: number
+}
+
+export type SubagentActivityKind = 'response' | 'tool' | 'message' | 'lifecycle'
+
+export type SubagentActivity = {
+  agentId: string
+  entryId: string
+  kind: SubagentActivityKind
+  summary: string
+  timestamp: number | null
+}
+
+export type ChatProtocolScope = 'run' | 'conversation'
+
+export type SubagentTimelineStatus = 'started' | 'completed' | 'failed' | 'interrupted'
+
+export type SubagentTimelineEntry = {
+  agentId: string
+  name: string
+  status: SubagentTimelineStatus
+  parentToolCallId: string
+  afterSegmentId: string | null
+  afterOrder: number | null
+  textChars: number | null
+}
+
+export type ChatSegmentKind = 'text' | 'reasoning' | 'tool' | { subagent: SubagentTimelineEntry }
+
+export type ChatSegmentPhase = 'auxiliary' | 'plain' | 'tool_loop' | 'synthesis' | 'answer' | 'partial_answer'
+
+export type ChatSegmentPayload = {
+  id: string
+  kind: ChatSegmentKind
+  phase: ChatSegmentPhase
+  order: number
+  stepNumber: number | null
+  round: number | null
+  text: string | null
+  toolCallId: string | null
+}
+
+export type ChatToolArtifactPayload = {
+  id: string | null
+  name: string
+  mimeType: string
+  dataUrl: string
+  sizeBytes: number | null
+  path: string | null
+}
+
+export type ChatToolPayload = {
+  id: string
+  name: string
+  source: string
+  serverId: string | null
+  status: string
+  argumentsPreview: string
+  resultPreview: string | null
+  error: string | null
+  startedAt: number | null
+  completedAt: number | null
+  durationMs: number | null
+  round: number
+  sensitive: boolean
+  artifacts: Array<ChatToolArtifactPayload>
+  traceId: string | null
+  spanId: string | null
+  structuredContent: unknown
+}
+
+export type ChatContextUsageSegmentPayload = {
+  id: string
+  label: string
+  estimatedTokens: number
+  chars: number
+  color: string | null
+}
+
+export type ChatContextUsagePayload = {
+  usedTokens: number
+  contextWindowTokens: number | null
+  tokenCountSource: string | null
+  cacheInputTokens: number | null
+  cacheReadTokens: number | null
+  measurementSeq: number
+  lifecycleId: number
+  segments?: Array<ChatContextUsageSegmentPayload>
+}
+
+export type ChatRunRecoveryMetadata = {
+  groupId: string
+  groupSize: number
+  activeArmCount?: number
+  armIndex: number
+  providerId: string
+  model: string
+}
+
+export type ChatTodoStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled'
+
+export type ChatTodoItemPayload = {
+  id: string
+  content: string
+  description: string | null
+  status: ChatTodoStatus
+  blocks: Array<string>
+  blockedBy: Array<string>
+  owner: string | null
+}
+
+export type ChatTodoStatePayload = { items: Array<ChatTodoItemPayload>; updatedAt: number }
+
+export type ChatPlanMode = 'act' | 'plan'
+
+export type ChatPlanStatus = 'empty' | 'draft' | 'approved'
+
+export type ChatPlanStatePayload = {
+  document?: { id: string; title: string; path: string }
+  mode: ChatPlanMode
+  status: ChatPlanStatus
+  plan: string | null
+  updatedAt: number
+}
+
+export type ChatGoalStatus = 'active' | 'verifying' | 'waiting' | 'paused' | 'blocked' | 'completed' | 'cancelled'
+
+export type ChatGoalCriterionPayload = {
+  id: string
+  text: string
+  verified: boolean
+  evidence: string | null
+  evidenceKind: string | null
+  evidenceRef: string | null
+}
+
+export type ChatGoalStatePayload = {
+  id: string
+  version: number
+  objective: string
+  status: ChatGoalStatus
+  criteria: Array<ChatGoalCriterionPayload>
+  statusReason: string | null
+  progressSummary: string | null
+  progressRevision: number
+  activeRunId: string | null
+  automaticRuns: number
+  noProgressRuns: number
+  lastResponseFingerprint: string | null
+  inputTokens: number | null
+  outputTokens: number | null
+  totalTokens: number | null
+  createdAt: number
+  updatedAt: number
+  completedAt: number | null
+  completedMessageId: string | null
+}
+
+export type ChatCompactionBoundaryPayload = {
+  id: string
+  sourceUntilMessageId: string
+  displayAfterMessageId: string | null
+  tokenEstimateBefore: number
+  tokenEstimateAfter: number
+  summaryContent: string
+  trigger: string
+  createdAt: number
+}
+
+export type ChatContextClearBoundaryPayload = {
+  id: string
+  sourceUntilMessageId: string
+  createdAt: number
+}
+
+export type ChatFileLedgerPayload = {
+  readFiles: Array<string>
+  modifiedFiles: Array<string>
+  omittedCount: number
+}
+
+export type ChatContextSummaryPayload = {
+  id: string
+  content: string
+  sourceMessageIds: Array<string>
+  sourceUntilMessageId: string
+  tokenEstimateBefore: number
+  tokenEstimateAfter: number
+  createdAt: number
+  providerId: string
+  model: string
+  stale: boolean
+  fileLedger: ChatFileLedgerPayload | null
+}
+
+export type TurnModelSelection = {
+  provider: string
+  provider_name: string
+  model_name?: string
+  model: string | null
+  effort: string | null
+}
+
+export type TurnModel = { current: TurnModelSelection; previous?: TurnModelSelection }
+
+export type TurnDiffFile = {
+  path: string
+  oldPath?: string
+  /** `"A"` | `"M"` | `"D"` | `"R"` */
+  status: string
+  additions: number
+  deletions: number
+  binary: boolean
+}
+
+export type TurnDiffSummary = {
+  totalFiles: number
+  additions: number
+  deletions: number
+  files: Array<TurnDiffFile>
+  truncated: boolean
+  diffId?: string
+}
+
+export type ChatContextStatePayload = {
+  autoCompactThresholdTokens: number | null
+  estimatedInputTokens: number
+  contextWindowTokens: number | null
+  contextWindowEstimated: boolean
+  usageRatio: number | null
+  status: string
+  segments: Array<ChatContextUsageSegmentPayload>
+  reportedContextTokens: number | null
+  cacheHitRate: number | null
+  lastMeasuredAt: number
+  lastCompressedAt: number | null
+  compressedMessageCount: number
+  compressionCount: number
+  summary: ChatContextSummaryPayload | null
+  compactionBoundaries: Array<ChatCompactionBoundaryPayload>
+  clearBoundaries: Array<ChatContextClearBoundaryPayload>
+  warning: string | null
+  contextSource: string | null
+  tokenCountSource: string | null
+  sessionInputTokens: number | null
+  sessionOutputTokens: number | null
+  externalAgentId: string | null
+  externalModel: string | null
+  measurementSeq: number
+  lifecycleId: number
+}
+
+export type ChatAskUserOptionPayload = { id: string; label: string; description: string | null }
+
+export type ChatAskUserQuestionPayload = {
+  isSecret?: boolean
+  id: string
+  prompt: string
+  options: Array<ChatAskUserOptionPayload>
+  allowMultiple: boolean
+  allowCustom: boolean
+  defaultValue?: string
+  required?: boolean
+  valueSchema?: Record<string, unknown>
+}
+
+export type ChatAskUserPromptPayload = {
+  title: string | null
+  questions: Array<ChatAskUserQuestionPayload>
+}
+
+export type ChatRetryStatusPayload = {
+  attempt: number
+  maxRetries: number
+  retryAtMs: number
+  reason: string
+}
+
+export type ChatRunEvent =
+  | { type: 'run_started'; recovery: ChatRunRecoveryMetadata | null }
+  | { type: 'text_delta'; delta: string; segment: ChatSegmentPayload | null }
+  | { type: 'text_segment_replaced'; segmentId: string; text: string; content: string }
+  | { type: 'reasoning_delta'; delta: string; segment: ChatSegmentPayload | null }
+  | {
+      type: 'stream_attempt_discarded'
+      textChars: number
+      reasoningChars: number
+      segmentIds: Array<string>
+      toolIds: Array<string>
+    }
+  | { type: 'tool_updated'; tool: ChatToolPayload }
+  | {
+      type: 'subagent_updated'
+      parentToolCallId: string
+      externalSessionId?: string
+      taskId: string
+      name: string
+      model: string | null
+      generation?: number
+      childRunId?: string
+      progress?: JsonValue
+      depth: number
+      status: string
+      preview: string | null
+      steps: Array<string>
+    }
+  | { type: 'context_usage_updated'; usage: ChatContextUsagePayload }
+  | {
+      type: 'compaction_updated'
+      phase: string
+      trigger: string | null
+      boundary: ChatCompactionBoundaryPayload | null
+      error?: string
+    }
+  | { type: 'todo_updated'; todoState: ChatTodoStatePayload }
+  | { type: 'plan_updated'; planState: ChatPlanStatePayload }
+  | { type: 'session_consent_requested' }
+  | {
+      type: 'tool_approval_requested'
+      interactionId: string
+      toolCallId: string
+      name: string
+      source: string
+      serverId: string | null
+      target: string | null
+      argumentsPreview: string
+      sensitivity: string
+    }
+  | { type: 'tool_approval_withdrawn'; interactionId: string }
+  | { type: 'user_prompt_resolved'; interactionId: string }
+  | {
+      type: 'user_prompt_requested'
+      interactionId: string
+      toolCallId: string
+      name: string
+      source: string
+      prompt: ChatAskUserPromptPayload
+      structuredContent: unknown
+    }
+  | { type: 'hook_failed'; hookName: string; event: string; message: string }
+  | { type: 'status_note_updated'; note: string | null; retry?: ChatRetryStatusPayload }
+  | { type: 'cli_connection_updated'; agent: string | null }
+  | { type: 'queued_texts_restored'; texts: Array<string> }
+  | { type: 'run_completed'; full: string; conversationRevision: number; withdrawn?: boolean }
+  | { type: 'run_failed'; error: string; full: string; conversationRevision: number }
+  | { type: 'run_cancelled'; full: string; conversationRevision: number }
+
+export type ChatRunEventEnvelope = {
+  protocolVersion: typeof CHAT_PROTOCOL_VERSION
+  scope: 'run'
+  conversationId: string
+  runId: string
+  messageId: string
+  seq: number
+  baseRevision: number
+} & ChatRunEvent
+
+export type ChatConversationEvent =
+  | { type: 'turn_model_updated'; messageId: string; turnModel: TurnModel }
+  | { type: 'subagent_activity_added' }
+  | { type: 'title_updated'; title: string }
+  | { type: 'context_updated'; contextState: ChatContextStatePayload }
+  | { type: 'todo_updated'; todoState: ChatTodoStatePayload }
+  | { type: 'plan_updated'; planState: ChatPlanStatePayload }
+  | { type: 'goal_updated'; goalState: ChatGoalStatePayload | null }
+
+export type ChatConversationEventEnvelope = {
+  protocolVersion: typeof CHAT_PROTOCOL_VERSION
+  scope: 'conversation'
+  conversationId: string
+  revision: number
+} & ChatConversationEvent
+
+export type ChatProtocolEvent = ChatRunEventEnvelope | ChatConversationEventEnvelope
+
+export type ChatRunStatus = 'running' | 'completed' | 'failed' | 'cancelled'
+
+export type ChatSubagentSnapshot = Extract<ChatRunEvent, { type: 'subagent_updated' }>
+export type ChatCompactionSnapshot = Extract<ChatRunEvent, { type: 'compaction_updated' }>
+export type ChatPendingInteractionSnapshot = Extract<
+  ChatRunEvent,
+  { type: 'session_consent_requested' | 'tool_approval_requested' | 'user_prompt_requested' }
+>
+export type ChatWarningSnapshot = Extract<ChatRunEvent, { type: 'hook_failed' }>
+export type ChatTerminalSnapshot = Extract<
+  ChatRunEvent,
+  { type: 'run_completed' | 'run_failed' | 'run_cancelled' }
+>
+
+export type ChatRunSnapshot = {
+  protocolVersion: typeof CHAT_PROTOCOL_VERSION
+  conversationId: string
+  runId: string
+  messageId: string
+  lastSeq: number
+  baseRevision: number
+  recovery: ChatRunRecoveryMetadata | null
+  status: ChatRunStatus
+  content: string
+  reasoning: string
+  segments: Array<ChatSegmentPayload>
+  tools: Array<ChatToolPayload>
+  contextUsage: ChatContextUsagePayload | null
+  subagents: Array<ChatSubagentSnapshot>
+  compaction: ChatCompactionSnapshot | null
+  todoState: ChatTodoStatePayload | null
+  planState: ChatPlanStatePayload | null
+  pendingInteractions: Array<ChatPendingInteractionSnapshot>
+  warnings: Array<ChatWarningSnapshot>
+  statusNote: string | null
+  retryStatus?: ChatRetryStatusPayload
+  cliConnectingAgent?: string
+  terminal: ChatTerminalSnapshot | null
+}
+
+export type ChatRunCursor = { runId: string; lastSeq: number }
+export type ChatHistoryCursor = { revision: number; source: string }
+export type ChatRevisionPatch = { revision: number; updatedAt: number; events: Array<ChatConversationEvent> }
+export type ChatHistoryReplay = {
+  after: ChatHistoryCursor
+  through: ChatHistoryCursor
+  patches: Array<ChatRevisionPatch>
+}
+export type ChatSyncRequest = {
+  protocolVersion: typeof CHAT_PROTOCOL_VERSION
+  conversationId: string
+  cursors: Array<ChatRunCursor>
+  after?: ChatHistoryCursor
+}
+export type ChatRunSync =
+  | { kind: 'events'; runId: string; fromSeq: number; throughSeq: number; events: Array<ChatRunEventEnvelope> }
+  | { kind: 'snapshot'; snapshot: ChatRunSnapshot }
+
+export type ChatSyncResult = {
+  protocolVersion: typeof CHAT_PROTOCOL_VERSION
+  conversationRevision: number | null
+  historyReplay?: ChatHistoryReplay
+  missingRunIds: Array<string>
+  runs: Array<ChatRunSync>
+}

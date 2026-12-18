@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "kivio-native",
+      "version": "0.1.0",
+      "path": "ext/kivio-native",
+      "module": "kivio-native"
+    }
+  ]
+}

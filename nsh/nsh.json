@@ -1,0 +1,12 @@
+{
+  "name": "Kivio",
+  "id": "app.kivio.mobile",
+  "version": "1.0.0",
+  "build": 1,
+  "schemes": ["kiviomobile", "kivio"],
+  "dependencies": {
+    "kivio-native": {
+      "path": "ext/kivio-native"
+    }
+  }
+}
