@@ -925,6 +925,11 @@ export function AppleTools({
         return
       }
       void listen()
+    } else if (dirty || lines.length) {
+      go('Home')
+      notice(t('请先处理当前草稿后再开始听写', 'Finish or clear the current draft before dictating'))
+    } else {
+      notice(t('请先完成当前操作后再开始听写', 'Finish the current action before dictating'))
     }
   }, [ready, shelf.ready, shelf.readonly, voiceTicket, awake])
 

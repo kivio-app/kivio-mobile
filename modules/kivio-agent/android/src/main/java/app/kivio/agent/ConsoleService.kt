@@ -152,7 +152,10 @@ internal class ConsoleLink : ServiceConnection {
     checkNotNull(service).send(Message.obtain(null,2).apply { data=Bundle().apply { putString("command", command) } })
   }
   fun resize(size: String) {
-    val (cols,rows) = size.split("x").map { it.toInt() }
+    val parts = size.split("x")
+    if (parts.size != 2) return
+    val cols = parts[0].toIntOrNull()?.takeIf { it in 1..1000 } ?: return
+    val rows = parts[1].toIntOrNull()?.takeIf { it in 1..1000 } ?: return
     service?.send(Message.obtain(null,3,cols,rows))
   }
 }

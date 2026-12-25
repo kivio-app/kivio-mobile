@@ -782,7 +782,8 @@ internal class PhoneHost private constructor(private val context: Context) {
     val at=android.os.SystemClock.elapsedRealtime()
     val ticket=SetupTicket(UUID.randomUUID().toString(),route.step,at,chat.providerId,
       decisionConfiguration().getString("id"),profile,identity,approvalLevel(),
-      listOf(draft.packageId),reviewedMessage=reviewed,contactCheck=draft.check!=null,messagePackage=draft.packageId)
+      listOf(draft.packageId),reviewedMessage=reviewed,contactCheck=draft.check!=null,
+      messagePackage=draft.packageId,scope=currentScope())
     val label=when{
       route.needsControls->if(englishUi)"Enable control and continue" else "开启手机操控并继续"
       else->if(englishUi)"Find in ${draft.channel.title(true)}" else "在主屏查找好友"
@@ -854,7 +855,7 @@ internal class PhoneHost private constructor(private val context: Context) {
     fun valid()=synchronized(this){
       !active && selected===chat && pendingTail===job && job.available(chat.last(),
         settings.read().getString("id"),identity,decisionConfiguration().getString("id"),
-        approvalLevel(),android.os.SystemClock.elapsedRealtime()) &&
+        approvalLevel(),android.os.SystemClock.elapsedRealtime(),currentScope()) &&
         turn.optBoolean("reported") && !turn.optBoolean("completed") &&
         !context.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
     }
@@ -1037,7 +1038,7 @@ internal class PhoneHost private constructor(private val context: Context) {
     val chat=selected?:return null
     if(active || item.turn!==chat.turns.optJSONObject(chat.turns.length()-1) ||
         !item.ticket.valid(token,android.os.SystemClock.elapsedRealtime(),settings.read().getString("id"),
-          decisionConfiguration().getString("id"),identity,approvalLevel()) ||
+          decisionConfiguration().getString("id"),identity,approvalLevel(),currentScope()) ||
         !PhoneIdentity.enabled(chat.bot))return null
     return item
   }
@@ -2110,6 +2111,12 @@ internal class PhoneHost private constructor(private val context: Context) {
   private val revising get()=revisionLocation!=null
   private fun invalidateReplyHandles() {
     wakeGoal=null
+    choiceWindow=null
+    pendingTail=null
+    readingAnchor=null
+    pendingRead=null
+    recentResearch=null
+    recentMethod=null
     selected?.id?.let{invalidatePreferences(listOf(it))}
     continuation.clear()
     cancelResearch()
@@ -2205,7 +2212,10 @@ internal class PhoneHost private constructor(private val context: Context) {
       selected=null;problem=null
       return filing.draft
     }
-    val affected=if(op=="edit" || op=="remove")wakePreferences.keys.filter{filing.group(it)==body.optString("id")} else emptyList()
+    val targetGroup=body.optString("id")
+    val selectedInTargetGroup=op in setOf("edit","remove") && selected?.let{filing.group(it.id)==targetGroup}==true
+    val selectedMoved=op=="move" && selected?.let{it.id in ids && filing.group(it.id)!=targetGroup}==true
+    val affected=if(op=="edit" || op=="remove")wakePreferences.keys.filter{filing.group(it)==targetGroup} else emptyList()
     val id:String
     db.beginTransaction()
     try{
@@ -2215,7 +2225,12 @@ internal class PhoneHost private constructor(private val context: Context) {
       db.setTransactionSuccessful()
     }finally{db.endTransaction()}
     if(selected?.id in ids || op in setOf("edit","remove"))wakeGoal=null
-    if(op in setOf("delete","move") && selected?.id in ids)choiceWindow=null
+    if(selectedMoved || (op=="remove" && selectedInTargetGroup)){
+      invalidateReplyHandles()
+      selected=selected?.let{load(it.id)}
+    }else if(op in setOf("delete","move") && selected?.id in ids){
+      choiceWindow=null
+    }
     if(op in setOf("delete","move","archive","create","edit","remove"))invalidatePreferences(ids+affected)
     if(op=="delete"){
       ids.forEach{key->runCatching{images.deleteChat(key)}}
@@ -2941,7 +2956,7 @@ internal class PhoneHost private constructor(private val context: Context) {
               action
             }
             tail=PlanSequence.Pending(turn,step,action.getString("kind"),action.getString("value"),
-              action.getString("label"),id,chat.bot,selector.getString("id"),level,startTime)
+              action.getString("label"),id,chat.bot,selector.getString("id"),level,startTime,currentScope())
           }
           plainChat=plan.steps.singleOrNull()?.tool=="chat" && clarification==null
           if(plainChat)memoryRequest=MemoryReceipt.request(plan)
@@ -3610,7 +3625,8 @@ internal class PhoneHost private constructor(private val context: Context) {
           val ticket=SetupTicket(UUID.randomUUID().toString(),result.getString("setupStep"),
             android.os.SystemClock.elapsedRealtime(),chat.providerId,result.getString("configured"),
             result.getString("selector"),identity,approvalLevel(),
-            result.optJSONArray("visibleApps")?.let{ids->List(ids.length()){ids.getString(it)}}.orEmpty(),result.optString("sharing"))
+            result.optJSONArray("visibleApps")?.let{ids->List(ids.length()){ids.getString(it)}}.orEmpty(),
+            result.optString("sharing"),scope=currentScope())
           turn.put("receipt",true).put("text",result.getString("text")).put("device",true)
             .put("calls",result.getJSONArray("calls"))
           val plan=GoalPlan.decode(result.getString("setupPlan")).copy(

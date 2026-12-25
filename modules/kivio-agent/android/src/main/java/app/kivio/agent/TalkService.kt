@@ -43,7 +43,9 @@ class TalkService : Service() {
     // Ordinary chat completions are not promoted Live Updates.
     LiveStatus.apply(this,builder)
     packageManager.getLaunchIntentForPackage(packageName)?.let{builder.setContentIntent(PendingIntent.getActivity(this,49,it,options))}
-    startForeground(3405,builder.build())
+    if(Build.VERSION.SDK_INT>=34)
+      startForeground(3405,builder.build(),android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+    else startForeground(3405,builder.build())
     handler.removeCallbacksAndMessages(null)
     var last="思考中"
     var calls=0

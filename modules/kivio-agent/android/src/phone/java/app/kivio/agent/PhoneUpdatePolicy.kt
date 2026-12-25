@@ -20,7 +20,13 @@ internal object PhoneUpdatePolicy {
   private val sha256 = Regex("[a-f0-9]{64}")
 
   data class Asset(val url:String, val version:String, val code:Long?, val bytes:Long, val digest:String)
-  data class Identity(val app:String, val version:String, val code:Long, val signers:List<String>)
+  data class Identity(
+    val app:String,
+    val version:String,
+    val code:Long,
+    val signers:List<String>,
+    val pastSigners:List<String> = emptyList(),
+  )
 
   fun select(releases:JSONArray, arm64:Boolean):Asset? {
     for(i in 0 until releases.length()){
@@ -57,13 +63,18 @@ internal object PhoneUpdatePolicy {
     return url.toString()
   }
 
-  fun reject(installed:Identity, archive:Identity, asset:Asset?):String? = when{
-    installed.app!=APP_ID || archive.app!=APP_ID -> "wrongApp"
-    installed.signers.isEmpty() || installed.signers.any{!sha256.matches(it)} ||
-      archive.signers.sorted()!=installed.signers.sorted() -> "signature"
-    installed.code<=0 || archive.code<=installed.code -> "notNewer"
-    asset!=null && (asset.version!=archive.version || asset.code!=null && asset.code!=archive.code) -> "invalid"
-    else -> null
+  fun reject(installed:Identity, archive:Identity, asset:Asset?):String? {
+    val validCurrent = installed.signers.isNotEmpty() && installed.signers.all{sha256.matches(it)} &&
+      archive.signers.isNotEmpty() && archive.signers.all{sha256.matches(it)}
+    val trustedRotation = installed.signers.size==1 && archive.signers.size==1 &&
+      installed.signers.single() in archive.pastSigners
+    return when{
+      installed.app!=APP_ID || archive.app!=APP_ID -> "wrongApp"
+      !validCurrent || (archive.signers.sorted()!=installed.signers.sorted() && !trustedRotation) -> "signature"
+      installed.code<=0 || archive.code<=installed.code -> "notNewer"
+      asset!=null && (asset.version!=archive.version || asset.code!=null && asset.code!=archive.code) -> "invalid"
+      else -> null
+    }
   }
 
   fun digest(bytes:ByteArray):String=MessageDigest.getInstance("SHA-256").digest(bytes).hex()

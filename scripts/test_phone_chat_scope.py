@@ -83,20 +83,22 @@ class ChatScopeTest(unittest.TestCase):
         self.db.close()
         self.open_db()
 
-    def write(self, key, stamp, folder=None, pending=0):
+    def write(self, key, stamp, folder=None, pending=0, snapshot=None):
         # Mirror PhoneHost.persist's Android CONFLICT_REPLACE and bind values.
         self.db.execute("""INSERT OR REPLACE INTO chats
-            (id,title,provider,model,updated,turns,pending,bot,starter_ok)
-            VALUES (?,?,'profile','model',?,'[]',?,'',1)""", (key, key, stamp, pending))
+            (id,title,provider,model,updated,turns,pending,bot,starter_ok,snapshot)
+            VALUES (?,?,'profile','model',?,'[]',?,'',1,?)""", (key, key, stamp, pending, snapshot))
         if folder:
             self.db.execute(sql(filing, "INSERT INTO chat_filing(chat,folder)"), (key, folder))
 
     def remove(self):
         self.db.execute("DELETE FROM phone_groups WHERE id='a'")
+        self.db.execute(sql(filing, "UPDATE chats SET snapshot=NULL WHERE id IN"), ("a",))
         self.db.execute(sql(filing, "UPDATE chat_filing SET folder=''"), ("a",))
 
     def move(self, key, folder):
         self.db.execute(sql(filing, "INSERT OR IGNORE INTO chat_filing"), (key,))
+        self.db.execute(sql(filing, "UPDATE chats SET snapshot=NULL WHERE id=?"), (key, key, folder))
         self.db.execute(sql(filing, "UPDATE chat_filing SET folder=?"), (folder, folder, key))
 
     def location(self, key):
@@ -197,6 +199,21 @@ class ChatScopeTest(unittest.TestCase):
                          ("private", "", 1))
         self.assertEqual(self.db.execute(sql(host, "SELECT id,coalesce(detached"), ("", "profile")).fetchone(),
                          ("private", 1))
+
+    def test_snapshot_cleared_on_project_remove_and_folder_change(self):
+        self.write("proj_a", 2, "a", snapshot='{"session":"a"}')
+        self.write("proj_b", 3, "b", snapshot='{"session":"b"}')
+        self.write("personal", 4, snapshot='{"session":"p"}')
+        # Moving to the same folder keeps snapshot; changing folder or detaching clears it.
+        self.move("proj_b", "b")
+        self.assertEqual(self.db.execute("SELECT snapshot FROM chats WHERE id='proj_b'").fetchone(),
+                         ('{"session":"b"}',))
+        self.move("proj_b", "")
+        self.assertEqual(self.db.execute("SELECT snapshot FROM chats WHERE id='proj_b'").fetchone(), (None,))
+        self.remove()
+        self.assertEqual(self.db.execute("SELECT snapshot FROM chats WHERE id='proj_a'").fetchone(), (None,))
+        self.assertEqual(self.db.execute("SELECT snapshot FROM chats WHERE id='personal'").fetchone(),
+                         ('{"session":"p"}',))
 
 
 if __name__ == "__main__":

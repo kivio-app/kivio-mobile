@@ -348,7 +348,7 @@ export const routeId = (target: Target) =>
 const routeKey = 'system-route'
 export async function resolveActivity(url: string) {
   if (url.startsWith('kiviomobile://notice/')) return (await resolvePush(url)) ?? undefined
-  const hash = /^kiviomobile:\/\/activity\/([a-f0-9]{64})$/.exec(url)?.[1]
+  const hash = /^kivio(?:mobile|local):\/\/activity\/([a-f0-9]{64})$/.exec(url)?.[1]
   if (!hash) return
   const raw = await transport.read(routeKey)
   if (!raw) return

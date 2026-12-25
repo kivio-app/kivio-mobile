@@ -2494,7 +2494,6 @@ function PhoneScreen({
                 />
                 <Item icon={Terminal} title={t('Linux 终端','Linux terminal')} value="/linux" onPress={() => perform('linux')} />
                 <Item icon={Terminal} title={t('Android 终端','Android terminal')} onPress={() => go('terminal', 'dock')} />
-                <Item icon={Bot} title={t('数字员工','Bots')} value="/bot" onPress={() => go('bots', 'dock')} />
                 <Item icon={Globe} title={t('浏览网页','Browser')} onPress={() => go('browser')} />
               </Group>
               <Group title={t('手机','Phone')}>
@@ -2503,6 +2502,7 @@ function PhoneScreen({
               </Group>
               <Group title={t('连接','Devices')}>
                 <Item icon={Monitor} title={t('电脑','Computers')} onPress={() => go('computers')} />
+                <Item icon={Bot} title={t('数字员工','Bots')} value="/bot" onPress={() => go('bots', 'dock')} />
                 <Item icon={Settings} title={t('设置','Settings')} onPress={() => go('settings')} />
               </Group>
             </ScrollView>

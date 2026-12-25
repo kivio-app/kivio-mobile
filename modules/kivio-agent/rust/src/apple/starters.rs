@@ -73,7 +73,7 @@ fn parse(raw: &str, zh: bool, secret: &str) -> Result<Value, &'static str> {
     let mut actions = Vec::new();
     for item in &answer.actions {
         let text = item.trim_matches(' ');
-        if !safe(text, zh) || text.contains(secret) {
+        if !safe(text, zh) || (secret.len() >= 6 && text.contains(secret)) {
             return Err(INVALID);
         }
         let key = text
@@ -114,7 +114,8 @@ pub(super) async fn suggest(
         mobile::bounded(request, stop, 384, |e| crate::failure_info(e).0),
     )
     .await
-    .map_err(|_| "timeout")??;
+    .map_err(|_| "timeout")?
+    .map_err(mobile::normalize_bounded_error)?;
     parse(result["content"].as_str().ok_or(INVALID)?, data.lang == "zh", &secret)
 }
 

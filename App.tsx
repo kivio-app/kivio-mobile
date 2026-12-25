@@ -56,7 +56,7 @@ export default function App({ kivioWindow }: { exp?: unknown; kivioWindow?: stri
       if (Platform.OS === 'ios' && shortcutReturns.receive(url, appleDevice.returnScheme)) return
       frame.cancel()
       const request = ++incoming
-      const quick = parseQuickUrl(url, !!phone)
+      const quick = parseQuickUrl(url, !!phone || (Platform.OS === 'ios' && appleDevice.returnScheme === 'kiviolocal'))
       if (quick) return setTarget({ quick })
       const workspace = parseWorkspaceUrl(url)
       if (workspace) return setTarget({ workspace })

@@ -30,7 +30,8 @@ internal object PlanSequence {
 
   /** Only the exact completed owner can consume the transient next step. */
   class Pending(val turn:Any,val step:GoalStep,val kind:String,val value:String,val label:String,
-                val profile:String,val actor:String,val selector:String,val approval:String,val at:Long){
+                val profile:String,val actor:String,val selector:String,val approval:String,val at:Long,
+                val scope:String=""){
     init{
       require(kind=="timer" && step.tool=="timer" || kind=="visibleApp" && step.tool=="open")
       require(label.isNotBlank() && value.isNotBlank())
@@ -46,9 +47,10 @@ internal object PlanSequence {
       }
       return this
     }
-    fun available(last:Any?,provider:String,bot:String,model:String,policy:String,now:Long)=
+    fun available(last:Any?,provider:String,bot:String,model:String,policy:String,now:Long,expectedScope:String="")=
       !used && turn===last && provider==profile && bot==actor && model==selector &&
-        policy==approval && now-at in 0L until SetupTicket.TTL
+        policy==approval && now-at in 0L until SetupTicket.TTL &&
+        (scope.isEmpty() || expectedScope.isEmpty() || scope==expectedScope)
 
     fun consume():Boolean{
       if(used)return false

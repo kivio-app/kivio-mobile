@@ -32,6 +32,7 @@ jobs:
           workspaces: modules/kivio-agent/rust -> modules/kivio-agent/rust/target/apple
       - run: command -v cmake >/dev/null || brew install cmake
       - run: npm ci
+      - run: npm test && npm run typecheck && npm run protocol:check
       - name: Build unsigned arm64 IPA for free Apple ID sideloading
         run: bash scripts/ios.sh unsigned-ipa
       - name: Upload unsigned IPA artifact

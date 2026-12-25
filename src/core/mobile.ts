@@ -1135,35 +1135,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
         await session(key).request()('bots_read_home_doc', { botId, fileName: 'MEMORY.md' }),
       )
       check(typeof result.content === 'string' && typeof result.signature === 'string')
-      const uploadAttachments = async (
-    s: Session,
-    rpc: ReturnType<Session['request']>,
-    uploads: Upload[],
-    onUploaded?: (count: number) => void,
-  ): Promise<string[]> => {
-    const attachments: string[] = []
-    for (const file of uploads) {
-      check(
-        stage >= 2 &&
-          s.state.capabilities.attachmentUploads === true &&
-          file.base64.length > 0 &&
-          file.base64.length + file.name.length * 4 + 4096 <= 16 * 1024 * 1024,
-        'INVALID',
-      )
-      const args = { name: file.name, dataBase64: file.base64 }
-      const uploaded = object(
-        isSupportedPastedImageMime(file.mimeType)
-          ? await rpc('chat_save_pasted_image', { ...args, mimeType: file.mimeType }, uuid())
-          : await rpc('chat_save_pasted_attachment', args, uuid()),
-      )
-      check(uploaded.success === true, 'REJECTED')
-      attachments.push(id(uploaded.path))
-      onUploaded?.(attachments.length)
-    }
-    return attachments
-  }
-
-  return { content: result.content, signature: result.signature }
+      return { content: result.content, signature: result.signature }
     },
     async saveMemory(key, botId, { content, signature }) {
       await session(key).request(true)(
@@ -1203,35 +1175,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
       check(s.state.full, 'DENIED')
       const result = object(await s.request()('usage_get_stats', { query: { range, limit: 0 } }))
       const summary = object(result.summary)
-      const uploadAttachments = async (
-    s: Session,
-    rpc: ReturnType<Session['request']>,
-    uploads: Upload[],
-    onUploaded?: (count: number) => void,
-  ): Promise<string[]> => {
-    const attachments: string[] = []
-    for (const file of uploads) {
-      check(
-        stage >= 2 &&
-          s.state.capabilities.attachmentUploads === true &&
-          file.base64.length > 0 &&
-          file.base64.length + file.name.length * 4 + 4096 <= 16 * 1024 * 1024,
-        'INVALID',
-      )
-      const args = { name: file.name, dataBase64: file.base64 }
-      const uploaded = object(
-        isSupportedPastedImageMime(file.mimeType)
-          ? await rpc('chat_save_pasted_image', { ...args, mimeType: file.mimeType }, uuid())
-          : await rpc('chat_save_pasted_attachment', args, uuid()),
-      )
-      check(uploaded.success === true, 'REJECTED')
-      attachments.push(id(uploaded.path))
-      onUploaded?.(attachments.length)
-    }
-    return attachments
-  }
-
-  return {
+      return {
         sampledAt: time(result.sampledAt),
         totalRequests: integer(summary.totalRequests),
         failedRequests: integer(summary.failedRequests),
@@ -1379,35 +1323,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
         }),
       )
       check(body.success === true && typeof body.data === 'string')
-      const uploadAttachments = async (
-    s: Session,
-    rpc: ReturnType<Session['request']>,
-    uploads: Upload[],
-    onUploaded?: (count: number) => void,
-  ): Promise<string[]> => {
-    const attachments: string[] = []
-    for (const file of uploads) {
-      check(
-        stage >= 2 &&
-          s.state.capabilities.attachmentUploads === true &&
-          file.base64.length > 0 &&
-          file.base64.length + file.name.length * 4 + 4096 <= 16 * 1024 * 1024,
-        'INVALID',
-      )
-      const args = { name: file.name, dataBase64: file.base64 }
-      const uploaded = object(
-        isSupportedPastedImageMime(file.mimeType)
-          ? await rpc('chat_save_pasted_image', { ...args, mimeType: file.mimeType }, uuid())
-          : await rpc('chat_save_pasted_attachment', args, uuid()),
-      )
-      check(uploaded.success === true, 'REJECTED')
-      attachments.push(id(uploaded.path))
-      onUploaded?.(attachments.length)
-    }
-    return attachments
-  }
-
-  return { data: body.data, ...(str(body.path) ? { path: str(body.path) } : {}) }
+      return { data: body.data, ...(str(body.path) ? { path: str(body.path) } : {}) }
     },
     async botPages(key, botId) {
       const raw = await session(key).request()('bots_list_pages', { botId })

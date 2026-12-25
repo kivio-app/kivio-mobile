@@ -79,5 +79,8 @@ class PhoneUpdatePolicyTest {
     assertEquals("signature",PhoneUpdatePolicy.reject(base,next.copy(signers=listOf(digest,"0".repeat(64))),null))
     assertEquals("invalid",PhoneUpdatePolicy.reject(base,next,checkNotNull(select()).copy(code=999)))
     assertEquals("invalid",PhoneUpdatePolicy.reject(base,next.copy(version="2.0"),select()))
+    val rotatedKey="1".repeat(64)
+    assertNull(PhoneUpdatePolicy.reject(base,next.copy(signers=listOf(rotatedKey),pastSigners=listOf(digest)),null))
+    assertEquals("signature",PhoneUpdatePolicy.reject(base,next.copy(signers=listOf(rotatedKey),pastSigners=listOf("2".repeat(64))),null))
   }
 }

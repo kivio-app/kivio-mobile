@@ -131,6 +131,7 @@ struct Dial {
     host_port: u16,
     authority: String,
     presence: Arc<Presence>,
+    ws_slots: Arc<Semaphore>,
 }
 struct Live(Arc<Presence>);
 impl Drop for Live {
@@ -138,6 +139,69 @@ impl Drop for Live {
         self.0.online.fetch_sub(1, Ordering::AcqRel);
     }
 }
+struct PeerSlot {
+    ip: Ipv4Addr,
+    peers: Arc<Mutex<std::collections::HashMap<Ipv4Addr, usize>>>,
+}
+impl PeerSlot {
+    fn try_acquire(
+        peers: &Arc<Mutex<std::collections::HashMap<Ipv4Addr, usize>>>,
+        ip: Ipv4Addr,
+        max_per_ip: usize,
+    ) -> Option<Self> {
+        let mut map = peers.lock().unwrap();
+        let entry = map.entry(ip).or_insert(0);
+        if *entry >= max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        drop(map);
+        Some(Self {
+            ip,
+            peers: peers.clone(),
+        })
+    }
+}
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut map = self.peers.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn enable_tcp_keepalive(socket: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        tcp_keepalive, WSAIoctl, SIO_KEEPALIVE_VALS, SOCKET,
+    };
+    let ka = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: 20_000,
+        keepaliveinterval: 5_000,
+    };
+    let mut returned = 0u32;
+    unsafe {
+        let _ = WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_KEEPALIVE_VALS,
+            (&ka as *const tcp_keepalive).cast(),
+            std::mem::size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+#[cfg(not(windows))]
+fn enable_tcp_keepalive(_socket: &TcpStream) {}
 
 fn single<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let mut it = h.get_all(key).iter();
@@ -236,9 +300,25 @@ fn classify(method: &Method, uri: &Uri, headers: &HeaderMap, authority: &str) ->
 // current CLI-generated code and normal DPoP renewal are meaningful here.
 fn token_body(raw: &[u8], headers: &HeaderMap, presence: &Presence) -> Option<Bytes> {
     let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
-    let subject = value["subject_token"].as_str()?;
-    let kind = value["subject_token_type"].as_str()?;
-    let ok = match value["grant_type"].as_str()? {
+    let obj = value.as_object()?;
+    if obj.iter().any(|(k, v)| {
+        !v.is_string()
+            || !matches!(
+                k.as_str(),
+                "grant_type"
+                    | "subject_token"
+                    | "subject_token_type"
+                    | "requested_token_type"
+                    | "client_label"
+                    | "client_device_type"
+                    | "client_os"
+            )
+    }) {
+        return None;
+    }
+    let subject = obj.get("subject_token")?.as_str()?;
+    let kind = obj.get("subject_token_type")?.as_str()?;
+    let ok = match obj.get("grant_type")?.as_str()? {
         CHALLENGE => {
             !headers.contains_key(AUTHORIZATION)
                 && subject.len() == 16
@@ -297,6 +377,7 @@ async fn forward(mut request: Request<Incoming>, dial: Arc<Dial>) -> Result<Repl
     }
     // Reconstruct from an allowlist: no cookies, forwarded client identity,
     // local IPC signature, origin overrides or hop-by-hop headers can cross.
+    let is_post = head.method == Method::POST;
     let mut safe = Request::builder()
         .uri(head.uri)
         .method(head.method)
@@ -309,10 +390,21 @@ async fn forward(mut request: Request<Incoming>, dial: Arc<Dial>) -> Result<Repl
             .header(SEC_WEBSOCKET_VERSION, "13")
             .header(SEC_WEBSOCKET_KEY, &head.headers[SEC_WEBSOCKET_KEY]);
     }
+    if kind == Kind::Preview {
+        if single(&head.headers, "x-remote-client") == Some("1") {
+            safe = safe.header("x-remote-client", "1");
+        }
+        if let Some(accept) = single(&head.headers, "accept") {
+            if accept.len() <= 256 {
+                safe = safe.header(ACCEPT, accept);
+            }
+        }
+    }
     if matches!(kind, Kind::Authorized | Kind::Token) {
-        safe = safe
-            .header("dpop", &head.headers["dpop"])
-            .header(CONTENT_TYPE, "application/json");
+        safe = safe.header("dpop", &head.headers["dpop"]);
+        if is_post {
+            safe = safe.header(CONTENT_TYPE, "application/json");
+        }
         if let Some(access) = single(&head.headers, "authorization") {
             safe = safe.header(AUTHORIZATION, access);
         }
@@ -345,9 +437,15 @@ async fn forward(mut request: Request<Incoming>, dial: Arc<Dial>) -> Result<Repl
         return Err(UNAVAILABLE);
     }
     if result.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let ws_permit = dial
+            .ws_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let downstream = upgrade.ok_or(DENIED)?;
         let upstream = hyper::upgrade::on(&mut result);
         tokio::spawn(async move {
+            let _ws_permit = ws_permit;
             let Ok(Ok((client, host))) = timeout(Duration::from_secs(8), async {
                 tokio::try_join!(downstream, upstream)
             })
@@ -384,9 +482,11 @@ pub(crate) async fn serve(
         host_port,
         authority: format!("{}:{}", identity.name, addr.port()),
         presence,
+        ws_slots: Arc::new(Semaphore::new(24)),
     });
     let tls = TlsAcceptor::from(identity.tls);
     let slots = Arc::new(Semaphore::new(24));
+    let peers = Arc::new(Mutex::new(std::collections::HashMap::new()));
     loop {
         let (socket, peer) = listener.accept().await?;
         let std::net::IpAddr::V4(ip) = peer.ip() else {
@@ -395,14 +495,19 @@ pub(crate) async fn serve(
         if !lan.permits(ip) {
             continue;
         }
+        let Some(peer_slot) = PeerSlot::try_acquire(&peers, ip, 6) else {
+            continue;
+        };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };
         let tls = tls.clone();
         let dial = dial.clone();
         tokio::spawn(async move {
+            let _peer_slot = peer_slot;
             let _permit = permit;
             let _ = socket.set_nodelay(true);
+            enable_tcp_keepalive(&socket);
             let Ok(Ok(stream)) = timeout(Duration::from_secs(5), tls.accept(socket)).await else {
                 return;
             };
@@ -413,13 +518,16 @@ pub(crate) async fn serve(
                 let dial = dial.clone();
                 async move { Ok::<_, Infallible>(forward(request, dial).await.unwrap_or_else(error)) }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(24))
-                .max_buf_size(65536)
-                .serve_connection(TokioIo::new(stream), service)
-                .with_upgrades()
-                .await;
+            let _ = timeout(
+                Duration::from_secs(180),
+                hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(24))
+                    .max_buf_size(65536)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades(),
+            )
+            .await;
         });
     }
 }
@@ -606,5 +714,27 @@ mod tests {
         assert!(token_body(&raw, &h, &state).is_none());
         h.insert(AUTHORIZATION, HeaderValue::from_static("DPoP a"));
         assert!(token_body(&raw, &h, &state).is_some());
+        let extra = serde_json::to_vec(&serde_json::json!({
+            "grant_type": RENEW,
+            "subject_token": "a",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "unexpected_field": "blocked"
+        }))
+        .unwrap();
+        assert!(token_body(&extra, &h, &state).is_none());
+    }
+
+    #[test]
+    fn peer_connection_budget_prevents_single_ip_starvation() {
+        let peers = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let ip_a: Ipv4Addr = "192.168.1.20".parse().unwrap();
+        let ip_b: Ipv4Addr = "192.168.1.21".parse().unwrap();
+        let held: Vec<_> = (0..6)
+            .map(|_| PeerSlot::try_acquire(&peers, ip_a, 6).unwrap())
+            .collect();
+        assert!(PeerSlot::try_acquire(&peers, ip_a, 6).is_none());
+        assert!(PeerSlot::try_acquire(&peers, ip_b, 6).is_some());
+        drop(held);
+        assert!(PeerSlot::try_acquire(&peers, ip_a, 6).is_some());
     }
 }

@@ -54,6 +54,8 @@ internal class PhoneUpdates {
     }
   }.toString()
 
+  fun cancel()=selected(null)
+
   fun selected(uri:Uri?){
     val pending=picked
     picked=null
@@ -184,9 +186,13 @@ internal class PhoneUpdates {
 
   private val flags get()=if(Build.VERSION.SDK_INT>=28)PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
   private fun identity(info:PackageInfo):PhoneUpdatePolicy.Identity {
-    val signatures=if(Build.VERSION.SDK_INT>=28)info.signingInfo?.apkContentsSigners else info.signatures
+    val signing=if(Build.VERSION.SDK_INT>=28)info.signingInfo else null
+    val signatures=if(Build.VERSION.SDK_INT>=28)signing?.apkContentsSigners else info.signatures
     val hashes=signatures.orEmpty().map{PhoneUpdatePolicy.digest(it.toByteArray())}.sorted()
-    return PhoneUpdatePolicy.Identity(info.packageName,info.versionName.orEmpty(),PackageInfoCompat.getLongVersionCode(info),hashes)
+    val history=if(Build.VERSION.SDK_INT>=28 && signing!=null && !signing.hasMultipleSigners() && signing.hasPastSigningCertificates())
+      signing.signingCertificateHistory.orEmpty().map{PhoneUpdatePolicy.digest(it.toByteArray())}.distinct()
+    else emptyList()
+    return PhoneUpdatePolicy.Identity(info.packageName,info.versionName.orEmpty(),PackageInfoCompat.getLongVersionCode(info),hashes,history)
   }
   private fun installed(ctx:Context)=identity(ctx.packageManager.getPackageInfo(ctx.packageName,flags))
   private fun verify(ctx:Context,file:File,asset:PhoneUpdatePolicy.Asset?):PhoneUpdatePolicy.Identity {

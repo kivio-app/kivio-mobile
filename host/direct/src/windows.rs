@@ -11,6 +11,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
+    Security::{
+        GetLengthSid, GetTokenInformation, IsValidSid, TokenSessionId, TokenUser, TOKEN_QUERY,
+        TOKEN_USER,
+    },
     System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{
         Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
@@ -20,11 +24,81 @@ use windows_sys::Win32::{
     },
 };
 
+unsafe fn process_identity(process: HANDLE) -> Option<(u32, Vec<u8>)> {
+    let mut token: HANDLE = null_mut();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+        return None;
+    }
+    let mut session_id = 0u32;
+    let mut session_len = 0u32;
+    let has_session = GetTokenInformation(
+        token,
+        TokenSessionId,
+        (&mut session_id as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+        &mut session_len,
+    ) != 0;
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+    let result = if has_session && (1..=4096).contains(&needed) {
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        ) != 0
+        {
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            if !user.User.Sid.is_null() && IsValidSid(user.User.Sid) != 0 {
+                let len = GetLengthSid(user.User.Sid) as usize;
+                let sid = std::slice::from_raw_parts(user.User.Sid as *const u8, len).to_vec();
+                Some((session_id, sid))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    CloseHandle(token);
+    result
+}
+
+fn local_canonical_executable(raw: &PathBuf, expected_name: &str) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(raw).ok()?;
+    let text = canonical.to_str()?;
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let bytes = stripped.as_bytes();
+    if stripped.starts_with(r"\\")
+        || stripped
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\"))
+        || bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return None;
+    }
+    let clean = PathBuf::from(stripped);
+    clean
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(expected_name))
+        .then_some(clean)
+}
+
 fn host_executable() -> Result<Desktop, String> {
     // Do not run an executable from the working directory or from PATH.
-    // Use only the installed desktop image that is already running.
-    let mut paths = Vec::new();
+    // Use only the installed desktop image running in our own session & user SID.
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
     unsafe {
+        let current_identity =
+            process_identity(GetCurrentProcess()).ok_or("无法核验当前 Windows 会话与账号。")?;
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
             return Err("无法读取正在运行的 Kivio。".into());
@@ -46,18 +120,20 @@ fn host_executable() -> Result<Desktop, String> {
                 let process =
                     OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
                 if !process.is_null() {
-                    let mut text = vec![0u16; 32768];
-                    let mut count = text.len() as u32;
-                    if QueryFullProcessImageNameW(process, 0, text.as_mut_ptr(), &mut count) != 0 {
-                        let path = PathBuf::from(OsString::from_wide(&text[..count as usize]));
-                        if path.is_absolute()
-                            && !path.to_string_lossy().starts_with(r"\\")
-                            && path
-                                .file_name()
-                                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&name))
-                            && !paths.contains(&path)
+                    if process_identity(process).as_ref() == Some(&current_identity) {
+                        let mut text = vec![0u16; 32768];
+                        let mut count = text.len() as u32;
+                        if QueryFullProcessImageNameW(process, 0, text.as_mut_ptr(), &mut count)
+                            != 0
                         {
-                            paths.push(path)
+                            let raw =
+                                PathBuf::from(OsString::from_wide(&text[..count as usize]));
+                            if let Some(clean) = local_canonical_executable(&raw, &name) {
+                                let key = clean.to_string_lossy().to_lowercase();
+                                if seen_keys.insert(key) {
+                                    paths.push(clean);
+                                }
+                            }
                         }
                     }
                     CloseHandle(process);
@@ -106,8 +182,9 @@ fn bounds(x: i32, y: i32, w: i32, h: i32, dpi: u32) -> RECT {
 }
 
 struct State {
-    tx: mpsc::Sender<bool>,
+    tx: Option<mpsc::Sender<bool>>,
     rx: mpsc::Receiver<Result<Card, String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     card: Option<Card>,
     busy: bool,
     error: Option<String>,
@@ -115,11 +192,21 @@ struct State {
     automatic_code: bool,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        // Close inbox first so the worker unregisters mDNS before process exit.
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl State {
     fn start() -> Self {
         let (tx, inbox) = mpsc::channel();
         let (results, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let mut session = None;
             while let Ok(switch) = inbox.recv() {
                 let result = session::prepare(&mut session, switch, host_executable);
@@ -132,8 +219,9 @@ impl State {
             }
         });
         let mut state = Self {
-            tx,
+            tx: Some(tx),
             rx,
+            worker: Some(worker),
             card: None,
             busy: false,
             error: None,
@@ -147,7 +235,7 @@ impl State {
         if self.busy {
             return;
         }
-        self.busy = self.tx.send(switch).is_ok();
+        self.busy = self.tx.as_ref().is_some_and(|tx| tx.send(switch).is_ok());
         if let Some(card) = &self.card {
             card.presence.clear_grant();
         }
@@ -480,12 +568,14 @@ fn positions(dpi: u32, more: bool) -> (RECT, RECT) {
 }
 
 unsafe fn layout(hwnd: HWND) {
-    let (primary, more, busy, title) = SCREEN.with(|slot| {
+    let Some((primary, more, busy, title)) = SCREEN.with(|slot| {
         let screen = slot.borrow();
-        let s = screen.as_ref().unwrap();
+        let s = screen.as_ref()?;
         let (label, adapter) = s.actions();
-        (label, adapter, s.busy, s.title())
-    });
+        Some((label, adapter, s.busy, s.title()))
+    }) else {
+        return;
+    };
     SetWindowTextW(hwnd, wide(title).as_ptr());
     let dpi = GetDpiForWindow(hwnd);
     let (main, interface) = positions(dpi, more);
@@ -540,6 +630,13 @@ unsafe fn paint(hwnd: HWND) {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_message(hwnd, message, w, l)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, w, l))
+}
+
+unsafe fn handle_message(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
@@ -699,8 +796,9 @@ mod tests {
         let (tx, _) = mpsc::channel();
         let (_, rx) = mpsc::channel();
         State {
-            tx,
+            tx: Some(tx),
             rx,
+            worker: None,
             card: None,
             busy: false,
             error: None,

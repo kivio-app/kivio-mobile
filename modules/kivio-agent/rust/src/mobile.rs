@@ -180,6 +180,17 @@ async fn text_step(
     }
 }
 
+pub(super) fn normalize_bounded_error(err: &'static str) -> &'static str {
+    match err {
+        "auth" | "model" | "limit" | "timeout" | "network" | "service" | "context" | "address"
+        | "cancelled" | "invalid" => err,
+        "请检查模型地址" => "address",
+        "已停止后台任务" => "cancelled",
+        "TLS 初始化失败" | "无法初始化 HTTPS 连接" => "network",
+        _ => "invalid",
+    }
+}
+
 pub(super) async fn review_memory(obs: Observation) -> Result<Value, &'static str> {
     if obs.image.is_some()
         || obs.input.is_empty()

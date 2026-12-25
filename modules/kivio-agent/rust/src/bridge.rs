@@ -17,28 +17,39 @@ fn current() -> Arc<Turn> {
     CURRENT.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+fn safe_jstring(env: &mut JNIEnv, text: String) -> jstring {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    env.new_string(text)
+        .map(JString::into_raw)
+        .unwrap_or_default()
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_kivio_agent_NativeAgent_prepare(_: JNIEnv, _: JObject) {
-    *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = Arc::default();
+    let _ = catch_unwind(|| {
+        let mut slot = CURRENT.lock().unwrap_or_else(|p| p.into_inner());
+        slot.stop.notify_one();
+        *slot = Arc::default();
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_app_kivio_agent_NativeAgent_stop(_: JNIEnv, _: JObject) {
-    current().stop.notify_one();
+    let _ = catch_unwind(|| current().stop.notify_one());
 }
 
 #[no_mangle]
 pub extern "system" fn Java_app_kivio_agent_NativeAgent_progress(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _: JObject,
 ) -> jstring {
     let value = catch_unwind(|| serde_json::to_string(&*current().progress.lock().unwrap()).ok())
         .ok()
         .flatten()
         .unwrap_or_else(|| "{}".into());
-    env.new_string(value)
-        .map(JString::into_raw)
-        .unwrap_or_default()
+    safe_jstring(&mut env, value)
 }
 
 #[no_mangle]
@@ -47,28 +58,32 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_run(
     _: JObject,
     request: JString,
 ) -> jstring {
+    let turn = catch_unwind(current).ok();
     execute(&mut env, request, |raw, runtime| {
+        let turn = turn.ok_or("本机运行时异常，任务已停止")?;
         let input: Input = serde_json::from_str(raw).map_err(|_| "无法恢复任务，请新建对话")?;
-        runtime.block_on(run(input, &current()))
+        runtime.block_on(run(input, &turn))
     })
 }
 
 // Foreground planning and scheduled reads must never cancel one another.
 // A negative id belongs to the scheduler and zero is never a live request.
-type DecisionSlot = LazyLock<Mutex<(jlong, Arc<super::Notify>)>>;
+type DecisionSlot = LazyLock<Mutex<(jlong, Option<Arc<super::Notify>>)>>;
 static DECISION: DecisionSlot = LazyLock::new(Default::default);
 static SCHEDULED: DecisionSlot = LazyLock::new(Default::default);
 const RESEARCH_BASE: jlong = 1 << 62;
 
 fn prepare_in(slot: &DecisionSlot) -> jlong {
     let mut current = slot.lock().unwrap_or_else(|p| p.into_inner());
-    current.1.notify_one();
+    if let Some(old) = current.1.take() {
+        old.notify_one();
+    }
     let next = if current.0 + 1 < RESEARCH_BASE {
         current.0 + 1
     } else {
         1
     };
-    *current = (next, Arc::default());
+    *current = (next, Some(Arc::default()));
     current.0
 }
 fn prepare_decision() -> jlong {
@@ -77,7 +92,20 @@ fn prepare_decision() -> jlong {
 fn decision_token(id: jlong) -> Option<Arc<super::Notify>> {
     let slot = if id < 0 { &SCHEDULED } else { &DECISION };
     let current = slot.lock().unwrap_or_else(|p| p.into_inner());
-    (id != 0 && current.0 == id.checked_abs()?).then(|| current.1.clone())
+    if id != 0 && current.0 == id.checked_abs()? {
+        current.1.clone()
+    } else {
+        None
+    }
+}
+fn retire_decision(id: jlong) -> Option<Arc<super::Notify>> {
+    let slot = if id < 0 { &SCHEDULED } else { &DECISION };
+    let mut current = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if id != 0 && current.0 == id.checked_abs()? {
+        current.1.take()
+    } else {
+        None
+    }
 }
 
 #[no_mangle]
@@ -85,7 +113,7 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_prepareScheduledDecision
     _: JNIEnv,
     _: JObject,
 ) -> jlong {
-    -prepare_in(&SCHEDULED)
+    catch_unwind(|| -prepare_in(&SCHEDULED)).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -93,7 +121,7 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_prepareDecision(
     _: JNIEnv,
     _: JObject,
 ) -> jlong {
-    prepare_decision()
+    catch_unwind(prepare_decision).unwrap_or(0)
 }
 #[no_mangle]
 pub extern "system" fn Java_app_kivio_agent_NativeAgent_stopDecision(
@@ -101,9 +129,11 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_stopDecision(
     _: JObject,
     id: jlong,
 ) {
-    if let Some(stop) = decision_token(id) {
-        stop.notify_one()
-    }
+    let _ = catch_unwind(|| {
+        if let Some(stop) = retire_decision(id) {
+            stop.notify_one();
+        }
+    });
 }
 #[no_mangle]
 pub extern "system" fn Java_app_kivio_agent_NativeAgent_decide(
@@ -115,7 +145,9 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_decide(
     execute(&mut env, request, |raw, runtime| {
         let stop = decision_token(id).ok_or("后台任务已变更")?;
         let obs = serde_json::from_str(raw).map_err(|_| "无效的手机任务")?;
-        runtime.block_on(super::mobile::android_decision(obs, &stop))
+        let reply = runtime.block_on(super::mobile::android_decision(obs, &stop));
+        decision_token(id).ok_or("后台任务已变更")?;
+        reply
     })
 }
 
@@ -160,6 +192,9 @@ static RESEARCH: LazyLock<Mutex<ResearchSlots>> = LazyLock::new(Default::default
 
 fn prepare_research() -> jlong {
     let mut registry = RESEARCH.lock().unwrap_or_else(|p| p.into_inner());
+    if registry.slots.len() >= 64 {
+        return 0;
+    }
     let Some(id) = registry.next.max(RESEARCH_BASE).checked_add(1) else {
         return 0;
     };
@@ -223,7 +258,7 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_prepareResearch(
     _: JNIEnv,
     _: JObject,
 ) -> jlong {
-    prepare_research()
+    catch_unwind(prepare_research).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -232,7 +267,7 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_stopResearch(
     _: JObject,
     id: jlong,
 ) {
-    stop_research(id)
+    let _ = catch_unwind(|| stop_research(id));
 }
 
 #[no_mangle]
@@ -242,7 +277,7 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_research(
     id: jlong,
     request: JString,
 ) -> jstring {
-    let call = ResearchCall::claim(id);
+    let call = catch_unwind(|| ResearchCall::claim(id)).ok().flatten();
     execute(&mut env, request, |raw, runtime| {
         runtime.block_on(call.ok_or("cancelled")?.run(raw))
     })
@@ -293,6 +328,7 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_reviewSkill(
     request: JString,
 ) -> jstring {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Input {
         provider: Option<super::Provider>,
         input: String,
@@ -319,15 +355,20 @@ fn execute(
             .enable_all()
             .build()
             .map_err(|_| "无法启动本机运行时")?;
-        let output = work(&raw, &runtime);
-        runtime.shutdown_background();
-        output
+        struct Shutdown(Option<tokio::runtime::Runtime>);
+        impl Drop for Shutdown {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
+        let guard = Shutdown(Some(runtime));
+        work(&raw, guard.0.as_ref().unwrap())
     }))
     .unwrap_or(Err("本机运行时异常，任务已停止"))
     .unwrap_or_else(|error| json!({"error":error}));
-    env.new_string(result.to_string())
-        .map(JString::into_raw)
-        .unwrap_or_default()
+    safe_jstring(env, result.to_string())
 }
 
 #[test]

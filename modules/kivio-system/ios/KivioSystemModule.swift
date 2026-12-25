@@ -115,7 +115,7 @@ public final class KivioSystemModule: Module {
       DispatchQueue.main.async {
         guard #available(iOS 17.0, *), self.editor == nil,
               let presenter = self.appContext?.utilities?.currentViewController()
-        else { promise.reject("CALENDAR", "Calendar editor unavailable"); return }
+        else { promise.resolve(false); return }
         let draft = KivioCalendarDraft()
         self.editor = draft
         let presented = draft.present(presenter, title: title, location: location, start: start, end: end) { [weak self] saved in
@@ -124,7 +124,7 @@ public final class KivioSystemModule: Module {
         }
         if !presented {
           self.editor = nil
-          promise.reject("CALENDAR", "Unable to present the calendar draft")
+          promise.resolve(false)
         }
       }
     }

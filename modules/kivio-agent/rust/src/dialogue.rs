@@ -159,6 +159,20 @@ impl StaticTool for Propose {
             {
                 return Err("Invalid proposal");
             }
+            for (key, value) in &proposal.options {
+                if value.is_null() {
+                    continue;
+                }
+                let ok = match key.as_str() {
+                    "skill" | "format" => value.is_string(),
+                    "continues" => value.is_boolean(),
+                    "deliverable" => value == "image",
+                    _ => true,
+                };
+                if !ok {
+                    return Err("Invalid proposal options");
+                }
+            }
             if let Some(step) = proposal
                 .steps
                 .iter()
@@ -171,8 +185,10 @@ impl StaticTool for Propose {
                     || proposal
                         .options
                         .iter()
+                        .filter(|(_, value)| !value.is_null())
                         .any(|(key, value)| match key.as_str() {
-                            "skill" | "format" | "continues" => false,
+                            "skill" | "format" => !value.is_string(),
+                            "continues" => !value.is_boolean(),
                             "deliverable" => value != "image",
                             _ => true,
                         })
@@ -180,8 +196,16 @@ impl StaticTool for Propose {
                     return Err("Invalid image proposal");
                 }
                 let mut args = step.args.clone();
+                args.retain(|_, v| !v.is_null());
                 if args.remove("deliverable").is_some_and(|v| v != "image") {
                     return Err("Invalid image delivery");
+                }
+                for (meta, is_bool) in [("skill", false), ("format", false), ("continues", true)] {
+                    if let Some(v) = args.remove(meta) {
+                        if if is_bool { !v.is_boolean() } else { !v.is_string() } {
+                            return Err("Invalid image arguments");
+                        }
+                    }
                 }
                 for (key, alias) in [("objective", "prompt"), ("value", "size"), ("count", "n")] {
                     if let Some(value) = args.remove(alias) {
@@ -190,6 +214,12 @@ impl StaticTool for Propose {
                         }
                         args.insert(key.to_owned(), value);
                     }
+                }
+                if args.get("value").is_some_and(|v| v == "") {
+                    args.remove("value");
+                }
+                if args.get("target").is_some_and(|v| v == "") {
+                    args.remove("target");
                 }
                 let request: image::Request =
                     serde_json::from_value(json!(args)).map_err(|_| "Invalid image arguments")?;
@@ -280,7 +310,25 @@ impl ProposalTools {
         };
         if self.isolated {
             if task.name == TASK {
-                return Some(json!({"proposal":task.arguments}));
+                // Strip JSON nulls from step objects and top-level options so
+                // Android org.json.JSONObject never sees JSONObject.NULL on optional keys.
+                let normalized = serde_json::from_str::<Value>(&task.arguments)
+                    .ok()
+                    .map(|mut root| {
+                        if let Some(obj) = root.as_object_mut() {
+                            obj.retain(|_, v| !v.is_null());
+                            if let Some(steps) = obj.get_mut("steps").and_then(Value::as_array_mut) {
+                                for step in steps {
+                                    if let Some(map) = step.as_object_mut() {
+                                        map.retain(|_, v| !v.is_null());
+                                    }
+                                }
+                            }
+                        }
+                        root.to_string()
+                    })
+                    .unwrap_or_else(|| task.arguments.clone());
+                return Some(json!({"proposal": normalized}));
             }
             if self.image_studio && task.name == IMAGE {
                 // Only the typed local executor can supply this value.

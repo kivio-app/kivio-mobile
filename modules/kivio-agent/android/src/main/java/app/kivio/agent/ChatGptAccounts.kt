@@ -15,7 +15,7 @@ internal class ChatGptAccounts(
 ){
   constructor(root:File):this(ChatGptStore(root),ChatGptOAuth())
 
-  class Failure(val code:String):Exception(code)
+  class Failure(val code:String,val transientClock:Boolean=false):Exception(code)
   private val current=AtomicReference<ChatGptLogin?>()
 
   private fun JSONObject.account(id:String):JSONObject{
@@ -49,7 +49,7 @@ internal class ChatGptAccounts(
    * issued client before exchanging the short-lived code. No grant is usable
    * until the subject, nonce and permission have been verified. */
   fun login(id:String,open:(String)->Unit):String{
-    val local=id.ifEmpty{"chatgpt-"+revision()}
+    var local=id.ifEmpty{"chatgpt-"+revision()}
     val login=ChatGptLogin(local)
     if(!current.compareAndSet(null,login))throw Failure("busy")
     try{
@@ -78,12 +78,18 @@ internal class ChatGptAccounts(
         if(selected==null)selected=login.commit{
           store.edit{state->
             val all=state.getJSONArray("accounts")
-            if((0 until all.length()).any{all.getJSONObject(it).opt("client")==code.client})
-              throw Failure("identity")
-            val row=JSONObject().put("id",local).put("client",code.client)
-            row.changed()
-            all.put(row)
-            row
+            val existing=(0 until all.length()).map{all.getJSONObject(it)}.firstOrNull{it.opt("client")==code.client}
+            if(existing!=null){
+              if(existing.has("sub") || existing.has("session"))throw Failure("identity")
+              local=existing.getString("id")
+              existing.changed()
+              existing
+            }else{
+              val row=JSONObject().put("id",local).put("client",code.client)
+              row.changed()
+              all.put(row)
+              row
+            }
           }
         }
         val grant=oauth.exchange(login,callback,code)
@@ -176,11 +182,16 @@ internal class ChatGptAccounts(
     }
     if(needsVerification){
       try{
-        val identity=oauth.identity(replacement.getString("idToken"),client,null,replacement.getLong("received"))
+        val recorded=replacement.getLong("received")
+        val checkAt=if(pending!=null && now()>recorded)
+          minOf(now(),replacement.optLong("expires")-1).coerceAtLeast(recorded)
+        else recorded
+        val identity=oauth.identity(replacement.getString("idToken"),client,null,checkAt)
         if(identity.subject!=row.getString("sub"))throw Failure("identity")
         replacement.put("hintExpires",identity.expires)
       }catch(e:Failure){
-        if(e.code=="identity")clear(id)
+        // Preserve pending rotated refresh tokens on transient device clock drift.
+        if(e.code=="identity" && !e.transientClock)clear(id)
         throw e
       }
     }

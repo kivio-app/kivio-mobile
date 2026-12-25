@@ -51,6 +51,14 @@ impl Identity {
     }
 }
 
+#[cfg(any(windows, test))]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(windows)]
 pub(crate) fn load_or_create(environment: &str) -> Result<Identity, String> {
     use std::{env, fs, io::Write, path::PathBuf};
@@ -99,40 +107,65 @@ pub(crate) fn load_or_create(environment: &str) -> Result<Identity, String> {
             if ok == 0 || output.pbData.is_null() {
                 return Err("Windows 无法读取直连身份，请使用原 Windows 账号重试。".into());
             }
-            let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            let raw = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+            let bytes = raw.to_vec();
+            zeroize_bytes(raw);
             LocalFree(output.pbData.cast());
             Ok(bytes)
         }
     }
-    let mut path = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到应用数据目录")?);
-    path.push("Kivio Direct");
-    fs::create_dir_all(&path).map_err(|_| "无法创建直连身份目录")?;
-    path.push(format!(
-        "{:x}.dpapi",
-        Sha256::digest(environment.as_bytes())
-    ));
-    let seed = match fs::metadata(&path) {
-        Ok(info) if info.len() < 16384 && info.is_file() => {
+    let mut dir = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到应用数据目录")?);
+    dir.push("Kivio Direct");
+    fs::create_dir_all(&dir).map_err(|_| "无法创建直连身份目录")?;
+    let stem = format!("{:x}", Sha256::digest(environment.as_bytes()));
+    let path = dir.join(format!("{stem}.dpapi"));
+    let mut seed = match fs::metadata(&path) {
+        Ok(info) if (1..16384).contains(&info.len()) && info.is_file() => {
             let mut wrapped = fs::read(&path).map_err(|_| "请检查直连身份文件权限")?;
             protect(&mut wrapped, false)?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut key = Identity::create_key()?;
-            let wrapped = protect(&mut key, true)?;
-            let mut first = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|_| "无法保存直连身份，请确认只打开了一个直连窗口")?;
-            first
-                .write_all(&wrapped)
-                .and_then(|_| first.sync_all())
-                .map_err(|_| "保存直连身份失败")?;
+            let wrapped = match protect(&mut key, true) {
+                Ok(v) => v,
+                Err(err) => {
+                    zeroize_bytes(&mut key);
+                    return Err(err);
+                }
+            };
+            let tmp = dir.join(format!("{stem}.{}.tmp", std::process::id()));
+            let saved = (|| -> std::io::Result<()> {
+                let mut first = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                first.write_all(&wrapped)?;
+                first.sync_all()?;
+                drop(first);
+                if path.exists() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "exists",
+                    ));
+                }
+                fs::rename(&tmp, &path)
+            })();
+            if let Err(err) = saved {
+                let _ = fs::remove_file(&tmp);
+                zeroize_bytes(&mut key);
+                return if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    Err("无法保存直连身份，请确认只打开了一个直连窗口".into())
+                } else {
+                    Err("保存直连身份失败".into())
+                };
+            }
             key
         }
         _ => return Err("Windows 直连身份不可用".into()),
     };
-    Identity::new(&seed)
+    let result = Identity::new(&seed);
+    zeroize_bytes(&mut seed);
+    result
 }
 
 #[cfg(test)]

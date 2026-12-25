@@ -144,21 +144,50 @@ impl ModelRuntime for Plan {
 // provider diagnostic (which may echo credentials) belongs in the transcript.
 fn failure(event: &Value, status: Option<u16>) -> ModelError {
     use ModelErrorKind::*;
-    let payload = event["response"]
-        .get("error")
-        .or_else(|| event.get("error"))
-        .unwrap_or(event);
-    let code = payload["code"]
+    let incomplete_reason = event["response"]["incomplete_details"]["reason"]
         .as_str()
-        .or_else(|| payload["type"].as_str());
+        .or_else(|| event["incomplete_details"]["reason"].as_str());
+    if incomplete_reason == Some("content_filter") {
+        return ModelError::with_kind(LABEL, ContentModeration);
+    }
+    if incomplete_reason.is_some()
+        || event["type"] == "response.incomplete"
+        || (event["status"] == "incomplete" && event["error"].is_null())
+        || (event["response"]["status"] == "incomplete" && event["response"]["error"].is_null())
+    {
+        return ModelError::with_kind(LABEL, TruncationRecoveryFailed);
+    }
+    let nested = event["response"]
+        .get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| event.get("error").filter(|v| !v.is_null()));
+    let payload = nested.unwrap_or(event);
+    let code = payload["code"].as_str().or_else(|| {
+        if nested.is_some() {
+            payload["type"].as_str()
+        } else {
+            None
+        }
+    });
+    let body_signal = payload.to_string();
     let mut error = match status {
-        Some(status) => ModelError::from_provider_http(status, "", LABEL.into()),
-        None => ModelError::from_provider_stream(code, LABEL.into()),
+        Some(status) => ModelError::from_provider_http(status, &body_signal, LABEL.into()),
+        None => {
+            if code.is_some() {
+                ModelError::from_provider_stream(code, LABEL.into())
+            } else {
+                let mut classified = ModelError::from_provider_http(400, &body_signal, LABEL.into());
+                classified.status = None;
+                classified
+            }
+        }
     };
     error.kind = match code {
         Some(
             "subscription_sharing_usage_limit_exceeded"
-            | "subscription_sharing_workplace_individual_usage_limit_exceeded",
+            | "subscription_sharing_workplace_individual_usage_limit_exceeded"
+            | "rate_limit_exceeded"
+            | "insufficient_quota",
         ) => RateLimited,
         Some(
             "subscription_sharing_usage_unavailable"
@@ -171,15 +200,21 @@ fn failure(event: &Value, status: Option<u16>) -> ModelError {
             | "chatpass_v2_scope_not_authorized"
             | "chatpass_v2_invalid_authorization_context"
             | "invalid_token"
-            | "token_expired",
+            | "token_expired"
+            | "invalid_api_key"
+            | "authentication_error",
         ) => Auth,
         Some(
             "subscription_sharing_unsupported_capability"
             | "subscription_sharing_route_not_supported",
         ) => InvalidRequest,
-        Some("context_length_exceeded") => ContextOverflow,
+        Some("context_length_exceeded" | "string_above_max_length" | "max_tokens_exceeded") => {
+            ContextOverflow
+        }
+        Some("content_policy_violation" | "content_filter") => ContentModeration,
         _ => error.kind,
     };
+    error.message = LABEL.into();
     error.provider_code = None;
     error
 }
@@ -238,9 +273,7 @@ fn call_id(item: &Value) -> Result<&str, ModelError> {
     if item["namespace"] != NAMESPACE
         || item["status"].as_str().is_some_and(|s| s != "completed")
         || item["name"].as_str().is_none_or(str::is_empty)
-        || item["arguments"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
+        || !item["arguments"].is_string()
     {
         return Err(invalid());
     }
@@ -327,12 +360,7 @@ impl Stream {
             Some("response.cancelled") => {
                 return Err(ModelError::with_kind(LABEL, ModelErrorKind::Cancelled))
             }
-            Some("response.incomplete") => {
-                return Err(ModelError::with_kind(
-                    LABEL,
-                    ModelErrorKind::TruncationRecoveryFailed,
-                ))
-            }
+            Some("response.incomplete") => return Err(failure(&event, None)),
             Some("response.completed") => {
                 let response = &mut event["response"];
                 self.complete(response)?;

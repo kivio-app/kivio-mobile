@@ -50,12 +50,13 @@ impl Slot {
 
 #[no_mangle]
 pub extern "C" fn kivio_apple_reserve() -> u64 {
-    ACTIVE.lock().unwrap_or_else(|p| p.into_inner()).reserve()
+    std::panic::catch_unwind(|| ACTIVE.lock().unwrap_or_else(|p| p.into_inner()).reserve())
+        .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn kivio_apple_cancel(id: u64) {
-    ACTIVE.lock().unwrap_or_else(|p| p.into_inner()).cancel(id)
+    let _ = std::panic::catch_unwind(|| ACTIVE.lock().unwrap_or_else(|p| p.into_inner()).cancel(id));
 }
 
 #[derive(Deserialize)]
@@ -160,7 +161,7 @@ fn effort_options(row: &Value, secret: &str) -> Option<Value> {
                 && v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
                 && v.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                && !v.contains(secret)
+                && !(secret.len() >= 6 && v.contains(secret))
                 && !v.eq_ignore_ascii_case("default")
                 && !v.eq_ignore_ascii_case("persistent")
                 && !values.contains(&v)
@@ -203,7 +204,7 @@ fn identifiers(raw: &[u8], secret: &str) -> Result<Value, &'static str> {
         let Some(id) = row.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if valid_id(id) && !id.contains(secret) && names.insert(id) {
+        if valid_id(id) && !(secret.len() >= 6 && id.contains(secret)) && names.insert(id) {
             if let Some(levels) = effort_options(row, secret) {
                 efforts.insert(id.to_owned(), levels);
             }
@@ -337,10 +338,12 @@ async fn execute(req: Request, stop: &Notify) -> Result<Value, &'static str> {
                 },
                 stop,
             )
-            .await?;
-            if result["content"]
-                .as_str()
-                .is_some_and(|s| s.contains(&secret))
+            .await
+            .map_err(mobile::normalize_bounded_error)?;
+            if secret.len() >= 6
+                && result["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(&secret))
             {
                 return Err("model");
             }
@@ -362,7 +365,16 @@ fn run(id: u64, raw: &[u8]) -> Result<Value, &'static str> {
             .enable_all()
             .build()
             .map_err(|_| "network")?;
-        rt.block_on(execute(req, &token))
+        struct Shutdown(Option<tokio::runtime::Runtime>);
+        impl Drop for Shutdown {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
+        let guard = Shutdown(Some(rt));
+        guard.0.as_ref().unwrap().block_on(execute(req, &token))
     })();
     if !ACTIVE.lock().unwrap_or_else(|p| p.into_inner()).finish(id) {
         return Err("cancelled");
@@ -375,29 +387,36 @@ fn run(id: u64, raw: &[u8]) -> Result<Value, &'static str> {
 /// worker thread. Pass the returned pointer to kivio_apple_free exactly once.
 #[no_mangle]
 pub unsafe extern "C" fn kivio_apple_request(id: u64, bytes: *const u8, len: usize) -> *mut c_char {
-    let outcome = std::panic::catch_unwind(|| {
-        if bytes.is_null() || len == 0 || len > 320 * 1024 {
-            return Err("invalid");
-        }
-        let raw = unsafe { std::slice::from_raw_parts(bytes, len) };
-        run(id, raw)
+    std::panic::catch_unwind(|| {
+        let outcome = if bytes.is_null() || len == 0 || len > 576 * 1024 {
+            ACTIVE.lock().unwrap_or_else(|p| p.into_inner()).cancel(id);
+            Err("invalid")
+        } else {
+            let raw = unsafe { std::slice::from_raw_parts(bytes, len) };
+            std::panic::catch_unwind(|| run(id, raw)).unwrap_or_else(|_| {
+                ACTIVE.lock().unwrap_or_else(|p| p.into_inner()).cancel(id);
+                Err("invalid")
+            })
+        };
+        let result = outcome.unwrap_or_else(|code| json!({"error":code}));
+        CString::new(result.to_string())
+            .map(CString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
     })
-    .unwrap_or(Err("invalid"));
-    let result = outcome.unwrap_or_else(|code| json!({"error":code}));
-    CString::new(result.to_string())
-        .map(CString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
 /// The pointer must be null or a live return value of kivio_apple_request.
 #[no_mangle]
 pub unsafe extern "C" fn kivio_apple_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            drop(CString::from_raw(ptr));
+    let _ = std::panic::catch_unwind(|| {
+        if !ptr.is_null() {
+            unsafe {
+                drop(CString::from_raw(ptr));
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]

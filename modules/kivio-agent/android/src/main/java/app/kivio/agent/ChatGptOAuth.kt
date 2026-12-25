@@ -216,9 +216,7 @@ internal class ChatGptOAuth(transport:OkHttpClient=OkHttpClient()){
         signature.update((parts[0]+"."+parts[1]).toByteArray(Charsets.US_ASCII))
         require(signature.verify(decoder.decode(parts[2])))
         val claims=json(parts[1])
-        require(claims.opt("iss")==ISSUER && claims.integer("exp")>received)
-        if(claims.has("nbf"))require(claims.integer("nbf")<=received+5)
-        if(claims.has("iat"))require(claims.integer("iat")<=received+5)
+        require(claims.opt("iss")==ISSUER)
         if(nonce!=null)require(claims.opt("nonce")==nonce)
         val audience=claims.get("aud")
         if(audience is JSONArray){
@@ -227,6 +225,11 @@ internal class ChatGptOAuth(transport:OkHttpClient=OkHttpClient()){
         }else require(audience==client)
         if(claims.has("azp"))require(claims.opt("azp")==client)
         val sub=claims.required("sub")
+        if(claims.integer("exp")<=received ||
+          claims.has("nbf") && claims.integer("nbf")>received+5 ||
+          claims.has("iat") && claims.integer("iat")>received+5){
+          throw Failure("identity",transientClock=true)
+        }
         val email=(claims.opt("email") as? String)?.takeIf{
           it.length in 3..254 && '@' in it && it.all{ch->ch in '!'..'~'}
         }

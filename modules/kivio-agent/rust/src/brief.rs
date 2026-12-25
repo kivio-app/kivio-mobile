@@ -123,7 +123,8 @@ pub(super) async fn suggest(
         mobile::bounded(observation, stop, 384, |e| super::failure_info(e).0),
     )
     .await
-    .map_err(|_| "timeout")??;
+    .map_err(|_| "timeout")?
+    .map_err(mobile::normalize_bounded_error)?;
     let mut answer = parse(result["content"].as_str().ok_or(INVALID)?, &secret)?;
     if let Some(stats) = result.get("performance") {
         answer["performance"] = stats.clone()

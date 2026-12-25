@@ -30,7 +30,7 @@ module.exports = {
   name: 'Kivio',
   slug: 'kivio-mobile',
   version,
-  scheme: phoneBuild ? 'kiviolocal' : 'kiviomobile',
+  scheme: phoneBuild ? ['kiviolocal', 'kiviomobile'] : 'kiviomobile',
   icon: './assets/icon.png',
   orientation: 'default',
   userInterfaceStyle: 'automatic',
@@ -60,7 +60,7 @@ module.exports = {
     infoPlist: {
       KivioAppGroup: appGroup,
       NSRemindersFullAccessUsageDescription: '在你点按保存后，向系统提醒事项写入指定的任务和提醒时间。Kivio 不读取已有提醒内容。',
-      KivioReturnScheme: phoneBuild ? 'kiviolocal' : 'kiviomobile',
+      KivioReturnScheme: 'kiviomobile',
       ...(apns ? { KivioAPNsEnvironment: apns } : {}),
       NSLocalNetworkUsageDescription: '连接你选择的本地 Kivio 电脑，读取项目并继续对话。',
       NSSpeechRecognitionUsageDescription: '将语音在设备上转为可编辑的草稿。',

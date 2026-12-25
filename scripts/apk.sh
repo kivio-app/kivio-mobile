@@ -31,6 +31,8 @@ fi
 node scripts/lab-android.mjs
 if [ -n "${KIVIO_TEST_CERT:-}" ]; then
   default_abis="arm64-v8a,armeabi-v7a,x86_64"
+elif [ "${KIVIO_PHONE_BUILD:-0}" = 1 ]; then
+  default_abis="arm64-v8a"
 else
   default_abis="arm64-v8a,armeabi-v7a"
 fi
@@ -45,11 +47,12 @@ done
 src=android/app/build/outputs/apk/release/app-release-unsigned.apk
 mkdir -p artifacts
 name="artifacts/Kivio-$(node -p 'require("./app.config").version')-$KIVIO_BUILD.apk"
+pkg=$(node -p 'require("./app.config").android.package')
 if [ -n "${KIVIO_TEST_CERT:-}" ]; then
   name="artifacts/lab-only-$KIVIO_BUILD.apk"
-  aapt dump badging "$src" | grep "package: name='app.kivio.mobile.lab.integration'" >/dev/null || exit 1
+  aapt dump badging "$src" | grep -Fq "package: name='app.kivio.mobile.lab.integration'" || exit 1
 else
-  aapt dump badging "$src" | grep "package: name='app.kivio.mobile'" > /dev/null
+  aapt dump badging "$src" | grep -Fq "package: name='$pkg'"
   if unzip -Z1 "$src" | grep 'kivio_lab\|kivio_network'; then exit 1; fi
   if aapt dump xmltree "$src" AndroidManifest.xml | grep -E 'android:(networkSecurityConfig|debuggable).*0x[1-9a-f]'; then exit 1; fi
 fi

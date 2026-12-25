@@ -31,8 +31,9 @@ if [ "$#" -gt 0 ]; then
   done
   echo "Matching verified signer for the current release and $# earlier builds."
 fi
+pkg=$(node -p 'require("./app.config").android.package')
 aapt dump badging "$apk" | grep -E '^(package:|native-code:|sdkVersion:|targetSdkVersion:)'
-aapt dump badging "$apk" | grep -F "package: name='app.kivio.mobile' versionCode='$build' versionName='$version'" > /dev/null
+aapt dump badging "$apk" | grep -F "package: name='$pkg' versionCode='$build' versionName='$version'" > /dev/null
 manifest=$(aapt dump xmltree "$apk" AndroidManifest.xml | tr -d '\r')
 for flag in allowBackup fullBackupContent usesCleartextTraffic; do
   grep -E "android:$flag\\(.*0x0$" <<< "$manifest"

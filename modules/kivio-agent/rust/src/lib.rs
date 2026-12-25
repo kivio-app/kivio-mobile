@@ -407,8 +407,12 @@ fn failure_info(error: AgentRunError) -> (&'static str, &'static str) {
                 (Some(429), _) | (_, RateLimited) => {
                     ("limit", "账户额度不足或请求过快，请稍后再试。")
                 }
-                (_, ContextOverflow) => ("context", "对话超出模型上下文，请新建对话。"),
-                (_, Timeout) => ("timeout", "等待模型回复超时，请稍后重试。"),
+                (Some(413), _) | (_, ContextOverflow) => {
+                    ("context", "对话超出模型上下文，请新建对话。")
+                }
+                (Some(408 | 504), _) | (_, Timeout) => {
+                    ("timeout", "等待模型回复超时，请稍后重试。")
+                }
                 (_, Transport) => ("network", "与模型服务的连接未建立或已中断。"),
                 (_, ProviderUnavailable) => ("service", "模型服务暂时不可用，请稍后重试。"),
                 (_, TruncationRecoveryFailed) => ("invalid", "回复过长，请缩小任务后重试。"),
@@ -444,6 +448,7 @@ fn conversation(
 }
 
 async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
+    *turn.progress.lock().unwrap() = Default::default();
     let local = input.provider.is_none();
     let chatgpt = input.provider.as_ref().is_some_and(|p| p.chatgpt);
     let adaptive = input.dialogue.is_some();
@@ -548,8 +553,14 @@ async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
         match &event.kind {
             AgentEventKind::Content { delta, .. } => {
                 let mut live = progress.lock().unwrap();
-                if live.text.len() < 65536 {
-                    live.text.push_str(delta);
+                let room = 65536usize.saturating_sub(live.text.len());
+                if room > 0 {
+                    if delta.len() <= room {
+                        live.text.push_str(delta);
+                    } else {
+                        let end = delta.floor_char_boundary(room);
+                        live.text.push_str(&delta[..end]);
+                    }
                 }
             }
             AgentEventKind::AttemptDiscarded { .. } => progress.lock().unwrap().text.clear(),
@@ -586,9 +597,13 @@ async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
                     AgentRunError::Failed {
                         cause: AgentFailure::LimitExceeded { limit: RunLimit::Timeout }, ..
                     } if adaptive => {
+                        turn.progress.lock().unwrap().text.clear();
                         return Ok(json!({"error":"等待模型回复超时。","errorKind":"timeout"}));
                     }
-                    _ => return Err(explain(error)),
+                    _ => {
+                        turn.progress.lock().unwrap().text.clear();
+                        return Err(explain(error));
+                    }
                 };
                 // No live tools are registered for a dialogue. A generic
                 // protocol rejection permits one isolated, tool-free plan
@@ -599,6 +614,7 @@ async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
                     turn.progress.lock().unwrap().text.clear();
                     return Ok(json!({"needsPlan":true,"withoutTools":true}));
                 }
+                turn.progress.lock().unwrap().text.clear();
                 let (kind, message) = failure_info(error);
                 let message = if chatgpt { chatgpt_plan::message(kind, message) } else { message };
                 // Keep non-protocol refusals distinct from older clients'

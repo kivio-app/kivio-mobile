@@ -165,6 +165,13 @@ internal object AssistantTasks {
       if(step.lookup?.grounded(q)==false)return "需要核对你说的名称，未开始查找"
       if(TaskRouter.bind(name,apps,q)==null)return "没有找到唯一可用的应用 · "+name
     }
+    val resolvedGoals=TaskRouter.resolve(plan.device,apps,q)
+    if(resolvedGoals.isEmpty())return "指定的应用已不可用"
+    val update=PhoneHost.get(c).readUpdate(report,q)
+    if(!ReadScope.accepts(resolvedGoals.map{it.app}.distinct(),update,apps))
+      return c.uiText("查阅范围已变更，已停止原任务。","App selection changed. Stopped.")
+    val nm=c.getSystemService(android.app.NotificationManager::class.java)
+    if(!nm.areNotificationsEnabled())return "请开启后台操作通知，便于随时停止"
     PhoneActions.lastTask=null
     PhoneActions.taskPhase="running"
     PhoneActions.background="正在准备后台任务"

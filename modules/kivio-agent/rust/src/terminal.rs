@@ -376,6 +376,9 @@ pub extern "system" fn Java_app_kivio_agent_NativeGrid_draw(
     }))
     .ok()
     .flatten();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
     value
         .and_then(|s| env.new_string(s).ok())
         .map(|s| s.into_raw())
@@ -384,10 +387,12 @@ pub extern "system" fn Java_app_kivio_agent_NativeGrid_draw(
 
 #[no_mangle]
 pub extern "system" fn Java_app_kivio_agent_NativeGrid_release(_: JNIEnv, _: JObject, id: jlong) {
-    SCREENS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&id);
+    let _ = catch_unwind(|| {
+        SCREENS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+    });
 }
 
 #[cfg(test)]

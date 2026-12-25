@@ -229,12 +229,10 @@ internal class ImageService(transport:OkHttpClient=shared){
     val source=body.source()
     if(body.contentLength()>limit || source.request(limit+1))throw Failure(if(success)"too_large" else fallback)
     checkLive()
-    val text=source.readUtf8()
-    if(text.isBlank())throw Failure(if(success)"empty" else fallback)
     val mime=body.contentType()
+    val root=readEnvelope(source,success,fallback)
     if(success && mime!=null && (mime.type!="application" || mime.subtype!="json" && !mime.subtype.endsWith("+json")))
       throw Failure("invalid")
-    val root=envelope(text)?:throw Failure(if(success)"invalid" else fallback)
     checkResult(root,if(success)null else fallback)
     // Some compatible providers use images[] or camel-case b64Json. Never
     // replace a malformed primary field with a second, conflicting payload.
@@ -249,6 +247,8 @@ internal class ImageService(transport:OkHttpClient=shared){
       val key=if(row.isNull("b64_json"))"b64Json" else "b64_json"
       val data=row.opt(key)
       if(data !is String && !row.isNull(key))throw Failure("invalid")
+      // Release the ~21 MB UTF-16 JSON string slot as soon as each image decodes.
+      row.remove(key)
       val base64=(data as? String)?.trim()
       if(base64.isNullOrEmpty())throw Failure(if(!row.isNull("url"))"url" else "empty")
       if(base64.length>ENCODED_BYTES)throw Failure("too_large")
@@ -258,6 +258,12 @@ internal class ImageService(transport:OkHttpClient=shared){
       bytes
     }
     return Result(images,root.optJSONObject("usage")?.let(::usage))
+  }
+
+  private fun readEnvelope(source:okio.BufferedSource,success:Boolean,fallback:String):JSONObject{
+    val text=source.readUtf8()
+    if(text.isBlank())throw Failure(if(success)"empty" else fallback)
+    return envelope(text)?:throw Failure(if(success)"invalid" else fallback)
   }
 
   // A gateway may return a structured error at HTTP 200 or in a batch

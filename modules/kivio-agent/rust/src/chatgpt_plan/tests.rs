@@ -378,4 +378,45 @@ async fn http_errors_redirects_and_plan_failures_do_not_expose_raw_diagnostics()
         assert_eq!(error.kind, expected);
         assert!(!format!("{error:?}").contains("never-echo-me"));
     }
+    // Null error fields, content filters, tools rejections and zero-arg calls.
+    let mod_event = json!({
+        "type": "response.incomplete",
+        "response": {"status": "incomplete", "error": null, "incomplete_details": {"reason": "content_filter"}}
+    });
+    let reply = fixture(200, format!("data: {mod_event}\n\n")).await;
+    assert_eq!(
+        decode(reply, "model", &mut |_| Ok(())).await.unwrap_err().kind,
+        ContentModeration
+    );
+    let trunc_event = json!({
+        "type": "response.completed",
+        "response": {"status": "incomplete", "error": null, "incomplete_details": {"reason": "max_output_tokens"}}
+    });
+    let reply = fixture(200, format!("data: {trunc_event}\n\n")).await;
+    assert_eq!(
+        decode(reply, "model", &mut |_| Ok(())).await.unwrap_err().kind,
+        TruncationRecoveryFailed
+    );
+    let tools_reply = fixture(
+        400,
+        json!({"error":{"message":"Tools are not supported by never-echo-me"}}).to_string(),
+    )
+    .await;
+    let tools_err = decode(tools_reply, "model", &mut |_| Ok(())).await.unwrap_err();
+    assert_eq!(tools_err.kind, ToolsUnsupported);
+    assert!(!format!("{tools_err:?}").contains("never-echo-me"));
+
+    let empty_arg_call = completed(json!([{
+        "type": "function_call",
+        "namespace": NAMESPACE,
+        "status": "completed",
+        "call_id": "call_empty_args",
+        "name": "phone_status",
+        "arguments": ""
+    }]));
+    let reply = fixture(200, format!("data: {empty_arg_call}\n\n")).await;
+    let out = decode(reply, "model", &mut |_| Ok(())).await.unwrap();
+    assert_eq!(out.tool_calls.len(), 1);
+    assert_eq!(out.tool_calls[0].function_name, "phone_status");
+    assert_eq!(out.tool_calls[0].arguments, json!({}));
 }

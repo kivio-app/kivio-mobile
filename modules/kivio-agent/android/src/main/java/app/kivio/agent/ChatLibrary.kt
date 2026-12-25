@@ -88,6 +88,7 @@ internal class ChatLibrary(private val db:SQLiteDatabase) {
       "remove"->{
         check(db.delete("phone_groups","id=?",arrayOf(id))==1)
         DesktopCopy.drop(db,id)
+        db.execSQL("UPDATE chats SET snapshot=NULL WHERE id IN (SELECT chat FROM chat_filing WHERE folder=?)",arrayOf(id))
         db.execSQL("UPDATE chat_filing SET folder='',detached=1 WHERE folder=?",arrayOf(id))
       }
       "move"->move(id,ids)
@@ -104,6 +105,8 @@ internal class ChatLibrary(private val db:SQLiteDatabase) {
     require(id.isEmpty()||exists(id))
     for(chat in ids){
       db.execSQL("INSERT OR IGNORE INTO chat_filing(chat) VALUES(?)",arrayOf(chat))
+      db.execSQL("UPDATE chats SET snapshot=NULL WHERE id=? AND EXISTS(SELECT 1 FROM chat_filing WHERE chat=? AND folder<>?)",
+        arrayOf(chat,chat,id))
       // An explicit move into a named destination adopts the new scope.
       db.execSQL("UPDATE chat_filing SET folder=?,detached=CASE WHEN ?<>'' THEN 0 WHEN folder<>'' THEN 1 ELSE detached END WHERE chat=?",
         arrayOf(id,id,chat))

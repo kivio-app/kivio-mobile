@@ -301,11 +301,22 @@ class BackgroundService : Service() {
   internal val displayPhase get() = DisplayPhase.of(screen > 0, started, frameVerified,
     frameTime >= startingFrame && (pendingImage != null || lastFrame != null), finished)
   private var publishedPhase: DisplayPhase? = null
+  private var foregroundPromoted = false
   val isPaused get() = paused
   val isComplete get() = finished
   val packageId get() = if(::app.isInitialized)app.packageId else ""
   val submitted get() = if(::app.isInitialized)app.title else "后台任务"
   override fun onBind(i:Intent?) = null
+
+  private fun promoteForeground() {
+    if(foregroundPromoted)return
+    val nm=getSystemService(NotificationManager::class.java)
+    nm.createNotificationChannel(NotificationChannel(CHANNEL,"Agent 后台操作",NotificationManager.IMPORTANCE_LOW))
+    if(Build.VERSION.SDK_INT>=34)
+      startForeground(NOTICE,notification(),android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+    else startForeground(NOTICE,notification())
+    foregroundPromoted=true
+  }
 
   override fun onStartCommand(i:Intent?,flags:Int,id:Int):Int {
     if(i?.action in setOf("pause","resume","stop")){
@@ -399,7 +410,7 @@ class BackgroundService : Service() {
       stop("请开启后台操作通知，便于随时停止");return START_NOT_STICKY
     }
     try {
-      startForeground(NOTICE,notification())
+      promoteForeground()
       if(report==null)report=runCatching{PhoneHost.get(this).beginTask(task)}.getOrNull()
       otherSources=if(research.parallel)"" else sources.text
       PhoneActions.taskKey=report?.id?:ticket
@@ -3127,6 +3138,10 @@ class BackgroundService : Service() {
       reportToChat(reason,cancel)
       if(!research.parallel)PhoneActions.lastTask=sources.report(reason,english)
     }
+    // Android 8+ fatally crashes the app if startForegroundService() is torn
+    // down via stopSelf() without first satisfying startForeground().
+    if(!foregroundPromoted)runCatching{promoteForeground()}
+    if(foregroundPromoted)runCatching{stopForeground(STOP_FOREGROUND_REMOVE)}
     stopSelf()
   }
   override fun onDestroy(){

@@ -279,7 +279,10 @@ class ScheduledRunService:JobService() {
 
 class RescheduleReceiver:BroadcastReceiver(){
   override fun onReceive(context:Context,intent:Intent){
-    if(intent.action==Intent.ACTION_MY_PACKAGE_REPLACED)KivioVoiceService.checkBinding(context)
+    if(intent.action==Intent.ACTION_MY_PACKAGE_REPLACED){
+      runCatching{java.io.File(context.cacheDir,"phone-updates").deleteRecursively()}
+      KivioVoiceService.checkBinding(context)
+    }
     val result=goAsync()
     PhoneSchedules.resume(context.applicationContext,zoneChanged=intent.action==Intent.ACTION_TIMEZONE_CHANGED,
       force=true){result.finish()}

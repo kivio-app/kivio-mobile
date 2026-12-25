@@ -229,6 +229,7 @@ class KivioWidget : AppWidgetProvider() {
 
       val open = Intent(Intent.ACTION_VIEW, Uri.parse("kiviomobile://activity/$route")).apply {
         setPackage(context.packageName)
+        context.packageManager.getLaunchIntentForPackage(context.packageName)?.component?.let(::setComponent)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
       }
       val tap = PendingIntent.getActivity(

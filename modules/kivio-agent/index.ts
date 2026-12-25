@@ -282,6 +282,12 @@ type Bridge = {
   document(name: string): Promise<string | null>
   checkRuntime(): Promise<string>
 }
+export type WindowObserver = {
+  windowFold(): WindowFold
+  updateLauncherActions(linked: boolean, stage: number, chinese: boolean): Promise<void>
+  addListener(name: 'onWindowImeHidden', fn: () => void): { remove(): void }
+  addListener(name: 'onWindowFold', fn: (e: WindowFold) => void): { remove(): void }
+}
 const native = Platform.OS === 'android' ? requireOptionalNativeModule<Bridge>('KivioAgent') : null
-export const windowObserver = native
+export const windowObserver: WindowObserver | null = native
 export const phone = native?.available() ? native : null

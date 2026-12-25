@@ -558,6 +558,34 @@ class ChatGptAccountsTest {
     assertEquals(listOf("refresh-oaiapp_fixture","rotated-1"),refreshed)
   }
 
+  @Test(timeout=10000) fun transientClockSkewDuringRefreshPreservesRotatedPendingGrant(){
+    val sessions=accounts()
+    duration=10
+    val id=sessions.login("",::open)
+    now+=20
+    refreshId=true
+    duration=3600
+    // Simulate a local device clock lagging 5 minutes behind the issuer's iat.
+    issuerTime=now+300
+    failure("identity"){sessions.access(id)}
+    // Once the device clock syncs via NTP, the saved pending grant verifies and recovers cleanly.
+    now+=300
+    assertEquals("next-1",sessions.access(id))
+    assertEquals(listOf("refresh-oaiapp_fixture"),refreshed)
+  }
+
+  @Test(timeout=10000) fun retrySignInReusesUnverifiedDynamicClientSlot(){
+    val sessions=accounts()
+    deniedPath="/api/accounts/oauth/token"
+    failure("region"){sessions.login("",::open)}
+    assertEquals(1,sessions.accounts().length())
+    val firstId=sessions.accounts().getJSONObject(0).getString("id")
+    deniedPath=null
+    assertEquals(firstId,sessions.login("",::open))
+    assertEquals(1,sessions.accounts().length())
+    assertTrue(sessions.accounts().getJSONObject(0).getBoolean("connected"))
+  }
+
   @Test fun invalidationBetweenReadAndPublicationDiscardsTheStaleDirectory(){
     val cache=ChatGptConnections.Directory()
     var loads=0

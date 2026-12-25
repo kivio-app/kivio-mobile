@@ -25,20 +25,30 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: modules/kivio-agent/rust -> modules/kivio-agent/rust/target
       - name: Install Android SDK packages
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             'platforms;android-37.0' 'build-tools;37.0.0' 'build-tools;36.0.0' \
             'cmake;3.22.1' 'ndk;27.1.12297006'
       - run: npm ci && npm test && npm run typecheck
+      - run: python3 scripts/test_phone_chat_scope.py
+      - run: cargo test --locked --manifest-path modules/kivio-agent/rust/Cargo.toml
       - run: npm run protocol:generate && node scripts/terminal.mjs && git diff --exit-code -- src/generated
       - name: Generate an ephemeral CI identity
         run: bash scripts/apk.sh init
       - run: npm run android:apk
       - run: bash scripts/verify-apk.sh
       - run: cd android && ./gradlew --init-script ../scripts/align.gradle :kivio-transport:test
+      - name: Run Android phone-agent unit tests
+        env:
+          KIVIO_PHONE_BUILD: '1'
+        run: cd android && ./gradlew --init-script ../scripts/align.gradle -Pkivio.phone.lite=true :kivio-agent:testDebugUnitTest
   ios:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v6
         with:
@@ -47,8 +57,15 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: modules/kivio-agent/rust -> modules/kivio-agent/rust/target/apple
+      - run: command -v cmake >/dev/null || brew install cmake
       - run: npm ci
-      - name: Run Swift native transport unit tests
+      - name: Run Swift native transport and model library unit tests
         run: |
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -57,7 +74,14 @@ jobs:
             modules/kivio-transport/tests/StreamTest.swift \
             -o "$tmp/stream-test"
           "$tmp/stream-test"
+          swiftc -swift-version 5 -parse-as-library \
+            modules/kivio-system/ios/KivioModelLibrary.swift \
+            modules/kivio-system/tests/ModelLibraryTest.swift \
+            -o "$tmp/model-test"
+          "$tmp/model-test"
       - name: Build simulator app and check embedded widget and JS
+        env:
+          KIVIO_IOS_AGENT: 'required'
         run: bash scripts/ios.sh simulator-build
       - name: Launch and verify iPhone
         timeout-minutes: 30

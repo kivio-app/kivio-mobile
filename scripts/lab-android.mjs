@@ -10,9 +10,10 @@ for (const file of ['raw/kivio_lab.pem', 'xml/kivio_network.xml'])
 const xml = fs
   .readFileSync(manifest, 'utf8')
   .replace(' android:networkSecurityConfig="@xml/kivio_network"', '')
+const expectedId = process.env.KIVIO_PHONE_BUILD === '1' ? 'app.kivio.mobile.local' : 'app.kivio.mobile'
 const build = fs
   .readFileSync(gradle, 'utf8')
-  .replace(/applicationId ['"]app\.kivio\.mobile\.lab(?:\.integration)?['"]/, 'applicationId "app.kivio.mobile"')
+  .replace(/applicationId ['"]app\.kivio\.mobile\.lab(?:\.integration)?['"]/, `applicationId "${expectedId}"`)
 if (lab) {
   const pem = fs.readFileSync(lab)
   const cert = new X509Certificate(pem)
@@ -22,10 +23,10 @@ if (lab) {
     Date.parse(cert.validTo) > Date.now() + 3 * 86400000
   )
     throw Error('Unexpected test CA')
-  if (!/applicationId ['"]app.kivio.mobile['"]/.test(build)) throw Error('Invalid app ID')
+  if (!/applicationId ['"]app\.kivio\.mobile(?:\.local)?['"]/.test(build)) throw Error('Invalid app ID')
   fs.writeFileSync(
     gradle,
-    build.replace(/applicationId ['"]app.kivio.mobile['"]/, 'applicationId "app.kivio.mobile.lab.integration"'),
+    build.replace(/applicationId ['"]app\.kivio\.mobile(?:\.local)?['"]/, 'applicationId "app.kivio.mobile.lab.integration"'),
   )
   for (const name of ['raw', 'xml']) fs.mkdirSync(dir + 'res/' + name, { recursive: true })
   fs.writeFileSync(dir + 'res/raw/kivio_lab.pem', cert.toString())

@@ -317,3 +317,42 @@ async fn image_requests_reject_unapproved_fields_invalid_shapes_and_mixed_effect
     }
     assert_eq!(worker.join().unwrap().len(), total);
 }
+
+#[tokio::test]
+async fn propose_tasks_strips_null_fields_and_rejects_punctuation_only_prompts() {
+    let valid_with_nulls = reply(vec![proposal_call(
+        0,
+        "propose_tasks",
+        json!({
+            "steps": [{
+                "tool": "generate_image",
+                "objective": "Poster of a lighthouse",
+                "target": null,
+                "count": null,
+                "secondPrompt": null,
+                "value": ""
+            }],
+            "continues": false,
+            "skill": null
+        }),
+    )]);
+    let punctuation_only = reply(vec![proposal_call(
+        0,
+        IMAGE,
+        json!({"objective": "??? ... ！！！"}),
+    )]);
+    let (url, worker) = dialogue_fixture(vec![valid_with_nulls, punctuation_only]);
+    let first = run(request(&url, None), &Turn::default()).await.unwrap();
+    let proposal: Value = serde_json::from_str(first["proposal"].as_str().unwrap()).unwrap();
+    let step = &proposal["steps"][0];
+    assert_eq!(step["objective"], "Poster of a lighthouse");
+    assert!(step.get("target").is_none());
+    assert!(step.get("count").is_none());
+    assert!(step.get("secondPrompt").is_none());
+    assert!(proposal.get("skill").is_none());
+
+    let second = run(request(&url, None), &Turn::default()).await.unwrap();
+    assert!(second.get("proposal").is_none());
+    assert_eq!(second["needsPlan"], true);
+    assert_eq!(worker.join().unwrap().len(), 2);
+}

@@ -56,36 +56,51 @@ class ChatGptSignInService:android.app.Service(){
   }
   private val main=android.os.Handler(android.os.Looper.getMainLooper())
   override fun onBind(intent:Intent?)=null
+  private fun buildNote(lease:Lease?):android.app.Notification {
+    val manager=getSystemService(android.app.NotificationManager::class.java)
+    manager.createNotificationChannel(android.app.NotificationChannel(CHANNEL,"Kivio · ChatGPT",
+      android.app.NotificationManager.IMPORTANCE_LOW))
+    val options=android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+    val zh=resources.configuration.locales[0].language=="zh"
+    val note=android.app.Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setOngoing(true).setContentTitle(if(zh)"Kivio · 正在登录 ChatGPT" else "Kivio · Signing in to ChatGPT")
+      .setContentText(if(zh)"在浏览器完成授权后，点按返回 Kivio" else "Finish in your browser, then tap to return to Kivio")
+    if(lease!=null){
+      val stop=android.app.PendingIntent.getService(this,lease.id.hashCode(),
+        Intent(this,ChatGptSignInService::class.java).setAction("cancel").putExtra("signIn",lease.id),options)
+      note.addAction(android.app.Notification.Action.Builder(null,if(zh)"取消" else "Cancel",stop).build())
+    }
+    packageManager.getLaunchIntentForPackage(packageName)?.let{
+      note.setContentIntent(android.app.PendingIntent.getActivity(this,3407,it,options))
+    }
+    return note.build()
+  }
+  private fun promote(note:android.app.Notification){
+    if(android.os.Build.VERSION.SDK_INT>=34)startForeground(3407,note,
+      android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+    else startForeground(3407,note)
+  }
+  private fun retire(startId:Int){
+    runCatching{
+      promote(buildNote(null))
+      stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+    stopSelf(startId)
+  }
   override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
     val lease=active
-    if(lease==null){stopSelf(startId);return START_NOT_STICKY}
+    if(lease==null){retire(startId);return START_NOT_STICKY}
     if(intent?.getStringExtra("signIn")!=lease.id)return START_NOT_STICKY
     if(intent.action=="cancel"){
       lease.cancel()
-      stopSelf(startId)
+      retire(startId)
       return START_NOT_STICKY
     }
     try{
-      val manager=getSystemService(android.app.NotificationManager::class.java)
-      manager.createNotificationChannel(android.app.NotificationChannel(CHANNEL,"Kivio · ChatGPT",
-        android.app.NotificationManager.IMPORTANCE_LOW))
-      val options=android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-      val stop=android.app.PendingIntent.getService(this,lease.id.hashCode(),
-        Intent(this,ChatGptSignInService::class.java).setAction("cancel").putExtra("signIn",lease.id),options)
-      val zh=resources.configuration.locales[0].language=="zh"
-      val note=android.app.Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info)
-        .setOngoing(true).setContentTitle(if(zh)"Kivio · 正在登录 ChatGPT" else "Kivio · Signing in to ChatGPT")
-        .setContentText(if(zh)"在浏览器完成授权后，点按返回 Kivio" else "Finish in your browser, then tap to return to Kivio")
-        .addAction(android.app.Notification.Action.Builder(null,if(zh)"取消" else "Cancel",stop).build())
-      packageManager.getLaunchIntentForPackage(packageName)?.let{
-        note.setContentIntent(android.app.PendingIntent.getActivity(this,3407,it,options))
-      }
-      if(android.os.Build.VERSION.SDK_INT>=34)startForeground(3407,note.build(),
-        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-      else startForeground(3407,note.build())
+      promote(buildNote(lease))
       // Five minutes for the browser plus bounded network verification.
-      main.postDelayed({if(active===lease){lease.cancel();stopSelf(startId)}},390_000L)
-    }catch(_:RuntimeException){stopSelf(startId)}
+      main.postDelayed({if(active===lease){lease.cancel();retire(startId)}},390_000L)
+    }catch(_:RuntimeException){retire(startId)}
     return START_NOT_STICKY
   }
   override fun onDestroy(){main.removeCallbacksAndMessages(null);super.onDestroy()}
@@ -148,6 +163,7 @@ class KivioAgentModule : Module() {
   }
   private var picker: Promise? = null
   private var artPicker: Promise? = null
+  private val readingArt = java.util.concurrent.atomic.AtomicBoolean(false)
   private var loginOwner:ChatGptSignInService.Lease?=null
   private fun chatGptOperation(op:String,raw:String,promise:Promise){
     val activity=appContext.currentActivity
@@ -236,14 +252,16 @@ class KivioAgentModule : Module() {
       // Resolve the opaque ID in the active chat. No path or URI from JS.
       val source=owner.artAsset(data)
       if(source==null){promise.resolve(artStatus("stale"));return}
+      if(!readingArt.compareAndSet(false,true)){promise.resolve(artStatus("busy"));return}
       thread(name="kivio-image-ocr"){
         val bitmap=runCatching{
           val file=checkNotNull(owner.images.file(source.first,source.second))
           checkNotNull(android.graphics.BitmapFactory.decodeFile(file.path))
         }.getOrNull()
-        if(bitmap==null){promise.resolve(artStatus("failed"));return@thread}
+        if(bitmap==null){readingArt.set(false);promise.resolve(artStatus("failed"));return@thread}
         try{
           recognize(InputImage.fromBitmap(bitmap,0)){text->
+            readingArt.set(false)
             bitmap.recycle()
             val status=when{
               text.isNullOrBlank()->artStatus("failed")
@@ -252,7 +270,7 @@ class KivioAgentModule : Module() {
             }
             promise.resolve(status)
           }
-        }catch(_:Exception){bitmap.recycle();promise.resolve(artStatus("failed"))}
+        }catch(_:Exception){readingArt.set(false);bitmap.recycle();promise.resolve(artStatus("failed"))}
       }
       return
     }
@@ -332,18 +350,22 @@ class KivioAgentModule : Module() {
     }
     OnActivityEntersForeground {
       posture.follow(appContext.currentActivity)
-      appContext.reactContext?.let { KivioVoiceService.checkBinding(it) }
+      if (NativeAgent.available) appContext.reactContext?.let { KivioVoiceService.checkBinding(it) }
     }
     OnActivityEntersBackground { posture.follow(null);cancelInput() }
     OnCreate {
-      appContext.reactContext?.applicationContext?.let { PhoneSchedules.resume(it) }
+      if (NativeAgent.available) appContext.reactContext?.applicationContext?.let { PhoneSchedules.resume(it) }
       posture.follow(appContext.currentActivity)
       Incoming.listener = { sendEvent("onIncoming", android.os.Bundle()) } }
     OnDestroy {
       loginOwner?.cancel()
       loginOwner=null
+      phoneUpdates.cancel()
       artPicker?.resolve(artStatus("cancelled"))
       artPicker=null
+      picker?.resolve(null)
+      picker=null
+      exportText=null
       Incoming.listener = null
       posture.close()
       console.close()
@@ -558,14 +580,19 @@ class KivioAgentModule : Module() {
       val image = saved == ":image"
       val resource=saved==":resource"
       val history=saved.startsWith(":chats:")
-      val text = when{
-        saved.isEmpty() || image || resource->null
-        history->host.exportChats(org.json.JSONArray(saved.removePrefix(":chats:")))
-        else->host.open(saved)
-      }
       activity.runOnUiThread {
-        if (picker != null) {
+        if (picker != null || artPicker != null) {
           promise.reject("ERR_PICKER", "已有文件操作", null)
+          return@runOnUiThread
+        }
+        val text = try {
+          when{
+            saved.isEmpty() || image || resource->null
+            history->host.exportChats(org.json.JSONArray(saved.removePrefix(":chats:")))
+            else->host.open(saved)
+          }
+        } catch (e: Exception) {
+          promise.reject("ERR_DOCUMENT", e.message ?: "无法读取导出内容", e)
           return@runOnUiThread
         }
         val intent = Intent(if (text == null) Intent.ACTION_OPEN_DOCUMENT else Intent.ACTION_CREATE_DOCUMENT)

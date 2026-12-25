@@ -10,16 +10,7 @@ function run(bin, args, options = {}) {
   return execFileSync(bin, args, { encoding: 'utf8', ...options }).trim()
 }
 
-const branch = process.argv[2] || run('git', ['rev-parse', '--abbrev-ref', 'HEAD'])
-console.log(`Triggering macOS Xcode IPA build (${WORKFLOW}) on branch '${branch}'...`)
-const startedAt = Date.now() - 5000
-execFileSync('gh', ['workflow', 'run', WORKFLOW, '--repo', REPO, '--ref', branch], {
-  stdio: 'inherit',
-})
-
-let runId = ''
-for (let attempt = 0; attempt < 20 && !runId; attempt++) {
-  await new Promise((r) => setTimeout(r, 2500))
+function listRuns() {
   const raw = run('gh', [
     'run',
     'list',
@@ -30,12 +21,28 @@ for (let attempt = 0; attempt < 20 && !runId; attempt++) {
     '--branch',
     branch,
     '--limit',
-    '5',
+    '10',
     '--json',
     'databaseId,createdAt,status',
   ])
-  const list = JSON.parse(raw)
-  const match = list.find((item) => Date.parse(item.createdAt) >= startedAt)
+  return JSON.parse(raw)
+}
+
+const branch = process.argv[2] || run('git', ['rev-parse', '--abbrev-ref', 'HEAD'])
+const existingIds = new Set(listRuns().map((item) => String(item.databaseId)))
+console.log(`Triggering macOS Xcode IPA build (${WORKFLOW}) on branch '${branch}'...`)
+const startedAt = Date.now() - 120_000
+execFileSync('gh', ['workflow', 'run', WORKFLOW, '--repo', REPO, '--ref', branch], {
+  stdio: 'inherit',
+})
+
+let runId = ''
+for (let attempt = 0; attempt < 24 && !runId; attempt++) {
+  await new Promise((r) => setTimeout(r, 2500))
+  const list = listRuns()
+  const match = list.find(
+    (item) => !existingIds.has(String(item.databaseId)) && Date.parse(item.createdAt) >= startedAt,
+  )
   if (match) runId = String(match.databaseId)
 }
 if (!runId) throw new Error('Timed out waiting for GitHub Actions run to appear')

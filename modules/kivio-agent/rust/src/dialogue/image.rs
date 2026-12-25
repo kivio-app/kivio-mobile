@@ -40,9 +40,24 @@ pub(super) struct Request {
 
 impl Request {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
-        // Match Android String.length, including supplementary characters.
+        // Match Android ArtPlan.description: non-empty, <= 4000 UTF-16 units,
+        // no NUL, and at least one alphanumeric or non-ASCII symbol character.
         let valid = |text: &str| {
-            !text.trim().is_empty() && !text.contains('\0') && text.encode_utf16().count() <= 4000
+            !text.trim().is_empty()
+                && !text.contains('\0')
+                && text.encode_utf16().count() <= 4000
+                && text.chars().any(|c| {
+                    c.is_alphanumeric()
+                        || (!c.is_ascii()
+                            && !c.is_whitespace()
+                            && !c.is_control()
+                            && !matches!(
+                                c,
+                                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '…' | '—'
+                                    | '（' | '）' | '【' | '】' | '《' | '》' | '“' | '”'
+                                    | '‘' | '’'
+                            ))
+                })
         };
         if !valid(&self.objective)
             || !(1..=2).contains(&self.count.unwrap_or(1))
@@ -52,7 +67,7 @@ impl Request {
             || self
                 .target
                 .as_deref()
-                .is_some_and(|id| !matches!(id.as_bytes(), [b'p', b'1'..=b'8']))
+                .is_some_and(|id| !id.is_empty() && !matches!(id.as_bytes(), [b'p', b'1'..=b'8']))
         {
             return Err("Invalid image proposal");
         }
@@ -69,10 +84,13 @@ impl StaticTool for Propose {
 
     fn execute<'a>(
         &'a self,
-        request: Request,
+        mut request: Request,
     ) -> ToolFuture<'a, Result<ToolOutput<Self::HostData, Request>, Self::Error>> {
         Box::pin(async move {
             request.validate()?;
+            if request.target.as_deref() == Some("") {
+                request.target = None;
+            }
             let mut result =
                 ToolOutput::text("Image request pending local validation and user review.");
             result.structured_content = Some(request);
