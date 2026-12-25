@@ -129,10 +129,27 @@ internal class PublicLookup(
                                              val otherIndex:Boolean=false,
                                              val discoveryOnly:Boolean=false,
                                              val requireBody:Boolean=false,
-                                             private val indexSite:String?=null) {
+                                             private val indexSite:String?=null,
+                                             val requiredSite:String="",val siteDenied:Boolean=false,
+                                             val ifEmpty:String?=null) {
+    val postSite get()=requiredSite.isNotEmpty() && posts==PostAccess.REQUIRED_X &&
+      PublicWeb.isPlatformLink("https://$requiredSite/")
+    // Recheck both the request and each returned address. Reusing the
+    // query with different terms never grants a different source.
+    fun siteAllowed()=!siteDenied && (requiredSite.isEmpty() ||
+      source=="网页" && objective!=null && PublicSearch.validSite(requiredSite) &&
+        text.contains("site:",true) && PublicSearch.scopedTerms(text,requiredSite)!=null &&
+        postSite==PublicWeb.isPlatformLink("https://$requiredSite/"))
+    fun scoped(page:PublicPage):PublicPage{
+      if(requiredSite.isEmpty() && !siteDenied)return page
+      val kept=if(siteAllowed())page.hits.filter{PublicSearch.matchesSite(requiredSite,it.url)} else emptyList()
+      return page.copy(hits=kept,requiredSite=requiredSite,needsSource=page.needsSource || siteDenied,
+        requestBlocked=page.requestBlocked || siteDenied,
+        readIssues=page.readIssues.filterKeys{key->kept.any{it.url==key}})
+    }
     val publicWords get()=if(indexSite==null)text.takeIf{PublicWeb.indexTerm(it)}
       else PublicWeb.scopedWords(text)?.takeIf{it.first==indexSite}?.second
-    val canSwitchIndex get()=source=="网页" && posts!=PostAccess.REQUIRED_X && indexTerms!=null &&
+    val canSwitchIndex get()=!siteDenied && source=="网页" && posts!=PostAccess.REQUIRED_X && indexTerms!=null &&
       if(objective!=null)text==indexTerms && publicWords!=null
       else PublicWeb.backupTerm(text) && (text==indexTerms || PublicSearch.backupGrounded(indexTerms,text))
     // Keep only the initial public keywords. Changing the text through
@@ -202,7 +219,12 @@ internal class PublicLookup(
   /** Give the reviewer a choice of articles before opening any result.
    * Scheduled or offline clients without a reviewer still use collect. */
   fun discover(queries:List<Query>,progress:(Int,Int)->Unit={_,_->}) =
-    collect(queries.map{if(it.objective==null)it else it.copy(discoveryOnly=true)},progress)
+    discover(queries,progress,null)
+
+  /** Early receipts are scoped and delivered serially on the collecting
+   * worker. The final result and timeouts go through the usual return path. */
+  fun discover(queries:List<Query>,progress:(Int,Int)->Unit,early:((Int,PublicPage)->Unit)?) =
+    collect(queries.map{if(it.objective==null)it else it.copy(discoveryOnly=true)},progress,null,early)
 
   /** Only a previously read source chosen by the planner can open this
    * fixed endpoint. Keep the original query, cancellation, host refusals,
@@ -250,11 +272,12 @@ internal class PublicLookup(
   }
 
   private fun collect(queries:List<Query>,progress:(Int,Int)->Unit,
-                      postRead:PostRead?):List<PublicPage>{
+                      postRead:PostRead?,early:((Int,PublicPage)->Unit)?=null):List<PublicPage>{
     require(queries.size in 1..5 && queries.all { valid(it.source, it.text) })
     val distinct = queries.distinctBy {
       if (it.source in exact) it.copy(text = it.text.lowercase()) else it
     }
+    if(early!=null)require(distinct.size==queries.size)
     return runBlocking(job) {
       val available = Semaphore(3)
       val results = arrayOfNulls<PublicPage>(distinct.size)
@@ -266,7 +289,8 @@ internal class PublicLookup(
           available.withPermit {
             checkLive()
             val page = try {
-              lookup(query,started,postRead)
+              if(!query.siteAllowed())PublicPage(query.source,query.text,unavailable="检索范围与指定来源不符")
+              else lookup(query,started,postRead)
             } catch (e: CancellationException) {
               throw e
             } catch (e: Unavailable) {
@@ -276,14 +300,22 @@ internal class PublicLookup(
             }
             ensureActive()
             checkLive()
-            results[index] = page
+            val receipt=query.scoped(page)
+            results[index] = receipt
             progress(++completed, distinct.size)
+            // Leave the last callback until after the closing liveness
+            // check, so a fast reviewer cannot cancel its own collection.
+            if(early!=null && completed<distinct.size){
+              ensureActive()
+              checkLive()
+              early(index,receipt)
+            }
           }
         }
       }
       ensureActive()
       checkLive()
-      distinct.mapIndexed { i, q -> results[i] ?: PublicPage(q.source, q.text, unavailable = Failure.TIMEOUT.description) }
+      distinct.mapIndexed { i, q -> results[i] ?: q.scoped(PublicPage(q.source, q.text, unavailable = Failure.TIMEOUT.description)) }
     }
   }
 
@@ -303,6 +335,7 @@ internal class PublicLookup(
   }
 
   private class RegionalRedirect(val location:String):Exception()
+  private class DocumentDirectory(val url:okhttp3.HttpUrl):Exception()
   private suspend fun readPage(request: Request,document:Boolean=false,publicLookup:Boolean=false,
                                onClip:()->Unit={}):String=network.withPermit{
     currentCoroutineContext().ensureActive()
@@ -317,7 +350,7 @@ internal class PublicLookup(
         document && publicLookup->publicDocuments
         document->documents
         mcp->mcpClient
-        discovery->backupClient
+        discovery || host==POST_HOST->backupClient
         else->client
       }
       val call=transport.newCall(request)
@@ -331,8 +364,14 @@ internal class PublicLookup(
                 200 -> Unit
                 202 -> if(!document && discovery && !service)refuse(host,Failure.SEARCH_INCOMPLETE)
                   else throw Unavailable(Failure.UNAVAILABLE.description)
-                301,302,307,308 -> if(!document && !service && host==BingSearch.HOST)
-                  throw RegionalRedirect(it.header("Location").orEmpty()) else throw Unavailable(Failure.UNAVAILABLE.description)
+                301,302,307,308 -> {
+                  if(!document && !service && host==BingSearch.HOST)
+                    throw RegionalRedirect(it.header("Location").orEmpty())
+                  if(document && !service && request.method=="GET")
+                    PublicDocument.directoryUrl(request.url,it.headers("Location").singleOrNull())
+                      ?.let{url->throw DocumentDirectory(url)}
+                  throw Unavailable(Failure.UNAVAILABLE.description)
+                }
                 408,504 -> throw java.net.SocketTimeoutException()
                 401,403 -> if(service)throw Unavailable(Failure.SEARCH_AUTH.description) else refuse(host,Failure.BLOCKED)
                 429 -> when{
@@ -407,7 +446,10 @@ internal class PublicLookup(
     return runBlocking(job){
       ensureActive()
       checkLive()
+      if(!query.siteAllowed())return@runBlocking PublicPage(query.source,query.text,unavailable=Failure.DOCUMENT_UNAVAILABLE.description)
       val known=hits.mapNotNull{route.readable(query.text,it.url)}
+        .filter{PublicSearch.matchesSite(query.requiredSite,it.url)}
+      if(query.postSite)return@runBlocking readPublicPosts(query,known.distinctBy{it.url}.take(2))
       val picked=PublicDocument.publicHits(query.text,known).take(2)
       if(picked.isEmpty())return@runBlocking PublicPage(query.source,query.text,unavailable=Failure.DOCUMENT_UNAVAILABLE.description)
       val result=documents(query.text,false,picked,System.nanoTime(),model=true,publicLookup=query.canSwitchIndex)
@@ -417,6 +459,38 @@ internal class PublicLookup(
     }
   }
 
+  // Like a static document, a public post is read only after its result
+  // ID was selected. No arbitrary host, session cookie or search snippet
+  // can supply the body or a follow-up destination.
+  private suspend fun readPublicPosts(query:Query,hits:List<PublicHit>):PublicPage{
+    val issues=linkedMapOf<String,Failure>()
+    val read=hits.map{hit->
+      currentCoroutineContext().ensureActive()
+      checkLive()
+      val link=checkNotNull(PublicWeb.postLink(hit.url))
+      route.reading(link)
+      try{
+        val raw=withTimeoutOrNull(minOf(budgetMs,4500L)){
+          tracked(query.text,SearchRoute.Engine.X_POST){
+            get("https://$POST_HOST/oembed","url" to link,"omit_script" to "1")
+          }
+        }
+        val post=raw?.let{PublicWeb.originalPost(it,link)}
+        if(post==null)issues[link]=if(raw==null)Failure.DOCUMENT_TIMEOUT else Failure.DOCUMENT_UNVERIFIED
+        hit.copy(body=post?.text.orEmpty())
+      }catch(e:CancellationException){throw e}
+       catch(e:Exception){
+         issues[link]=problem(e,true)
+         hit.copy(body="")
+       }
+    }
+    currentCoroutineContext().ensureActive()
+    checkLive()
+    return PublicPage(query.source,query.text,read,
+      if(read.any{it.body.isNotBlank()})"" else (issues.values.firstOrNull()?:Failure.DOCUMENT_UNAVAILABLE).description,
+      readIssues=issues)
+  }
+
   private suspend fun documents(text:String,latest:Boolean,hits:List<PublicHit>,started:Long,
                                 reserve:Long=0L,model:Boolean=false,publicLookup:Boolean=false):PublicPage=coroutineScope{
     val current=!model && (latest || PublicWeb.requiresCurrent(text))
@@ -424,14 +498,20 @@ internal class PublicLookup(
       else PublicDocument.targets(text,hits,current)
     val linked=java.util.concurrent.atomic.AtomicBoolean(false)
     val clipped=java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    suspend fun document(target:PublicDocument.Target):String {
+    data class Document(val raw:String,val directory:Boolean=false)
+    suspend fun document(target:PublicDocument.Target):Document {
       if(model)route.reading(target.hit.url)
       val request=Request.Builder().url(target.hit.url)
         .header("User-Agent","KivioMobile/1.0 (Android; public document)")
         .header("Accept","text/html,application/xhtml+xml,text/plain,text/markdown")
         .build()
-      return readPage(request,document=true,publicLookup=publicLookup,onClip={clipped.add(target.hit.url)})
-        .also{currentCoroutineContext().ensureActive();checkLive()}
+      suspend fun read(page:Request)=readPage(page,document=true,publicLookup=publicLookup,
+        onClip={clipped.add(target.hit.url)}).also{currentCoroutineContext().ensureActive();checkLive()}
+      // One same-path directory normalization shares the read deadline,
+      // cancellation, host veto, guarded DNS and the original receipt.
+      return try{Document(read(request))}catch(e:DocumentDirectory){
+        Document(read(request.newBuilder().url(e.url).build()),directory=true)
+      }
     }
     fun parse(target:PublicDocument.Target,raw:String):PublicDocument.Read?{
       fun restricted(){
@@ -448,15 +528,15 @@ internal class PublicLookup(
           val name=target.repository
           // A repository identifier is data for the existing fixed-origin
           // Release provider. Never send a discovered URL to that client.
-          val raw=if(name!=null)latestRelease(name) else document(target)
+          val (raw,directory)=if(name!=null)Document(latestRelease(name)) else document(target)
           currentCoroutineContext().ensureActive()
           checkLive()
           val first=if(name==null)parse(target,raw) else PublicDocument.release(name,raw)
-          if(model && first!=null)route.observed(first,raw,text)
+          if(model && first!=null)route.observed(first,raw,text,directory)
           val index=if(current && name==null && first?.current!=true && first?.firstListed!=true &&
-              !linked.get() && targets.none{it.branded && it.notes})PublicDocument.linkedIndex(target,raw,text) else null
+              !linked.get() && targets.none{it.branded && it.notes})PublicDocument.linkedIndex(target,raw,text,directory) else null
           val read=if(index!=null && linked.compareAndSet(false,true)){
-            try{parse(index,document(index))?:first}
+            try{parse(index,document(index).raw)?:first}
             catch(e:CancellationException){throw e}
             catch(e:Exception){first?:throw e}
           }else first
@@ -466,16 +546,22 @@ internal class PublicLookup(
       catch(e:Exception){null to problem(e,true)}
     }}.awaitAll()
     val reads=outcomes.mapNotNull{it.first}
+    // awaitAll preserves target order. Keep a failure bound to the exact
+    // selected URL even if another document completed first.
+    val issues=if(!model)emptyMap() else buildMap{
+      outcomes.forEachIndexed{i,outcome->outcome.second?.let{put(targets[i].hit.url,it)}}
+    }
     if(reads.isEmpty()){
       val causes=outcomes.mapNotNull{it.second}
       val failure=listOf(Failure.DOCUMENT_DNS_BLOCKED,Failure.DOCUMENT_RESTRICTED,
         Failure.DOCUMENT_TIMEOUT,Failure.DOCUMENT_DNS_FAILED).firstOrNull{it in causes}?:causes.firstOrNull()
-      return@coroutineScope PublicPage("网页",text,hits,failure?.description.orEmpty())
+      return@coroutineScope PublicPage("网页",text,hits,failure?.description.orEmpty(),readIssues=issues)
     }
     if(model){
       val bodies=reads.associate{it.hit.url to it.hit}
       val choices=reads.mapNotNull{route.linked(it.hit.url,text)}
-      return@coroutineScope PublicPage("网页",text,(hits.map{bodies[it.url]?:it}+choices).distinctBy{it.url})
+      return@coroutineScope PublicPage("网页",text,(hits.map{bodies[it.url]?:it}+choices).distinctBy{it.url},
+        readIssues=issues)
     }
     // An old mirror is evidence of an old release, not a competing claim
     // about today's version. Preserve *all* conflicting current sources.
@@ -509,7 +595,7 @@ internal class PublicLookup(
     currentCoroutineContext().ensureActive()
     checkLive()
     try{
-      val result=block()
+      val result=AgentTiming.SEARCH_INDEX.measure { block() }
       currentCoroutineContext().ensureActive()
       route.note(term,engine)
       return result
@@ -542,7 +628,11 @@ internal class PublicLookup(
 
   private suspend fun exa(text:String,release:Boolean,model:Boolean=false):List<PublicHit>{
     require(if(model)PublicWeb.indexTerm(text) else PublicWeb.backupTerm(text))
-    val objective=if(release)"Prefer the publisher's own changelog, version history or release notes. Find the latest listed product version and its release entry, not general homepages or unrelated projects."
+    // The checked public query is the only model argument approved for
+    // disclosure. Do not replace a historical or third-party search with
+    // a search for the latest publisher announcement.
+    val objective=if(model)text
+      else if(release)"Prefer the publisher's own changelog, version history or release notes. Find the latest listed product version and its release entry, not general homepages or unrelated projects."
       else "Prefer current first-party sources. Include exact facts, units, dates and times when available."
     val raw=mcpCall("web_search_exa",JSONObject().put("query",text).put("numResults",5).put("objective",objective))
     return try{PublicWeb.backupResults(raw)}
@@ -552,7 +642,8 @@ internal class PublicLookup(
   // The model selects one receipt, never a destination or a method name.
   // Keep this optional provider read separate from direct page requests.
   fun extract(query:Query,url:String):PublicPage?{
-    if(query.source!="网页" || query.objective==null || !query.canSwitchIndex)return null
+    if(query.source!="网页" || query.objective==null || !query.canSwitchIndex ||
+       !query.siteAllowed() || !PublicSearch.matchesSite(query.requiredSite,url))return null
     val indexed=route.indexed(url)?:return null
     val hit=indexed.hit
     val parallel=indexed.engine==SearchRoute.Engine.PARALLEL
@@ -588,6 +679,13 @@ internal class PublicLookup(
 
   private suspend fun web(query:Query,started:Long,postRead:PostRead?):PublicPage {
     val (_,text,latest,access)=query
+    if(query.postSite && postRead==null){
+      route.indexDenial()?.let{throw Unavailable(it.description)}
+      val hits=tracked(text,SearchRoute.Engine.BING){regional(text,"",true)}
+        .filter{PublicSearch.matchesSite(query.requiredSite,it.url)}
+      route.remember(hits)
+      return PublicPage(query.source,text,hits)
+    }
     val model=query.objective!=null && postRead==null && access!=PostAccess.REQUIRED_X
     val switchable=query.canSwitchIndex && postRead==null && (model || !PublicWeb.isPostQuery(text))
     val keywords=if(model && switchable)checkNotNull(query.publicWords) else text
@@ -605,7 +703,7 @@ internal class PublicLookup(
         return tracked(query,index){
           val rows=if(index==SearchRoute.Engine.PARALLEL){
             require(PublicWeb.indexTerm(keywords))
-            val args=JSONObject().put("objective","Find current first-party sources for the public keywords, including the original document, dates and exact facts.")
+            val args=JSONObject().put("objective",keywords)
               .put("search_queries",org.json.JSONArray().put(keywords))
             val raw=mcpCall("web_search",args)
             try{ParallelWeb.results(raw)}catch(e:PublicWeb.Unreadable){refuse(route.host(index),e.failure)}
@@ -884,7 +982,7 @@ internal class PublicLookup(
           .distinctBy{it.first.lowercase()}
         for((link,hit) in posts.take(2)){
           val raw=try{tracked(scoped,SearchRoute.Engine.X_POST){
-            get("https://publish.x.com/oembed","url" to link,"omit_script" to "1")
+            get("https://$POST_HOST/oembed","url" to link,"omit_script" to "1")
           }}
             catch(e:Unavailable){if(e.reason=="无公开记录"){rejected.add(link);continue}else throw e}
           currentCoroutineContext().ensureActive()
@@ -1003,6 +1101,7 @@ internal class PublicLookup(
   }
 
   companion object {
+    const val POST_HOST="publish.x.com"
     private val exact = setOf("GitHub 仓库", "GitHub Release")
     private val sources = setOf("GitHub", "Hacker News", "Wikipedia", "维基百科", "网页") + exact
     private val repositoryName = Regex("""[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?/(?=[a-zA-Z0-9._-]*[a-zA-Z0-9_])[a-zA-Z0-9._-]{1,100}""")

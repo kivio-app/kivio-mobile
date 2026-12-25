@@ -11,7 +11,26 @@ internal val presets = listOf(
   Preset("openai","OpenAI","https://api.openai.com/v1"),
   Preset("deepseek","DeepSeek","https://api.deepseek.com/v1"),
   Preset("qwen","阿里云百炼 · 通义千问","https://dashscope.aliyuncs.com/compatible-mode/v1"),
-  Preset("openrouter","OpenRouter","https://openrouter.ai/api/v1")
+  Preset("openrouter","OpenRouter","https://openrouter.ai/api/v1"),
+  // Same Chat Completions endpoints as the desktop preset chooser. Templates
+  // prefill a new group only. No credentials or models travel between groups.
+  Preset("moonshot","Moonshot","https://api.moonshot.cn/v1"),
+  Preset("moonshot-intl","Moonshot Intl","https://api.moonshot.ai/v1"),
+  Preset("glm","GLM","https://open.bigmodel.cn/api/paas/v4"),
+  Preset("dashscope-intl","DashScope Intl","https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+  Preset("minimax","MiniMax","https://api.minimaxi.com/v1"),
+  Preset("doubao","Doubao","https://ark.cn-beijing.volces.com/api/v3"),
+  Preset("mimo","Xiaomi MiMo","https://api.xiaomimimo.com/v1"),
+  Preset("kimi-coding","Kimi for Coding","https://api.kimi.com/coding/v1"),
+  Preset("glm-coding","GLM Coding Plan","https://open.bigmodel.cn/api/coding/paas/v4"),
+  Preset("mimo-plan","Xiaomi Token Plan","https://token-plan-cn.xiaomimimo.com/v1"),
+  Preset("longcat","LongCat","https://api.longcat.chat/openai/v1"),
+  Preset("tokenhub","Tencent TokenHub","https://tokenhub.tencentmaas.com/v1"),
+  Preset("tokenhub-intl","Tencent TokenHub Intl","https://tokenhub-intl.tencentcloudmaas.com/v1"),
+  Preset("siliconflow","SiliconFlow","https://api.siliconflow.cn/v1"),
+  Preset("siliconflow-intl","SiliconFlow Intl","https://api.siliconflow.com/v1"),
+  Preset("groq","Groq","https://api.groq.com/openai/v1"),
+  Preset("stepfun","StepFun","https://api.stepfun.com/v1")
 )
 internal fun providerPresets() = JSONArray().apply {
   for(p in presets) put(JSONObject().put("id",p.id).put("name",p.name).put("url",p.url))

@@ -2,6 +2,29 @@ package app.kivio.agent
 
 import org.json.JSONObject
 
+/** The display can describe the step without copying a goal, query or page text. */
+internal enum class PreviewHint(
+  private val zh:String, private val en:String,
+  private val shortZh:String, private val shortEn:String
+){
+  SEARCHING("正在查找控件", "Finding controls", "找控件", "Finding"),
+  NO_CONTROLS("没找到控件，正在重查", "Retrying control scan", "重查控件", "Retrying"),
+  CHECKING("正在核对画面", "Checking screen", "核对中", "Checking"),
+  UNCONFIRMED("操作结果未核实", "Result unconfirmed", "未核实", "Unverified"),
+  NEED_HELP("没找到控件，请接管", "No controls · Take over", "请接管", "Take over"),
+  LOCATING("正在看图定位", "Locating on screen", "看图定位", "Locating"),
+  ENTERING("正在输入搜索词", "Typing search query", "输入中", "Typing"),
+  SEARCH_OPENING("正在打开搜索", "Opening search", "打开搜索", "Search"),
+  RESULTS("正在核对搜索结果", "Checking results", "核对结果", "Checking");
+
+  val warning get()=this==UNCONFIRMED || this==NEED_HELP
+  val canMark get()=!warning && this!=NO_CONTROLS
+  fun label(english:Boolean,short:Boolean=false)=when {
+    english->if(short)shortEn else en
+    else->if(short)shortZh else zh
+  }
+}
+
 /**
  * Only show the display belonging to the active assistant turn. Neither the
  * floating control nor spoken updates need goals, page text or screenshots.
@@ -16,6 +39,7 @@ internal data class LiveDisplay private constructor(
   private val app: String,
   private val current: Int,
   private val total: Int,
+  private val preview: PreviewHint?,
 ) {
   fun caption(english: Boolean): String {
     fun t(zh: String, en: String) = if (english) en else zh
@@ -26,6 +50,7 @@ internal data class LiveDisplay private constructor(
       phase == DisplayPhase.PLANNING -> t("正在规划", "Planning")
       phase == DisplayPhase.OPENING -> if (app.isEmpty()) t("正在打开应用", "Opening app")
         else t("正在打开 $app", "Opening $app")
+      preview != null -> preview.label(english)
       current > 0 && total > 1 -> "$current/$total · " + app.ifEmpty { t("副屏执行中", "Working") }
       app.isNotEmpty() -> t("正在操作 $app", "Using $app")
       else -> t("副屏执行中", "On display")
@@ -58,8 +83,15 @@ internal data class LiveDisplay private constructor(
       val total = goals?.length() ?: 0
       val active = (0 until total).firstOrNull { goals?.optJSONObject(it)?.optString("state") == "active" }
       val app = if (hidden) "" else stage.optString("app").trim().take(36).filterNot { it.isISOControl() }
+      // This is a localized display hint. Never copy arbitrary text from the
+      // stage into the orb, or use a pending action as spoken evidence.
+      val name = stage.opt("previewCaption") as? String
+      val preview = if (name != null && status == "running" && phase == DisplayPhase.LIVE && !hidden &&
+        stage.optBoolean("ready",true) && !stage.optBoolean("moving") && !stage.optBoolean("handoff") &&
+        !stage.optBoolean("messaging") && !stage.optBoolean("choosingContact"))
+        PreviewHint.entries.firstOrNull { it.name == name } else null
       return LiveDisplay(key, phase, status == "paused", hidden, stage.optInt("step").coerceAtLeast(0),
-        app, active?.plus(1) ?: 0, total)
+        app, active?.plus(1) ?: 0, total, preview)
     }
   }
 }

@@ -73,6 +73,24 @@ test('iOS honors the permission level, device mode, disabled light role and prof
   assert.equal(new Set(ask.local).size, 3)
 })
 
+test('iOS v2 can use a fixed or automatic Luna text model for suggestions with only language and categories', () => {
+  const base = { ...profile, planningMode: 'v2' as const }
+  const fixed = { ...base, light: 'OpenAI/GPT-6-Luna:latest' }
+  const auto = { ...base, model: 'gpt-6-luna', lightId: '', light: '', lightBase: '' }
+  for (const p of [fixed, auto]) {
+    const scope = JSON.stringify([modelScope(p), ''])
+    const result = appleStarters(scope, { ...book, scope }, [{ ...thread, turns: [{ ...turn, scope }] }],
+      '', undefined, true, false, 10, { ...model, profile: p })
+    const { key, input } = result.request!
+    assert.deepEqual(JSON.parse(input), { lang: 'zh', topics: ['read', 'translate'] })
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE/)
+    assert.equal(matchesAppleStarter(p, key, input), true)
+    assert.equal(matchesAppleStarter(profile, key, input), false)
+    for (const patch of [{ enabled: 'no' as const }, { lightOff: 'yes' as const }, { planningMode: undefined }])
+      assert.equal(matchesAppleStarter({ ...p, ...patch }, key, input), false)
+  }
+})
+
 test('neither a book alone nor history alone authorizes an iOS starter request', () => {
   for (const patch of [
     { scope: 'different' }, { remember: false }, { patterns: [] }, { revision: -1 },

@@ -13,6 +13,8 @@ import {
 import { JumpToLatest } from './jumpToLatest'
 import type { PhoneView, Progress, ToolEvent, Turn } from '../../modules/kivio-agent'
 import { Message } from './phoneKit'
+import { ArtCard } from './phoneArt'
+import { artCardState, type ArtCardState } from './phoneArtState'
 import { phoneTaskTurn, taskActivity } from './phoneTaskTurn'
 import { chatDisplayTurn } from './phoneChatMode'
 import { useKit } from './kit'
@@ -174,11 +176,14 @@ function usePhoneReading(id: string | undefined, size: number) {
   return { list, Cell, layout, skip, resuming: !!start, drag, move, jump, reading, viewport, offset, limit }
 }
 
+// Only the running row subscribes. Streaming chunks can then reach that
+// row without changing FlatList's renderItem or invalidating old images.
+const LiveProgress = React.createContext<Progress | undefined>(undefined)
 const Bubble = memo(
   function Bubble({
     item,
+    artState, lastArt, refresh, chatOnly,
     mascot,portrait,reviewing,
-    live,
     running,
     busy,
     click,
@@ -190,10 +195,13 @@ const Bubble = memo(
     activity?: ToolEvent[]
     paused: boolean
     item: Entry
+    artState?: ArtCardState
+    lastArt?: boolean
+    refresh?: () => Promise<void>
+    chatOnly?: boolean
     reviewing:boolean
     mascot?:string
     portrait?:string
-    live?: Progress
     running: boolean
     busy: boolean
     click: Action
@@ -203,24 +211,29 @@ const Bubble = memo(
         turn={item.turn} inReview={reviewing} mascot={mascot} portrait={portrait}
         book={item.book}
         source={item.source}
-        live={live}
+        live={running ? React.use(LiveProgress) : undefined}
         activity={activity}
         paused={paused}
         running={running}
         busy={busy}
         click={(key, text) => click(item.turn, key, text)}
       >
-        {stage}
+        {item.turn.art && artState ? (
+          <ArtCard art={item.turn.art} state={artState} latest={!!lastArt} refresh={refresh}
+            edit={id => click(item.turn, 'artEdit', id)}
+            read={id => click(item.turn, 'artText', id)}
+            locked={!!chatOnly || reviewing} busy={busy} />
+        ) : stage}
       </Message>
     )
   },
   (a, b) =>
+    a.artState === b.artState && a.lastArt === b.lastArt && a.refresh === b.refresh && a.chatOnly === b.chatOnly &&
     a.stage === b.stage && a.activity === b.activity && a.paused === b.paused && a.reviewing === b.reviewing &&
     a.item.turn === b.item.turn &&
     a.item.source === b.item.source &&
     a.item.book === b.item.book &&
     a.mascot === b.mascot && a.portrait === b.portrait &&
-    a.live === b.live &&
     a.running === b.running &&
     a.busy === b.busy &&
     a.click === b.click,
@@ -236,6 +249,7 @@ export function PhoneTimeline({
   busy,
   click,
   sent,
+  refresh,
   stage,
 }: {
   reviewing?:boolean
@@ -247,6 +261,7 @@ export function PhoneTimeline({
   busy: boolean
   click: Action
   sent: number
+  refresh?: () => Promise<void>
 }) {
   const { reduceMotion, t } = useKit()
   const {
@@ -270,7 +285,10 @@ export function PhoneTimeline({
   const act = useCallback<Action>((...args) => latest.current(...args), [])
   const { turns, sources, active, device } = state
   const who=state.bots[state.bot]
-  const { background, taskKey, taskPhase } = device
+  const { background, taskKey, taskPhase, taskStage } = device
+  const { id, readonly, profileId, model, provider, disabled, latestReviewing } = artCardState(state)
+  const artState = useMemo(() => ({ id, active, readonly, profileId, model, provider, disabled, latestReviewing }),
+    [id, active, readonly, profileId, model, provider, disabled, latestReviewing])
   const data = useMemo(
     () =>
       turns
@@ -288,24 +306,31 @@ export function PhoneTimeline({
   const render = useCallback(
     ({ item }: { item: Entry }) => {
       const running = !!active && item.index === turns.length - 1
-      const activity = taskActivity(item.turn, device)
+      const activity = taskActivity(item.turn, { background, taskKey, taskPhase, taskStage })
       return (
         <Bubble
+          artState={item.turn.art ? artState : undefined}
+          lastArt={!!item.turn.art && item.index === turns.length - 1}
+          refresh={item.turn.art ? refresh : undefined}
+          chatOnly={chatOnly}
           reviewing={reviewing && item.index === turns.length-1}
           item={item} mascot={running?who?.mascot:undefined} portrait={running?who?.portrait:undefined}
           stage={taskKey && item.turn.task === taskKey && !item.turn.reported ? stage : undefined}
           activity={activity}
           paused={!!activity && taskPhase === 'paused'}
-          live={running ? live : undefined}
           running={running}
           busy={busy}
           click={act}
         />
       )
     },
-    [active, live, busy, act, turns.length, stage, device, taskKey, taskPhase, who?.mascot, who?.portrait, reviewing],
+    [active, busy, act, turns.length, stage, background, taskKey, taskPhase, taskStage,
+      who?.mascot, who?.portrait, reviewing, artState, refresh, chatOnly],
   )
   const onJumpLatest = useCallback(() => jump(!reduceMotion), [jump, reduceMotion])
+  const onContentSizeChange = useCallback((_: number, height: number) => {
+    limit.current = Math.max(0, height - viewport.current.height)
+  }, [limit, viewport])
   React.useImperativeHandle(reader, () => {
     let origin = 0
     // The list is inverted. Finger movement towards the user reveals older turns.
@@ -334,41 +359,41 @@ export function PhoneTimeline({
   }, [reading, turns.length])
   const newer = Math.max(0, turns.length - mark.current)
   const lastSend = useRef(sent)
+  const latestRequest = turns[turns.length - 1]?.art?.ticket
+  const lastRequest = useRef(latestRequest)
   useLayoutEffect(() => {
-    if (lastSend.current === sent) return
+    const newRequest = !!latestRequest && lastRequest.current !== latestRequest
+    lastRequest.current = latestRequest
+    if (lastSend.current === sent && !newRequest) return
     lastSend.current = sent
     jump(false)
-  }, [sent, jump])
+  }, [sent, latestRequest, jump])
   return (
     <View style={layout.fill}>
-      <FlatList
-        ref={list}
-        style={layout.fill}
-        data={visible}
-        renderItem={render}
-        inverted
-        keyExtractor={itemKey}
-        initialNumToRender={resuming ? 10 : 5}
-        CellRendererComponent={Cell}
-        onLayout={measure}
-        onContentSizeChange={
-          reader
-            ? (_, height) => {
-                limit.current = Math.max(0, height - viewport.current.height)
-              }
-            : undefined
-        }
-        onScrollBeginDrag={drag}
-        maxToRenderPerBatch={3}
-        updateCellsBatchingPeriod={42}
-        windowSize={5}
-        contentContainerStyle={layout.content}
-        maintainVisibleContentPosition={reading ? maintain : undefined}
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-        scrollEventThrottle={48}
-        onScroll={move}
-      />
+      <LiveProgress.Provider value={live}>
+        <FlatList
+          ref={list}
+          style={layout.fill}
+          data={visible}
+          renderItem={render}
+          inverted
+          keyExtractor={itemKey}
+          initialNumToRender={resuming ? 10 : 5}
+          CellRendererComponent={Cell}
+          onLayout={measure}
+          onContentSizeChange={reader ? onContentSizeChange : undefined}
+          onScrollBeginDrag={drag}
+          maxToRenderPerBatch={3}
+          updateCellsBatchingPeriod={42}
+          windowSize={5}
+          contentContainerStyle={layout.content}
+          maintainVisibleContentPosition={reading ? maintain : undefined}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          scrollEventThrottle={48}
+          onScroll={move}
+        />
+      </LiveProgress.Provider>
       <JumpToLatest
         visible={reading}
         hasUnread={newer > 0 || !!active}

@@ -31,25 +31,23 @@ internal object DesktopCopy {
 
   /** The Rust session takes a bounded tail once. After the first successful
    * reply its own native snapshot contains that context. */
-  fun seed(turns:JSONArray):JSONArray?{
+  fun seed(turns:JSONArray):JSONArray?=seed(turns){row->
+    row.takeIf{it.optBoolean("imported") || it.optBoolean("contextText")}
+  }
+  fun seed(turns:JSONArray,visible:(JSONObject)->JSONObject?):JSONArray?{
     if(turns.length()==0)return null
     val recent=ArrayList<JSONObject>()
     var left=14400
     for(i in turns.length()-1 downTo 0){
-      val turn=turns.getJSONObject(i)
-      if(turn.optBoolean("priorProvider") || !turn.optBoolean("imported") && !turn.optBoolean("contextText"))continue
+      val raw=turns.optJSONObject(i)?:continue
+      if(raw.optBoolean("priorProvider"))continue
+      val turn=visible(raw)?:continue
       val reply=turn.optString("text")
       val prompt=turn.optString("prompt")
-      // Keep complete recent turns, falling back to the tail of a single oversized turn.
+      // Keep complete recent turns, or both ends of a single oversized turn.
       if(recent.isNotEmpty() && reply.length+prompt.length>left)break
-      fun tail(text:String,n:Int):String{
-        if(text.length<=n)return text
-        val start=text.length-n
-        val offset=if(start<text.length && text[start].isLowSurrogate())start+1 else start
-        return text.substring(offset)
-      }
-      val answer=tail(reply, left-minOf(prompt.length,left/3))
-      val q=tail(prompt,left-answer.length)
+      val answer=RecentDialogue.excerpt(reply, left-minOf(prompt.length,left/3))
+      val q=RecentDialogue.excerpt(prompt,left-answer.length)
       recent.add(JSONObject().put("prompt",q).put("text",answer))
       left-=q.length+answer.length
       if(left<=0 || recent.size>=16)break

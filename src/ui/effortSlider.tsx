@@ -1,4 +1,5 @@
 import { corners } from './corners'
+import { ReservePaneSwipe } from './paneGesture'
 import { MotionPress as Pressable } from './phoneMotion'
 import React, { useEffect, useRef, useState } from 'react'
 import { StyleSheet, Text, View, type GestureResponderEvent } from 'react-native'
@@ -29,6 +30,7 @@ export function EffortSlider({
   compact?: boolean
 }) {
   const { c, dark, t, feedback, reduceMotion } = useKit()
+  const reserveSwipe = React.useContext(ReservePaneSwipe)
   const [width, measure] = useState(0)
   const [drag, preview] = useState<number>()
   const [burst, burstOnce] = useState(0)
@@ -175,6 +177,7 @@ export function EffortSlider({
         opacity: width ? 1 : 0,
       }}
       onLayout={(e) => measure(e.nativeEvent.layout.width)}
+      onTouchStart={reserveSwipe}
       onStartShouldSetResponder={() => width > 0}
       onResponderGrant={(e) => {
         const p = e.nativeEvent

@@ -16,6 +16,7 @@ class DialogueTurnTest {
     var count=0
     val next=turn.first(data(input),GoalPlan.taskRules,ReplyMeter()) { wire->
       assertTrue(turn.streaming)
+      assertNull(DialogueTurn.pending("Thinking",turn))
       count++
       inspect(JSONObject(wire))
       reply.toString()
@@ -24,6 +25,78 @@ class DialogueTurnTest {
     assertFalse(turn.streaming)
     assertFalse(input.has("dialogue"))
     return next to turn.reply
+  }
+
+  @Test fun imageCapableTextWaitsForSdkHandoffWithoutInterpretingTheWords(){
+    val text="Only an example: I cannot make images."
+    val body=input(text)
+    val packet=JSONObject(data(body)).put("imageStudio",JSONArray())
+    val proposal="""{"tool":"generate_image","objective":"a square"}"""
+    for(restored in listOf(false,true))for(image in listOf(false,true)){
+      val source=JSONObject(body.toString()).put("snapshot",if(restored)"earlier" else null)
+      val turn=DialogueTurn(source,pause=ToolPause())
+      val raw=turn.first(packet.toString(),"",ReplyMeter()){
+        assertFalse(turn.streaming)
+        val live=checkNotNull(DialogueTurn.pending("Thinking",turn))
+        assertEquals("Thinking",live.getString("stage"))
+        assertEquals("",live.getString("text"))
+        assertEquals(0,live.getJSONArray("calls").length())
+        when {
+          !image->direct(text).toString()
+          restored->"""{"needsPlan":true,"requestedTools":true,"requestedImage":true}"""
+          else->JSONObject().put("proposal",proposal).toString()
+        }
+      }
+      assertFalse(turn.streaming)
+      if(image){
+        assertNull(turn.reply)
+        val decision=raw?:turn.reviewImage(packet){
+          assertEquals("",DialogueTurn.pending("Reviewing",turn)!!.getString("text"))
+          proposal
+        }
+        assertEquals(ArtPlan.TOOL,GoalPlan.decode(decision!!).steps.single().tool)
+      }else{
+        assertFalse(turn.requestedImage)
+        assertEquals(text,turn.reply!!.getString("text"))
+        assertEquals("chat",GoalPlan.decode(raw!!).steps.single().tool)
+      }
+    }
+  }
+
+  @Test fun cancelledImageProposalCannotPublishTentativeTextOrKeepTheNextChatWaiting(){
+    val body=input()
+    val turn=DialogueTurn(body,pause=ToolPause())
+    val packet=JSONObject(data(body)).put("imageStudio",JSONArray())
+    val failure=assertThrows(PlanFailure::class.java){
+      turn.first(packet.toString(),"",ReplyMeter()){
+        assertNotNull(DialogueTurn.pending("Thinking",turn))
+        throw PlanFailure("cancelled")
+      }
+    }
+    assertEquals("cancelled",failure.kind)
+    assertNull(turn.reply)
+    assertFalse(turn.requestedImage)
+    assertFalse(turn.streaming)
+    assertEquals("Still live",invoke(body,direct("Still live")).second!!.getString("text"))
+  }
+
+  @Test fun toolFreeFallbackAndEvidenceKeepStreamingEvenWithAnImageProfile(){
+    val source=input().put("provider",JSONObject().put("id","chat"))
+    val turn=DialogueTurn(source,pause=ToolPause())
+    val packet=JSONObject(data(source)).put("imageStudio",JSONArray())
+    turn.first(packet.toString(),"",ReplyMeter()){"""{"needsPlan":true,"withoutTools":true}"""}
+    val request=JSONObject(source.toString())
+    val context=request.getJSONObject("context").put("native_planned",true)
+    assertTrue(ProposalReview.mayDraft(request))
+    assertFalse(ProposalReview.mayDraft(turn.plainAnswer(request)!!))
+    assertFalse(ProposalReview.mayDraft(JSONObject(request.toString()).put("recalled",JSONArray().put("note"))))
+    for(flag in listOf("text_only","chat_only"))
+      assertFalse(ProposalReview.mayDraft(JSONObject(request.toString()).put(flag,true)))
+    context.put("observations",true)
+    assertFalse(ProposalReview.mayDraft(request))
+    context.remove("observations")
+    context.put("document","evidence")
+    assertFalse(ProposalReview.mayDraft(request))
   }
 
   @Test fun sdkTextIsTheAnswerRegardlessOfLanguageOrQuotedCommands(){

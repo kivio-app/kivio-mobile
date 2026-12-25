@@ -120,7 +120,7 @@ internal class PhoneRecall(context:Context){
         MemoryDesk.apply(book,edit.getJSONObject("change"),System.currentTimeMillis())
         save(scope,book)
       }
-      "all"->{check(store.edit().remove(scope).commit());last=null;generation++}
+      "all"->{check(store.edit().remove(scope).commit());last=null;learningEpoch++;generation++}
       else->save(scope,read(scope).apply{forget(item)})
     }
   }
@@ -160,6 +160,10 @@ internal class PhoneRecall(context:Context){
   fun readingTag(scope:String,request:String,spoken:Boolean,model:String,endpoint:String)=
     if(endpoint=="device")tag(scope,"local-reading-v1",LocalAssets.MODEL,spoken.toString(),request)
     else tag(scope,"cloud-reading-v1",model,endpoint,spoken.toString(),request)
+  fun appReadingTag(scope:String,value:String):String {
+    check(enabled)
+    return tag(scope,"app-reading-v1",value)
+  }
   // Opaque choice history. The caller supplies the current candidates and
   // their namespaces. The store cannot enumerate prior labels or actions.
   fun <T> knownSources(window:Window,query:String,current:List<T>,sources:(T)->List<String>):List<T>{

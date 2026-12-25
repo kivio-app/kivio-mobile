@@ -124,7 +124,7 @@ internal object ContactDelivery {
       else->if(english)"Which ${session.draft.channel.title(true)} friend?" else "要发给哪位${session.draft.app}好友？"
     }
     val friends=choices.map{FriendChoice(it.name,it.description)}
-    val previous=if(session.updatedByUser)null else host.previousFriend(key,session.draft,friends)
+    val previous=if(session.incomplete)null else session.rememberedRow(choices)
     ReviewHub.offer(context,ReviewSpec(ticket,key.chatId,title,
       session.draft.content,friends,previous=previous?:-1,
       explanation=when{

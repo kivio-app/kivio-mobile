@@ -1,10 +1,11 @@
 import { corners, innerCorner } from './corners'
 import React, { useEffect, useRef, useState } from 'react'
-import { ScrollView, StyleSheet, Text, View } from 'react-native'
-import { Check, ChevronDown, Languages } from 'lucide-react-native'
+import { StyleSheet, Text, View } from 'react-native'
+import { ChevronDown, Languages } from 'lucide-react-native'
 import { appLanguage, appLanguages } from './appLanguage'
 import { useKit, useWindowMetrics } from './kit'
 import { AnchorPopup, MotionPress } from './phoneMotion'
+import { SlideMenu, useMenuTrigger } from './slideMenu'
 import type { AnchorRect } from './popupPlacement'
 
 export function LanguageMenu({ inset = 0 }: { inset?: number }) {
@@ -26,9 +27,11 @@ export function LanguageMenu({ inset = 0 }: { inset?: number }) {
     })
   }
   const rowHeight = Math.max(46, Math.ceil(fontScale * 22 + 18))
+  const slide = useMenuTrigger(toggle)
   return (
     <>
       <MotionPress
+        {...slide.handlers}
         accessibilityRole="button"
         accessibilityLabel={label}
         accessibilityValue={{ text: name }}
@@ -63,52 +66,18 @@ export function LanguageMenu({ inset = 0 }: { inset?: number }) {
           anchor={anchor}
           intent="details"
           cardWidth={Math.min(306, 204 * Math.max(1, fontScale))}
-          estimatedHeight={appLanguages.length * rowHeight + 12}
+          estimatedHeight={appLanguages.length * (rowHeight + 2) + 6}
           onClose={() => show(undefined)}
         >
           {(close, maxHeight) => (
-            <ScrollView
-              style={{ maxHeight }}
-              contentContainerStyle={{ padding: 6 }}
-              keyboardShouldPersistTaps="handled"
-            >
-              {appLanguages.map(({ code, name: autonym }) => {
-                const selected = code === current.code
-                return (
-                  <MotionPress
-                    key={code}
-                    accessibilityRole="menuitem"
-                    accessibilityState={{ selected }}
-                    onPress={() => {
-                      if (!selected) {
-                        feedback('select')
-                        change({ language: code })
-                      }
-                      close()
-                    }}
-                    style={({ pressed }) => [
-                      styles.option,
-                      {
-                        minHeight: rowHeight,
-                        backgroundColor: selected ? c.soft : pressed ? c.hover : 'transparent',
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        flex: 1,
-                        fontSize: 15,
-                        color: selected ? c.accent : c.text,
-                        fontWeight: selected ? '600' : '400',
-                      }}
-                    >
-                      {autonym || system}
-                    </Text>
-                    {selected && <Check size={17} strokeWidth={2} color={c.accent} />}
-                  </MotionPress>
-                )
-              })}
-            </ScrollView>
+            <SlideMenu maxHeight={maxHeight} minHeight={rowHeight} label={label} close={close} trigger={slide}
+              items={appLanguages.map(({ code, name: autonym }) => ({
+                key: code,
+                title: autonym || system,
+                selected: code === current.code,
+                run: () => change({ language: code }),
+              }))}
+            />
           )}
         </AnchorPopup>
       )}
@@ -127,12 +96,4 @@ const styles = StyleSheet.create({
   },
   label: { fontSize: 15.5, fontWeight: '500', flex: 1 },
   value: { flexDirection: 'row', alignItems: 'center', gap: 6, maxWidth: '59%', minHeight: 46 },
-  option: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 8,
-    paddingHorizontal: 13,
-    gap: 8,
-    borderRadius: corners.field,
-  },
 })

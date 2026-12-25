@@ -19,6 +19,13 @@ internal class DisplayArrival {
   fun readable(launching:Boolean){
     if(launching)misses=0 else clear()
   }
+  // The first protected-window check stays early. Once it returns a tree,
+  // schedule the next check at the first instant the launch can be used.
+  fun launchDelay(elapsed:Long,calculator:Boolean):Long?=when{
+    calculator && elapsed<1250L->if(elapsed<600L)108L else 165L
+    elapsed<610L->610L-elapsed.coerceAtLeast(0L)
+    else->null
+  }
   fun waitFor(now:Long,launching:Boolean,calculator:Boolean):Long?{
     val remaining=dueBy(now,launching)-now
     misses++

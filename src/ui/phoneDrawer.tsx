@@ -1,4 +1,8 @@
 import { corners } from './corners'
+import * as Clipboard from 'expo-clipboard'
+import { chatLink } from './chatReference'
+import { useBatchDrag } from './useBatchDrag'
+import type { BatchSelection } from './phoneBatchSelection'
 import { MotionPress as Pressable, usePopupTransition } from './phoneMotion'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -11,6 +15,7 @@ import {
   Text,
   TextInput,
   View,
+  type GestureResponderEvent,
 } from 'react-native'
 import {
   Archive,
@@ -23,7 +28,6 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Circle,
-  CircleCheck,
   Cloud,
   Download,
   Ellipsis,
@@ -32,6 +36,7 @@ import {
   FolderPlus,
   FolderInput,
   Layers,
+  Link2,
   ListChecks,
   Clock,
   Monitor,
@@ -44,6 +49,7 @@ import {
   ShieldCheck,
   SquarePen,
   Trash2,
+  Undo2,
   X,
   type LucideIcon,
 } from 'lucide-react-native'
@@ -99,6 +105,7 @@ type Entry =
       count?: number
       run: () => void
       menu?: (at: Location) => void
+      chatId?: string
       checked?: boolean
     }
 
@@ -325,9 +332,11 @@ function ContextMenu({ popup, width, height, enter }: { popup: Popup; width: num
 function DrawerRow({
   entry,
   locate,
+  hold,
 }: {
   entry: Entry
   locate: (view: React.ElementRef<typeof View> | null, show: (at: Location) => void) => void
+  hold: (id: string, e: GestureResponderEvent) => void
 }) {
   const c = useColors()
   const { t: tr } = useKit()
@@ -370,34 +379,47 @@ function DrawerRow({
         <Text style={{ fontSize: 13.5, color: c.blue }}>{entry.label}</Text>
       </Pressable>
     )
-  const color = entry.active ? c.blue : c.text
+  const selecting = entry.checked !== undefined
+  const chatId = entry.chatId
+  const highlighted = entry.checked ?? entry.active
+  const color = highlighted ? c.blue : c.text
   const show = () => entry.menu && locate(more.current, entry.menu)
   return (
     <View
       style={[
         row,
         {
-          marginTop: entry.icon ? 4 : 0,
-          borderRadius: corners.inset,
-          backgroundColor: entry.active ? c.tint : 'transparent',
+          marginTop: entry.icon ? 4 : chatId ? 1 : 0,
+          marginBottom: chatId ? 1 : 0,
         },
       ]}
     >
+      {/* Mount the radius with the tint. Android can flatten the initially transparent row. */}
+      {highlighted && (
+        <View
+          pointerEvents="none"
+          style={[StyleSheet.absoluteFill, {
+            backgroundColor: c.tint,
+            borderRadius: chatId ? corners.field : corners.inset,
+            borderCurve: 'continuous',
+          }]}
+        />
+      )}
       <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ selected: entry.checked ?? entry.active, expanded: entry.expanded }}
+        accessibilityRole={selecting ? "checkbox" : "button"}
+        accessibilityState={selecting ? { checked: entry.checked } : { selected: entry.active, expanded: entry.expanded }}
+        accessibilityHint={selecting ? tr('轻点切换，长按后上下拖动可连续选择或取消', 'Tap to toggle. Hold and drag to select or clear several chats.')
+          : chatId ? tr('长按进入多选，继续上下滑动可连续选择', 'Hold to select, then drag up or down to select more.') : undefined}
         onPress={entry.run}
-        onLongPress={entry.menu ? show : undefined}
-        delayLongPress={320}
+        onLongPress={chatId ? e => hold(chatId, e) : entry.menu ? show : undefined}
+        delayLongPress={chatId ? 280 : 320}
         style={({ pressed }) => [
           row,
-          { flex: 1, gap: 9, minHeight: 46, paddingLeft: 6, paddingRight: 2, opacity: pressed ? 0.58 : 1 },
+          { flex: 1, gap: 9, minHeight: chatId ? 44 : 46, paddingLeft: 6, paddingRight: 2, opacity: pressed && !selecting ? 0.58 : 1 },
         ]}
       >
-        {entry.checked !== undefined &&
-          (entry.checked ? <CircleCheck size={19} color={c.blue} /> : <Circle size={19} color={c.sub} />)}
         {entry.icon ? <entry.icon size={19} color={entry.active ? c.blue : c.sub} /> :
-          entry.checked === undefined && entry.child && (
+          entry.child && (
             <View style={{ width: 19, alignItems: 'center' }}>
               <Circle size={6} color={entry.active ? c.blue : c.sub} fill={entry.active ? c.blue : c.sub} opacity={entry.active ? 1 : 0.44} />
             </View>
@@ -405,13 +427,25 @@ function DrawerRow({
         <Text
           numberOfLines={1}
           ellipsizeMode={entry.icon ? 'middle' : 'tail'}
-          style={{ flex: 1, fontSize: 15.5, color, fontWeight: entry.active ? '600' : entry.icon ? '500' : '400' }}
+          style={{ flex: 1, fontSize: 15.5, color, fontWeight: highlighted ? '600' : entry.icon ? '500' : '400' }}
         >
           {entry.label}
         </Text>
         {entry.draft && <Text style={{ color: c.blue, fontSize: 12 }}>{tr("草稿","Draft")}</Text>}
         {entry.pin && <Pin size={13} color={c.sub} />}
         {entry.count !== undefined && <Text style={{ color: c.sub, fontSize: 13 }}>{entry.count}</Text>}
+        {selecting && (
+          <View pointerEvents="none" style={{ width: 35, alignItems: 'center', paddingRight: 5 }}>
+            <View style={{
+              width: 20, height: 20, borderRadius: 6, borderCurve: 'continuous',
+              borderWidth: 1.5, borderColor: entry.checked ? c.blue : c.sub,
+              backgroundColor: entry.checked ? c.blue : 'transparent',
+              alignItems: 'center', justifyContent: 'center',
+            }}>
+              {entry.checked && <Check size={14} strokeWidth={3} color={c.onAccent} />}
+            </View>
+          </View>
+        )}
       </Pressable>
       {entry.menu && (
         <Pressable
@@ -470,7 +504,7 @@ export function PhoneDrawer({
 }) {
   const c = useColors()
   const { notice, feedback, t: tr, reduceMotion, settings, change: save } = useKit()
-  const deletedBot = tr('已删除员工', 'Deleted bot')
+  const deletedBot = tr('历史对话', 'Past chat')
   const groupTitle = { project: tr('项目','project'), set: tr('集','set') }
   const createTitle = { project: tr('新建项目','New project'), set: tr('新建集','New set') }
   const directory = useDirectory()
@@ -489,7 +523,9 @@ export function PhoneDrawer({
   const [folds, setFolds] = useState(new Map<string, boolean>())
   const [searchFolds, setSearchFolds] = useState(new Map<string, boolean>())
   const [popup, menu] = useState<Popup>()
-  const [multiple, pick] = useState<string[]>()
+  const [batch, pick] = useState<BatchSelection>()
+  const multiple = batch?.ids
+  const checked = useMemo(() => multiple && new Set(multiple), [multiple])
   const lock = useRef(false)
   const remote = useMemo(
     () => kind && !multiple
@@ -526,7 +562,7 @@ export function PhoneDrawer({
       return true
     }
     if (multiple) {
-      pick(undefined)
+      if (!gesture.cancel()) pick(undefined)
       return true
     }
     if (query) {
@@ -564,7 +600,8 @@ export function PhoneDrawer({
     try {
       await action()
       close()
-      pick(undefined)
+      // A delayed library write may finish after a new selection has begun.
+      if (batch) pick(current => current === batch ? undefined : current)
       await refresh()
       after?.()
       if (message) notice(message)
@@ -683,15 +720,22 @@ export function PhoneDrawer({
     })
   }
   function remove(ids: string[]) {
+    if (!ids.length || gesture.dragging) return
+    const targets = [...ids]
     form({
-      title: ids.length === 1 ? tr("删除这条对话？","Delete this chat?") : tr(`删除 ${ids.length} 条对话？`, `Delete ${ids.length} chats?`),
+      title: targets.length === 1 ? tr("删除这条对话？","Delete this chat?") : tr(`删除 ${targets.length} 条对话？`, `Delete ${targets.length} chats?`),
       description: tr("删除后无法恢复。","This can’t be undone."),
       accept: tr("删除","Delete"),
       danger: true,
-      submit: () =>
-        op('delete', { ids }, undefined, () => {
-          if (ids.includes(state.id ?? '')) onDelete()
-        }),
+      submit: () => {
+        if (multiple && (targets.length !== liveTargets.current.size || targets.some(id => !liveTargets.current.has(id)))) {
+          close()
+          return notice(tr('选择范围已变化，请重新确认', 'Selection changed. Check the chats again.'))
+        }
+        op('delete', { ids: targets }, undefined, () => {
+          if (targets.includes(state.id ?? '')) onDelete()
+        })
+      },
     })
   }
   function exportFile(ids: string[]) {
@@ -702,6 +746,16 @@ export function PhoneDrawer({
   }
   function threadMenu(at: Location, t: Thread) {
     const ids = [t.id]
+    const copyLink = async () => {
+      close()
+      try {
+        if (!(await Clipboard.setStringAsync(chatLink(t.id)))) throw new Error('COPY')
+        feedback('confirm')
+        notice(tr('已复制本机对话链接','Local chat link copied'))
+      } catch {
+        notice(tr('复制失败','Could not copy'))
+      }
+    }
     menu({
       at,
       items: [
@@ -711,11 +765,12 @@ export function PhoneDrawer({
           () => void change(() => api.pref('pin-' + t.id, t.pinned ? '0' : '1')),
         ),
         option(tr("重命名","Rename"), Pencil, () => renameChat(t)),
+        ...(!t.bot && !t.archived ? [option(tr('复制对话链接','Copy chat link'), Link2, copyLink)] : []),
         option(tr('移动到…','Move to…'), FolderInput, () => move(at, ids)),
         option(tr("导出","Export"), Download, () => exportFile(ids)),
         option(tr("多选","Select"), ListChecks, () => {
           close()
-          pick(ids)
+          pick({ ids })
         }),
         option(t.archived ? tr("取消归档","Unarchive") : tr("归档","Archive"), t.archived ? ArchiveRestore : Archive, () =>
           op('archive', { ids, value: !t.archived }),
@@ -728,18 +783,22 @@ export function PhoneDrawer({
   const addThread = (t: Thread, child = false) =>
     entries.push({
       key: 't' + t.id,
+      chatId: t.id,
       type: 'item',
       label: threadTitle(t, state, deletedBot),
       active: t.id === state.id,
       child,
       pin: t.pinned,
       draft: t.id !== state.id && drafts.some(d => d.scope.id === t.id),
-      checked: multiple?.includes(t.id),
+      checked: checked?.has(t.id),
       menu: multiple ? undefined : (at) => threadMenu(at, t),
-      run: () =>
-        multiple
-          ? pick(multiple.includes(t.id) ? multiple.filter((i) => i !== t.id) : [...multiple, t.id])
-          : select(t.id),
+      run: () => {
+        if (!multiple) return select(t.id)
+        if (!gesture.dragging) pick({
+          ids: checked?.has(t.id) ? multiple.filter(i => i !== t.id) : [...multiple, t.id],
+          previous: multiple,
+        })
+      },
     })
   const expandedGroups = new Map<string, boolean>()
   function preview<T extends { id: string }>(
@@ -747,7 +806,8 @@ export function PhoneDrawer({
   ) {
     const token = 'more:' + key
     const expanded = !!shown.get(token)
-    const { rows, more } = folderPreview(threads, term || !!multiple, expanded, selected)
+    // Keep the rows above the pressed chat in place for the entire stroke.
+    const { rows, more } = folderPreview(threads, term, expanded, selected)
     for (const t of rows) add(t)
     if (more) entries.push({
       key: token, type: 'more', expanded,
@@ -863,14 +923,32 @@ export function PhoneDrawer({
     })
   }
   for (const t of flat) addThread(t)
-  const visible = entries
-    .filter((e) => e.type === 'item' && e.checked !== undefined)
-    .map((e) => e.key.slice(1))
+  const visible = entries.flatMap(e => e.type === 'item' && e.chatId ? [e.chatId] : [])
+  const gesture = useBatchDrag<Entry>(shelf, visible, batch, pick, () => feedback('select'))
+  const liveTargets = useRef(new Set<string>())
+  useLayoutEffect(() => { liveTargets.current = new Set(visible.filter(id => checked?.has(id))) })
+  useLayoutEffect(() => () => liveTargets.current.clear(), [])
+  const all = !!visible.length && visible.every(id => checked?.has(id))
+  const selectLabel = all ? tr('取消全选','Deselect all')
+    : kind ? tr('全选列表','Select all listed')
+    : term ? tr('全选结果','All results')
+    : inArchive ? tr('全选归档','All archived') : tr('全选列表','Select all')
+  const actionsDisabled = !multiple?.length || gesture.dragging
+  // Removing the focused search field during the first hold closes the IME
+  // and moves the list mid-gesture. Swap footer actions only after release.
+  const deferActions = !!multiple && typing && gesture.dragging
   const actionAnchor = { top: size.height - 60, bottom: size.height, right: size.width - 8 }
   const flyout=usePopupTransition(popup,reduceMotion)
   const overlay = !!popup
-  const shortcuts = !term && !compact && !multiple && (
+  // Keep both the shortcuts and tabs mounted. A change in viewport height
+  // here would move the row being held and cancel the initial selection.
+  const inactive = multiple ? {
+    pointerEvents: 'none' as const, accessibilityElementsHidden: true,
+    importantForAccessibility: 'no-hide-descendants' as const,
+  } : undefined
+  const shortcuts = !term && !compact && (
       <View
+        {...inactive}
         style={[
           row,
           {
@@ -879,6 +957,7 @@ export function PhoneDrawer({
             marginHorizontal: shallow ? 1 : 13,
             padding: 4,
             marginBottom: 8,
+            opacity: multiple ? 0.54 : 1,
           },
         ]}
       >
@@ -912,32 +991,43 @@ export function PhoneDrawer({
     )
 
   return (
-    <View style={{ flex: 1 }} ref={box} collapsable={false} onLayout={(e) => resize(e.nativeEvent.layout)}>
+    <View style={{ flex: 1 }} ref={box} collapsable={false} onLayout={(e) => resize(e.nativeEvent.layout)}
+      onTouchStart={gesture.touchStart}
+      onAccessibilityEscape={multiple ? intercept : undefined}>
       <View style={{ flex: 1 }} accessibilityElementsHidden={overlay} importantForAccessibility={overlay ? 'no-hide-descendants' : 'auto'}>
-        {(!compact || multiple) && <View style={[row, { paddingHorizontal: 16, gap: 10, marginBottom: multiple ? 4 : 10 }]}>
+        {(!compact || (multiple && !deferActions)) && <View style={[row, { height: 44, paddingHorizontal: multiple ? 10 : 16, gap: multiple ? 5 : 10, marginBottom: 10 }]}>
           {multiple ? (
             <>
-              <Icon icon={X} label={tr("退出多选","Exit selection")} onPress={() => pick(undefined)} />
-              <Text style={{ flex: 1, fontSize: 17, fontWeight: '600', color: c.text }}>
+              <Icon icon={X} label={tr("退出多选","Exit selection")} onPress={intercept} />
+              <Text style={{ flex: 1, fontSize: 16, fontWeight: '600', color: c.text }}
+                accessibilityLiveRegion={gesture.dragging ? 'none' : 'polite'}
+                numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.74}>
                 {tr("已选","Selected")} {multiple.length}
               </Text>
-              <Pressable onPress={() => pick(visible.every((id) => multiple.includes(id)) ? [] : visible)}>
-                <Text style={{ fontSize: 15, color: c.blue }}>
-                  {visible.length && visible.every((id) => multiple.includes(id)) ? tr("取消全选","Deselect all") : tr("全选","Select all")}
+              <Icon icon={Undo2} label={tr('撤销上次选择','Undo last selection')}
+                disabled={gesture.dragging || !batch?.previous}
+                onPress={() => { if (batch?.previous) pick({ ids: batch.previous }) }} />
+              <Pressable accessibilityRole="button" accessibilityLabel={selectLabel + ' · ' + visible.length}
+                disabled={!visible.length || gesture.dragging}
+                style={{ minHeight: 44, justifyContent: 'center', maxWidth: '41%', opacity: visible.length ? 1 : 0.45 }}
+                onPress={() => pick({ ids: all ? [] : visible, previous: multiple })}>
+                <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={{ fontSize: 14, color: c.blue }}>
+                  {selectLabel} ({visible.length})
                 </Text>
               </Pressable>
             </>
           ) : (
             <>
               <Logo size={30} />
-              <Text style={{ fontSize: 21, fontWeight: '700', color: c.text, flex: 1 }}>Kivio</Text>
+              <Text numberOfLines={1} adjustsFontSizeToFit style={{ fontSize: 21, fontWeight: '700', color: c.text, flex: 1 }}>Kivio</Text>
               <Icon icon={SquarePen} label={tr("新建对话","New chat")} fill={c.paper} onPress={() => select()} />
             </>
           )}
         </View>}
         {!shallow && shortcuts}
-        {(!compact || size.height >= 182) && !multiple && (
-          inArchive ? (
+        {(!compact || size.height >= 182) && (
+          <View {...inactive}>
+          {inArchive ? (
             <View style={[row, { paddingHorizontal: 10, gap: 6, minHeight: 46 }]}>
               <Icon icon={ArrowLeft} width={44} label={tr('返回最近', 'Back to recent')} onPress={() => archive(false)} />
               <Text accessibilityRole="header" numberOfLines={1} style={{ fontSize: 16, color: c.text, fontWeight: '600', flexShrink: 1 }}>
@@ -964,32 +1054,36 @@ export function PhoneDrawer({
                   width={40} size={18} color={c.sub} onPress={() => archive(true)} />
               )}
             </DirectoryTabs>
-          )
+          )}
+          </View>
         )}
-        <FlatList
-          key={shelf}
-          data={entries}
-          style={{ flex: 1 }}
-          contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 18 }}
-          keyboardShouldPersistTaps="handled"
-          keyExtractor={(e) => e.key}
-          initialNumToRender={16}
-          windowSize={5}
-          showsVerticalScrollIndicator={false}
-          renderItem={({ item }) => <DrawerRow entry={item} locate={locate} />}
-          ListEmptyComponent={
-            <Text style={{ color: c.sub, textAlign: 'center', fontSize: 14, padding: 18 }}>
-              {term ? tr('没有匹配结果','No matches')
-                : inArchive ? tr('暂无归档','No archived chats')
-                : kind === 'project' ? tr('暂无项目', 'No projects yet')
-                : kind === 'set' ? tr('暂无集', 'No sets yet')
-                : tr('暂无对话','No chats yet')}
-            </Text>
-          }
-          ListHeaderComponent={shallow && shortcuts ? shortcuts : undefined}
-        />
-        <View style={[row, { gap: 7, paddingTop: 8, paddingHorizontal: 13 }]}>
-          {multiple ? (
+        <View style={{ flex: 1 }} {...gesture.area}>
+          <FlatList
+            {...gesture.list}
+            key={shelf}
+            data={entries}
+            style={{ flex: 1 }}
+            contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 18 }}
+            keyboardShouldPersistTaps="handled"
+            keyExtractor={(e) => e.key}
+            initialNumToRender={16}
+            windowSize={5}
+            showsVerticalScrollIndicator={false}
+            renderItem={({ item }) => <DrawerRow entry={item} locate={locate} hold={gesture.begin} />}
+            ListEmptyComponent={
+              <Text style={{ color: c.sub, textAlign: 'center', fontSize: 14, padding: 18 }}>
+                {term ? tr('没有匹配结果','No matches')
+                  : inArchive ? tr('暂无归档','No archived chats')
+                  : kind === 'project' ? tr('暂无项目', 'No projects yet')
+                  : kind === 'set' ? tr('暂无集', 'No sets yet')
+                  : tr('暂无对话','No chats yet')}
+              </Text>
+            }
+            ListHeaderComponent={shallow && shortcuts ? shortcuts : undefined}
+          />
+        </View>
+        <View pointerEvents={deferActions ? 'none' : 'auto'} style={[row, { gap: 7, paddingTop: 8, paddingHorizontal: 13 }]}>
+          {multiple && !deferActions ? (
             <>
               {(
                 [
@@ -1005,19 +1099,21 @@ export function PhoneDrawer({
               ).map(([Glyph, label, run]) => (
                 <Pressable
                   key={label}
-                  disabled={!multiple.length}
+                  disabled={actionsDisabled}
+                  accessibilityState={{ disabled: actionsDisabled }}
                   accessibilityRole="button"
                   onPress={run}
                   style={{
                     flex: 1,
                     alignItems: 'center',
-                    paddingVertical: 6,
-                    gap: 4,
-                    opacity: multiple.length ? 1 : 0.42,
+                    height: 44,
+                    justifyContent: 'center',
+                    gap: 2,
+                    opacity: actionsDisabled ? 0.42 : 1,
                   }}
                 >
                   <Glyph size={20} color={Glyph === Trash2 ? c.danger : c.text} />
-                  <Text style={{ fontSize: 13, color: Glyph === Trash2 ? c.danger : c.text }}>{label}</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit style={{ maxHeight: 20, fontSize: 13, color: Glyph === Trash2 ? c.danger : c.text }}>{label}</Text>
                 </Pressable>
               ))}
             </>

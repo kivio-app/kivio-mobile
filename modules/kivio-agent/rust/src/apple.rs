@@ -266,11 +266,15 @@ async fn models(url: reqwest::Url, key: &str) -> Result<Value, &'static str> {
 }
 
 async fn execute(req: Request, stop: &Notify) -> Result<Value, &'static str> {
+    // This host accepts Chat Completions configurations and derives /models and
+    // /decisions URLs from them. Never send a subscription token on these routes.
+    if req.provider.as_ref().is_some_and(|p| p.chatgpt) {
+        return Err("address");
+    }
     if req.operation == "skills" && req.system.is_empty() {
         if let Some(p) = &req.provider {
             endpoint(&p.endpoint)?;
             if !valid_id(&p.model)
-                || choices::dedicated(&p.model)
                 || p.key.is_empty()
                 || p.key.len() > 8192
                 || !p.key.bytes().all(|b| b.is_ascii_graphic())
@@ -299,16 +303,17 @@ async fn execute(req: Request, stop: &Notify) -> Result<Value, &'static str> {
                 }
             }=>list,
         },
+        // Only an explicit native choice request uses the bounded
+        // classifier. The same model can serve any text generation role.
         "choice"
             if valid_id(&provider.model)
-                && choices::dedicated(&provider.model)
+                && choices::supports_choice(&provider.model)
                 && !req.input.trim().is_empty()
                 && req.input.len() <= 65536
                 && req.system.len() <= 8192 =>
         {
             choices::classify(url, &provider, &req.input, &req.system, stop).await
         }
-        _ if choices::dedicated(&provider.model) => Err("invalid"),
         "brief" if valid_id(&provider.model) && req.system.is_empty() => {
             super::brief::suggest(provider, &req.input, stop).await
         }
@@ -398,6 +403,108 @@ pub unsafe extern "C" fn kivio_apple_free(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn luna_text_and_light_requests_keep_the_selected_provider_and_no_prior_context() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            server.local_addr().unwrap()
+        );
+        let native = std::thread::spawn(move || {
+            for starter in [false, true] {
+                let (mut socket, _) = server.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /v1/chat/completions HTTP/"));
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        len = length.trim().parse::<usize>().unwrap();
+                    }
+                }
+                assert!((1..16384).contains(&len));
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["model"], "gpt-6-luna");
+                assert!(body.get("questions").is_none());
+                assert!(body.get("tools").is_none() || body["tools"] == json!([]));
+                assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    body["messages"].to_string().contains("this turn only"),
+                    !starter
+                );
+                let text = if starter {
+                    json!({"actions":["Compare the risks.", "Draft a reply.", "Summarize the notes."]}).to_string()
+                } else {
+                    "plain text".to_owned()
+                };
+                let reply = json!({"choices":[{"index":0,"finish_reason":"stop",
+                    "message":{"role":"assistant","content":text}}]})
+                .to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let request = |operation: &str, input: &str, system: &str| Request {
+            operation: operation.into(),
+            input: input.into(),
+            system: system.into(),
+            provider: Some(Provider {
+                endpoint: endpoint.clone(),
+                model: "gpt-6-luna".into(),
+                key: "local-fixture".into(),
+                effort: None,
+                nested_effort: false,
+                chatgpt: false,
+            }),
+        };
+        let stop = Notify::new();
+        let text = request("text", "this turn only", "Answer briefly");
+        assert_eq!(execute(text, &stop).await.unwrap()["content"], "plain text");
+        let small = request("starters", r#"{"lang":"en","topics":["read"]}"#, "");
+        assert_eq!(
+            execute(small, &stop).await.unwrap()["actions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        native.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_classifier_requests_never_fall_through_to_text() {
+        for (model, system) in [
+            ("gpt-6-luna", "Answer the current request"),
+            (
+                "gpt-6-luna",
+                r#"[{"value":"plan","description":"a","history":"private"}]"#,
+            ),
+            (
+                "gpt-6-luna-other",
+                r#"[{"value":"plan","description":"other"},{"value":"project","description":"work"}]"#,
+            ),
+        ] {
+            let raw = json!({
+                "operation":"choice", "input":"request", "system":system,
+                "provider":{"model":model, "key":"local-fixture", "endpoint":"http://127.0.0.1:1/v1/chat/completions"}
+            });
+            let result = execute(serde_json::from_value(raw).unwrap(), &Notify::new()).await;
+            assert_eq!(result, Err("invalid"));
+        }
+    }
+
     #[test]
     fn catalogue_and_decision_errors_use_the_same_safe_codes() {
         for endpoint in ["model", "catalog"] {

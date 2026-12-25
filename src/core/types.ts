@@ -573,12 +573,14 @@ export interface Mobile {
     skillId?: string,
     onUploaded?: (count: number) => void,
     clientMessageId?: string,
+    /** Online only. Check the originating turn before dispatch, then report a matched user-message receipt. */
+    handoff?: { beforeWrite(): void; received(success: boolean): void },
   ): Promise<void>
   builtinAgents?(key: string): Agent[]
   agents(key: string, projectId?: string): Promise<Agent[]>
   createWorkspace(key: string, kind: 'project' | 'set', name: string): Promise<{ id: string }>
-  create(key: string, input: Create): Promise<string>
-  botChat(key: string, botId: string, newTopicTitle?: string): Promise<string>
+  create(key: string, input: Create, beforeWrite?: () => void): Promise<string>
+  botChat(key: string, botId: string, newTopicTitle?: string, beforeWrite?: () => void): Promise<string>
   answer(key: string, request: Pending, answers: Answers | boolean): Promise<void>
   stopRun(key: string, id: string, runId: string): Promise<boolean>
   cancelDelegation(key: string, conversationId: string, currentTaskId: string): Promise<void>

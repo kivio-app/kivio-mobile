@@ -312,7 +312,13 @@ internal object PublicWeb {
 
   // Count an actual read separately from its relevance. A valid public
   // document about something else cannot substantiate a release.
-  fun post(raw:String,link:String,query:String,read:()->Unit):Post? {
+  fun post(raw:String,link:String,query:String,read:()->Unit):Post? =
+    parsePost(raw,link,query,read)
+
+  // For a model-selected source the host verifies the original post and
+  // author. The research model judges its relevance across languages.
+  fun originalPost(raw:String,link:String):Post?=parsePost(raw,link,null){}
+  private fun parsePost(raw:String,link:String,query:String?,read:()->Unit):Post? {
     val response=JSONObject(raw)
     if(!link.equals(postLink(response.optString("url")),true))return null
     val handle=link.substringAfter("https://x.com/").substringBefore("/")
@@ -334,7 +340,7 @@ internal object PublicWeb {
     val published=try{LocalDate.parse(date,stampFormat)}catch(_:DateTimeParseException){null}
     if(published!=null && published.isAfter(LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1)))return null
     read()
-    if(!Topic(query).matches(prose,handle,author))return null
+    if(query!=null && !Topic(query).matches(prose,handle,author))return null
     val text=listOf(author,"@$handle",published?.toString()?:date,body).filter{it.isNotBlank()}.joinToString(" · ")
     return Post(text,published,body)
   }

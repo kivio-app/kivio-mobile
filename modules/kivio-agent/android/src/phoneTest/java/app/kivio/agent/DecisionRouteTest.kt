@@ -43,4 +43,59 @@ class DecisionRouteTest {
     assertNull(DecisionRoute.decode(mixed,options))
     assertNull(DecisionRoute.decode(answer().put("answers",JSONArray().put(1).put(2)),options))
   }
+
+  @Test fun lunaUsesOrdinaryTextExceptWhenTheDecisionsRoleIsExplicit(){
+    val p=JSONObject().put("id","a").put("model","gpt-6-luna").put("key","fixture")
+      .put("endpoint","https://service.example/v1"+completionPath).put("effort","high")
+    assertTrue(DecisionRoute.supported(p,"a"))
+    assertFalse(DecisionRoute.supported(p,""))
+    assertFalse(DecisionRoute.supported(p,"b"))
+    val request=JSONObject().put("provider",p).put("prompt","draw")
+    val outgoing=JSONObject(DecisionRoute.chatRequest(request.toString())).getJSONObject("provider")
+    assertEquals("none",outgoing.getString("effort"))
+    assertEquals("high",p.getString("effort"))
+    request.put("text_only",true)
+    assertEquals(request.toString(),DecisionRoute.chatRequest(request.toString()))
+    request.remove("text_only")
+    p.put("endpoint","https://api.openai.com/v1"+completionPath)
+    assertEquals(request.toString(),DecisionRoute.chatRequest(request.toString()))
+    p.put("chatgptAccount","A")
+    assertFalse(DecisionRoute.supported(p,"a"))
+    assertTrue(ModelUse.canChat("gpt-6-luna"))
+  }
+
+  @Test fun intentHintsNeverLaunchOrApproveActions(){
+    val hints=mutableListOf<String>()
+    assertNull(DecisionRoute.decode(answer("image_request"),options){hints+=it})
+    assertTrue(hints.isEmpty())
+    val enabled=DecisionRoute.choices(JSONObject(),true)
+    for(choice in listOf("app_read","public_read","image_request"))
+      assertNull(DecisionRoute.decode(answer(choice),enabled){hints+=it})
+    assertEquals(listOf("app_read","public_read","image_request"),hints)
+  }
+
+  @Test fun transportAndEffortDependOnTheActualRequest(){
+    val p=JSONObject().put("model","gpt-6-luna").put("effort","high").put("nested_effort",true)
+    val input=JSONObject().put("provider",p)
+    fun outgoing()=JSONObject(DecisionRoute.chatRequest(input.toString())).getJSONObject("provider")
+    p.put("endpoint","https://API.OPENAI.COM:443/v1"+completionPath)
+    assertEquals("high",outgoing().getString("effort"))
+    for(model in listOf("vendor/gpt-6-luna","GPT-6-LUNA","openai/gpt-6-luna:latest")){
+      p.put("model",model)
+      assertEquals("none",outgoing().getString("effort"))
+      assertFalse(outgoing().getBoolean("nested_effort"))
+    }
+    p.put("model","gpt-6-luna").put("endpoint","https://api.openai.com:444/v1"+completionPath)
+    assertEquals("none",outgoing().getString("effort"))
+    input.put("recalled",JSONArray().put("a note"))
+    assertEquals("high",outgoing().getString("effort"))
+    input.remove("recalled")
+    p.put("chatgpt",true)
+    assertEquals("high",outgoing().getString("effort"))
+    p.remove("chatgpt")
+    p.put("model","other")
+    input.put("prompt","gpt-6-luna")
+    assertEquals("high",outgoing().getString("effort"))
+    assertTrue(p.getBoolean("nested_effort"))
+  }
 }

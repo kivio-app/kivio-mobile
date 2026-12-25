@@ -2,6 +2,7 @@ export type AgentBrand =
   | 'kivio-agent'
   | 'kivio-chat'
   | 'antigravity'
+  | 'hermes'
   | 'claude'
   | 'codex'
   | 'gemini'
@@ -43,6 +44,7 @@ export function detectAgentBrand(id?: string, name?: string): AgentBrand {
   if (key === 'builtin' || label === 'kivio agent') return 'kivio-agent'
   if (key === 'chat' || label === 'kivio chat') return 'kivio-chat'
   if (key === 'antigravity' || key.includes('antigravity') || label.includes('antigravity')) return 'antigravity'
+  if (key.includes('hermes') || label.includes('hermes')) return 'hermes'
   if (key === 'claude' || key.includes('claude') || label.includes('claude')) return 'claude'
   if (key === 'codex' || key.includes('codex') || label.includes('codex')) return 'codex'
   if (key === 'gemini' || key.includes('gemini') || label.includes('gemini')) return 'gemini'
@@ -50,7 +52,7 @@ export function detectAgentBrand(id?: string, name?: string): AgentBrand {
   if (key === 'kimi' || key.includes('kimi') || label.includes('kimi')) return 'kimi'
   if (key === 'grok' || key.includes('grok') || label.includes('grok')) return 'grok'
   if (key === 'pi' || label === 'pi') return 'pi'
-  if (key === 'dsh' || key.includes('dsh')) return 'dsh'
+  if (/(?:^|[^a-z0-9])(?:dsh|deepseek[ _-]+harness)(?![a-z0-9])/.test(key + ' ' + label)) return 'dsh'
   return 'generic'
 }
 

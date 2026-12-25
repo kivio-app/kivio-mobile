@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.view.*
 import android.widget.*
 import android.view.animation.PathInterpolator
@@ -24,6 +25,7 @@ internal class MiniStage(
   private val animated get()=ValueAnimator.areAnimatorsEnabled()
   private var retired=false
   private val image=ui.icon(null)
+  private val feedback=PreviewFeedback(ui,task.spec)
   private val mark=DisplayMark(context)
   private val indicator=View(context)
   private var floating:(()->Boolean)?=null
@@ -94,6 +96,7 @@ internal class MiniStage(
     stage.addView(mark,LayoutParams(ui.px(58),ui.px(58),Gravity.CENTER))
     image.scaleType=ImageView.ScaleType.FIT_CENTER
     stage.addView(image,LayoutParams(-1,-1))
+    stage.addView(feedback,LayoutParams(-1,-1))
     addView(stage,LayoutParams(-1,-1,Gravity.CENTER))
     // Keep the state mark outside the app's content, including during resize.
     indicator.importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -263,6 +266,20 @@ internal class MiniStage(
       true
     }
   }
+  private fun refreshFeedback(){
+    if(!live || visibility!=VISIBLE || !visibleHost() || task.protectedPage || task.needsAccess ||
+       task.choosingContact || task.messaging || task.handoff)return feedback.clear()
+    val loading=if(!shownImage && !task.isPaused)task.displayPhase else null
+    feedback.refresh(task.visibleHint(),shownImage,loading)
+  }
+  fun agentFocus(bounds:Rect?){
+    refreshFeedback()
+    feedback.focus(bounds)
+  }
+  fun agentGesture(bounds:Rect?,kind:String){
+    refreshFeedback()
+    feedback.dispatched(bounds,kind)
+  }
   fun status()=with(ui){
     if(!live)return@with close(true)
     val hidden=task.protectedPage || task.needsAccess || task.choosingContact || !visibleHost() ||
@@ -271,6 +288,7 @@ internal class MiniStage(
     val wasHidden=visibility!=VISIBLE
     visibility=if(hidden)GONE else VISIBLE
     if(!hidden && wasHidden)task.refreshMini(this@MiniStage)
+    refreshFeedback()
     stage.contentDescription=if(hidden)"" else listOf(task.submitted,
       t("打开副屏，长按收起小窗","Open display, hold to hide preview")).filter{it.isNotBlank()}.joinToString(" · ")
     val tint=when{
@@ -291,6 +309,7 @@ internal class MiniStage(
       image.setImageDrawable(null)
       shownImage=false
       mark.visibility=VISIBLE
+      refreshFeedback()
       return
     }
     image.setImageBitmap(bitmap)
@@ -303,6 +322,7 @@ internal class MiniStage(
       }else{image.alpha=1f;image.scaleX=1f;image.scaleY=1f}
       shownImage=true
     }
+    refreshFeedback()
   }
   override fun same(id:String)=live && id==key
   override fun close(animated:Boolean){
@@ -312,6 +332,7 @@ internal class MiniStage(
     task.releaseMini(this)
     host.removeOnLayoutChangeListener(layoutChange)
     image.setImageDrawable(null)
+    feedback.clear()
     animate().cancel()
     if(animated && this.animated && isShown)
       animate().scaleX(.86f).scaleY(.86f).alpha(0f).setDuration(152).withEndAction{host.removeView(this)}.start()

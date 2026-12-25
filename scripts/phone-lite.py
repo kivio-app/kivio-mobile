@@ -15,6 +15,8 @@ parser.add_argument("unsigned", type=pathlib.Path)
 parser.add_argument("out", type=pathlib.Path)
 parser.add_argument("--abi", choices=["arm64-v8a", "x86_64"], required=True)
 parser.add_argument("--linux-pack", type=pathlib.Path)
+parser.add_argument("--mmap-bundle", action="store_true",
+                    help="Keep the Hermes bundle uncompressed for direct memory mapping")
 parser.add_argument("--cache", type=pathlib.Path, default=pathlib.Path(".build/offline"))
 args = parser.parse_args()
 disk_gz = pathlib.Path(__file__).resolve().parents[1] / "modules/kivio-agent/android/build-linux/assets/kivio-linux/alpine.gz"
@@ -51,10 +53,18 @@ with zipfile.ZipFile(args.unsigned) as src:
                 continue
             if name.startswith("lib/") and member not in libs:
                 continue
-            # Keep resources.arsc uncompressed. zipalign is applied afterwards.
+            # React Native supports a deflated Hermes bundle. Keep the
+            # original storage of resources.arsc and mmap-only ML assets.
+            # Recompression happens before zipalign and APK signing.
             info = zipfile.ZipInfo(name, member.date_time)
             info.compress_type = member.compress_type
             info.external_attr = member.external_attr
+            if name == "assets/index.android.bundle":
+                info.compress_type = zipfile.ZIP_STORED if args.mmap_bundle else zipfile.ZIP_DEFLATED
+            if (info.compress_type == zipfile.ZIP_DEFLATED and member.file_size <= 32 * 1024 * 1024
+                    and name.endswith((".bundle", ".dex", ".so"))):
+                dest.writestr(info, src.read(member), compresslevel=9)
+                continue
             with src.open(member) as f, dest.open(info, "w") as out:
                 shutil.copyfileobj(f, out, 1024 * 256)
 print(args.abi, args.out.stat().st_size)

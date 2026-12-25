@@ -223,8 +223,16 @@ function read(source: string, offset = 0, streaming = false) {
             start = at
           }
         } else if (lead <= 3 && (c0 === 45 || c0 === 42 || c0 === 95) && HR_RE.test(line)) {
-          flush(at)
-          blocks.push({ start: at, kind: 'hr', body: '' })
+          // Without outer pipes, the first cell of a table separator looks
+          // like a rule until its first pipe arrives. Keep the header in scope.
+          const pending = c0 === 45 && nl === -1 && start >= 0 &&
+            source.slice(source.lastIndexOf('\n', at - 2) + 1, at).includes('|') ? start : -1
+          if (!streaming || pending < 0) {
+            flush(at)
+            const rule: Block = { start: at, kind: 'hr', body: '' }
+            if (pending >= 0) tableStart.set(rule, pending)
+            blocks.push(rule)
+          }
         } else if (lead <= 3 && c0 === 35 && HEADING_LINE_RE.test(line)) {
           flush(at)
           start = at

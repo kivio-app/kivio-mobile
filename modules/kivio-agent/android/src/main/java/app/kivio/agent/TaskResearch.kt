@@ -28,22 +28,33 @@ internal class TaskResearch(
   interface RelatedReads {
     fun releases(query:PublicLookup.Query,source:PublicHit):PublicPage?
   }
+  /** Discovery and follow-up reads must share one cancellable lookup and
+   * its network permits. Early callbacks are serialized by the collector. */
+  interface EarlySearch:Engine {
+    fun discover(queries:List<PublicLookup.Query>,early:(Int,PublicPage)->Unit):List<PublicPage>
+  }
 
   /** Never reuse the decision slot. Each model call owns a separate
    * short-lived SDK session and a cancellation handle, even on a retry. */
-  class Online @JvmOverloads constructor(val route:SearchRoute=SearchRoute.global(),private val provider:()->JSONObject?):Engine,RelatedReads{
+  class Online @JvmOverloads constructor(val route:SearchRoute=SearchRoute.global(),
+      private val progress:(Int,Int)->Unit={_,_->},private val provider:()->JSONObject?):EarlySearch,RelatedReads{
+    // A host may replan an unfinished public objective. Reuse the same
+    // action/URL claims even though the prior HTTP client was closed.
+    var actionBudget:ModelResearch.Budget?=null
     private val handles=mutableSetOf<Long>()
     @Volatile private var cancelled=false
     private fun active(){if(cancelled || provider()==null)throw CancellationException()}
     private val client=PublicLookup(route=route,checkLive=::active)
     val meter=ReplyMeter()
     override fun performance()=meter.values("research")
-    override fun search(queries:List<PublicLookup.Query>)=client.discover(queries)
+    override fun search(queries:List<PublicLookup.Query>)=AgentTiming.SEARCH.measure{client.discover(queries)}
+    override fun discover(queries:List<PublicLookup.Query>,early:(Int,PublicPage)->Unit)=
+      AgentTiming.SEARCH.measure{client.discover(queries,progress,early)}
     override fun releases(query:PublicLookup.Query,source:PublicHit)=client.releases(query,source)
     override fun review(input:String)=interpret(input,ResearchReview.RULE)
-    override fun planResearch(input:String)=interpret(input,ModelResearch.RULE)
-    override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>)=client.readResults(query,hits)
-    override fun extract(query:PublicLookup.Query,url:String)=client.extract(query,url)
+    override fun planResearch(input:String)=interpret(input,ModelResearch.ruleFor(JSONObject(input)))
+    override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>)=AgentTiming.SEARCH_READ.measure{client.readResults(query,hits)}
+    override fun extract(query:PublicLookup.Query,url:String)=AgentTiming.SEARCH_EXTRACT.measure{client.extract(query,url)}
     fun interpret(input:String,rule:String):String{
       if(input.isBlank() || !NativeAgent.available || cancelled)return ""
       val profile=provider()?:return ""
@@ -55,7 +66,7 @@ internal class TaskResearch(
       }
       return try{
         active()
-        val reply=JSONObject(NativeAgent.research(id,args))
+        val reply=JSONObject(PhoneInference.research(id,args))
         active()
         meter.add(reply.optJSONObject("performance"))
         PlanWire.answer(reply)
@@ -73,7 +84,7 @@ internal class TaskResearch(
   }
 
   init {require(queries.isNotEmpty() && queries.all{PublicLookup.valid(it.source,it.text)})}
-  private val budget=ModelResearch.Budget(queries)
+  private val budget=(engine as? Online)?.actionBudget?:ModelResearch.Budget(queries)
   private val refined=mutableSetOf<Int>()
   private var selectedNewBody=false
   val searchRecovered get()=!pending && !stopped && current.verified && selectedNewBody
@@ -270,7 +281,7 @@ internal class TaskResearch(
   private fun incomplete(page:PublicPage)=if(page.verified && page.source=="网页" && !page.selectedByModel)
     page.copy(unavailable=PublicLookup.Failure.DOCUMENT_UNVERIFIED.description) else page
   private fun scoped(original:PublicLookup.Query,term:PublicLookup.Query,page:PublicPage):PublicPage {
-    if(original.objective!=null)return page
+    if(original.objective!=null)return original.scoped(page)
     val verified=checked(page)
     if(!verified.verified || catalog(original,term,verified)==null)return verified
     val records=verified.hits.filter{ReleaseCatalog.version(it)!=null}
@@ -295,17 +306,13 @@ internal class TaskResearch(
       dispatch{finish("网页核对超时")}
     }
     work.launch {
-      val pages=prefetched?:try{engine.search(queries)}
-        catch(_:CancellationException){
-          if(isActive)dispatch{if(webPending)this@TaskResearch.cancel()}
-          return@launch
-        }catch(_:Exception){emptyList()}
-      if(!isActive)return@launch
-      for((i,q) in queries.withIndex()){
-        val raw=pages.getOrNull(i)?.takeIf{it.term==q.text && it.source==q.source}
+      fun submit(i:Int,page:PublicPage?){
+        if(!isActive || !webPending)return
+        val q=queries[i]
+        val raw=page?.takeIf{it.term==q.text && it.source==q.source}
           ?:PublicPage(q.source,q.text,unavailable=PublicLookup.Failure.NO_RESPONSE.description)
         val initial=scoped(q,q,raw)
-        if(raw===pages.getOrNull(i))attempted(i,q.text)
+        if(raw===page)attempted(i,q.text)
         val pendingPage=if(q.objective!=null)incomplete(initial) else initial
         dispatch{
           if(webPending){
@@ -333,6 +340,28 @@ internal class TaskResearch(
           }
         }
       }
+      // Submit each objective only once. Child reviews run on the task's
+      // IO scope, never inside PublicLookup's discovery timeout or permit.
+      val startedEarly=if(prefetched==null && engine is EarlySearch && canReviewEarly(queries))
+        BooleanArray(queries.size) else null
+      val pages=prefetched?:try{
+        if(startedEarly!=null && engine is EarlySearch)engine.discover(queries){i,page->
+          val q=queries.getOrNull(i)
+          if(q!=null && !startedEarly[i] && q.source==page.source && q.text==page.term){
+            startedEarly[i]=true
+            submit(i,page)
+          }
+        }else engine.search(queries)
+      }catch(e:Exception){
+        // PublicLookup reports ordinary search failures as pages. A guard
+        // failure during the batch cannot become a fresh model request.
+        if(e is CancellationException || startedEarly!=null){
+          if(isActive)dispatch{if(webPending)this@TaskResearch.cancel()}
+          return@launch
+        }
+        emptyList()
+      }
+      for(i in queries.indices)if(startedEarly?.get(i)!=true)submit(i,pages.getOrNull(i))
     }
   }
 
@@ -359,23 +388,47 @@ internal class TaskResearch(
       // the planner in the web task's scope. A late answer cannot execute
       // an action, and no second planner is started while it is outstanding.
       var outstanding:Deferred<String>?=null
-      fun plan(input:String,canRecover:Boolean,selectionOnly:Boolean):String{
+      fun plan(input:String,phase:ModelResearch.ReviewPhase):String{
         fun left()=budgetMs-(System.nanoTime()-startedNanos)/1_000_000L
         val prior=outstanding
-        if(prior!=null && !prior.isCompleted){
-          if(!selectionOnly)throw PlanFailure("timeout")
-          // The previous answer refers to earlier evidence. Wait briefly
-          // for its session to finish, never reuse its choice of IDs.
-          runBlocking{withTimeoutOrNull(minOf(4_000L,left()/3)){prior.join()}}
-          if(!prior.isCompleted)throw PlanFailure("timeout")
+        if(prior!=null){
+          if(!prior.isCompleted && phase!=ModelResearch.ReviewPhase.SELECT_ONLY &&
+              phase!=ModelResearch.ReviewPhase.RECOVER_SELECTION)throw PlanFailure("timeout")
+          // A late answer is bound to an old packet. Discard its IDs but
+          // propagate cancellation and permanent errors before a fresh call.
+          // The native 18 s session may outlive the 12 s wait for a body.
+          val finished=try{
+            runBlocking{withTimeoutOrNull(minOf(6_500L,left()/2)){prior.await();true}}==true
+          }catch(e:Exception){
+            if(ModelResearch.failureKind(e) !in ModelResearch.retryable)throw e
+            true
+          }
+          if(!finished)throw PlanFailure("timeout")
+          outstanding=null
         }
         if(!webPending || stopped)throw CancellationException()
-        if(!canRecover && !selectionOnly)return engine.planResearch(input)
-        val wait=minOf(8_000L,if(selectionOnly)left()-20L else left()/2)
+        val remaining=left()
+        if(remaining<=0L)throw PlanFailure("timeout")
+        val wait=when(phase){
+          ModelResearch.ReviewPhase.OPEN->return engine.planResearch(input)
+          ModelResearch.ReviewPhase.BEFORE_READ->minOf(8_000L,remaining/2)
+          ModelResearch.ReviewPhase.RECOVER_SELECTION->minOf(8_000L,remaining-20L)
+          // Never discard a decision still bound to this exact packet
+          // just to wait for the same job before sending another packet.
+          ModelResearch.ReviewPhase.WITH_BODY,
+          ModelResearch.ReviewPhase.SELECT_ONLY->minOf(12_000L,remaining-20L)
+        }
         if(wait<=0L)throw PlanFailure("timeout")
-        val answer=work.async{engine.planResearch(input)}
-        outstanding=answer
-        return runBlocking{withTimeoutOrNull(wait){answer.await()}}?:throw PlanFailure("timeout")
+        val answer=work.async{
+          if(!webPending || stopped)throw CancellationException()
+          if(left()<=0L)throw PlanFailure("timeout")
+          if(phase==ModelResearch.ReviewPhase.RECOVER_SELECTION)AgentTiming.RETRY.mark()
+          engine.planResearch(input)
+        }
+        return runBlocking{withTimeoutOrNull(wait){answer.await()}}?:run{
+          outstanding=answer
+          throw PlanFailure("timeout")
+        }
       }
       return ModelResearch(query,engine,budget,{webPending && !stopped},plan=::plan){term,partial->
         if(term.isNotBlank())attempted(index,term)
@@ -598,11 +651,18 @@ internal class TaskResearch(
   }
 
   companion object {
+    // Exact repositories can be coalesced case-insensitively. Keep them,
+    // offline and scheduled lookups on the existing batch path.
+    fun canReviewEarly(queries:List<PublicLookup.Query>)=queries.size in 2..5 &&
+      queries.all{it.source=="网页" && it.objective!=null && !it.discoveryOnly} && queries.distinct().size==queries.size
+
     /** Review public observations even after a successful fetch. Parallel
-     * objectives share a deadline, cancellation and one retry allowance. */
-    fun reviewAll(queries:List<PublicLookup.Query>,pages:List<PublicPage>,engine:Engine,
+     * objectives share a deadline, cancellation and one retry allowance.
+     * With no prefetched pages the same engine also owns discovery. */
+    fun reviewAll(queries:List<PublicLookup.Query>,pages:List<PublicPage>?,engine:Engine,
                   budgetMs:Long,log:RunTrace?,progress:()->Unit={},recovered:()->Unit={}):List<PublicPage>{
-      require(queries.size==pages.size && queries.indices.all{
+      if(pages==null)require(engine is EarlySearch && canReviewEarly(queries))
+      else require(queries.size==pages.size && queries.indices.all{
         queries[it].source==pages[it].source && queries[it].text==pages[it].term
       })
       val queue=kotlinx.coroutines.channels.Channel<()->Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
@@ -613,7 +673,8 @@ internal class TaskResearch(
         task.startWith(pages)
         runBlocking{while(task.pending)queue.receive().invoke()}
         if(task.cancelled)throw CancellationException()
-        val collected=pages.indices.map{task.results[it]?:task.incomplete(pages[it])}
+        val collected=queries.mapIndexed{i,q->q.scoped(task.results[i]?:pages?.get(i)?.let(task::incomplete)
+          ?:PublicPage(q.source,q.text,unavailable=task.webReason))}
         if(task.searchRecovered)recovered()
         return collected
       }finally{

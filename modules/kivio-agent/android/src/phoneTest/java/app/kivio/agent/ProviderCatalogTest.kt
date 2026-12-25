@@ -10,6 +10,27 @@ class ProviderCatalogTest {
   private val first=ServiceConfig("Example",url,"test-value",listOf("first","other"))
   private fun empty()=JSONObject().put("profiles",JSONObject()).put("active",OFFLINE)
 
+  @Test fun groupPresetsAreUniqueCredentialFreeTemplates(){
+    assertEquals(presets.size,presets.distinctBy{it.id}.size)
+    assertEquals(presets.size,presets.distinctBy{it.url}.size)
+    val groups=providerPresets()
+    for((i,p) in presets.withIndex()){
+      assertEquals(setOf("name","id","url"),groups.getJSONObject(i).keys().asSequence().toSet())
+      assertEquals(p.url+"/models",modelListUrl(completionEndpoint(p.url)!!,null).toString())
+    }
+  }
+
+  @Test fun officialUrlsResolveToOneServiceWithoutRewritingGateways(){
+    for (path in listOf("", "/responses/", "/decisions", completionPath)){
+      val endpoint=completionEndpoint("https://API.OPENAI.COM:443/v1"+path)!!
+      assertEquals("https://api.openai.com/v1"+completionPath,endpoint)
+      assertEquals("https://api.openai.com/v1/models",modelListUrl(endpoint,null).toString())
+      assertEquals("https://api.openai.com/v1/decisions",DecisionRoute.url(endpoint).toString())
+    }
+    assertEquals(base+"/responses"+completionPath,completionEndpoint(base+"/responses"))
+    assertNull(completionEndpoint("https://api.openai.com/v1/responses?key=foo"))
+  }
+
   @Test fun onlyUnambiguousHttpsEndpointsAreAccepted(){
     assertEquals(url,completionEndpoint(base+"/"))
     assertEquals(url,completionEndpoint(url))

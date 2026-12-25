@@ -5,9 +5,15 @@ package app.kivio.agent
  * planner sees an optional search button. The actual page, editor identity
  * and the one-use receipt stay local to this run, on the main looper.
  */
-internal class SearchEdit<Node:Any> {
+internal class SearchEdit<Node:Any>(private val now:()->Long={System.nanoTime()/1_000_000L}) {
+  private var opening:SearchOpening<Node>?=null
+  private var recovered=false
   private var editor:Node?=null
   private var query:VisibleQuery?=null
+  // Some result pages retain the unlabelled editor after hiding the IME.
+  // Keep the spent echo separate from every edit or submit capability.
+  private var spentEcho:Focus<Node>?=null
+  val readOnlyEcho get()=spentEcho!=null
   private var pendingButton:Pair<Control,VisibleQuery>?=null
   private var activating:Node?=null
   private var arrival:Pair<PostSearchLink.Landing,Node>?=null
@@ -19,15 +25,41 @@ internal class SearchEdit<Node:Any> {
   fun clear(){
     reentry.clear()
     parent=null
+    opening=null
+    spentEcho=null
     clearEditor()
   }
   private fun clearEditor(){
+    recovered=false
     arrival=null
     submitOnly=null
     pendingButton=null
     activating=null
     editor=null
     query=null
+  }
+
+  fun openedSearch(before:ObservedPage,step:Decision,request:String,dispatch:PageDispatch,
+                   verifiedVisual:Boolean=false):Boolean{
+    opening=null
+    if(!SearchOpening.entered(before,step,request,dispatch,verifiedVisual))return false
+    clear()
+    opening=SearchOpening(before.app,request,now())
+    return true
+  }
+  private fun activeOpening():SearchOpening<Node>?{
+    val current=opening?:return null
+    if(!current.active(now()))opening=null
+    return opening
+  }
+  val awaitingFocus get()=activeOpening()?.let{it.target==null}==true
+  fun observeFocus(page:ObservedPage?,id:Int?,target:Node?,recovered:Boolean=true){
+    spentEcho=spentEcho?.takeIf{recovered && it.stillVisible(page,id,target)}
+    opening=activeOpening()?.observe(page,id,target,recovered)
+  }
+  fun openingConfirmed(page:ObservedPage,id:Int?,target:Node?):Boolean{
+    val entry=activeOpening()?:return false
+    return entry.target!=null && entry.observe(page,id,target)===entry
   }
 
   // Unlike a typed query, this receipt never confers edit permission.
@@ -146,21 +178,43 @@ internal class SearchEdit<Node:Any> {
   fun ownedId(id:Int?,target:Node?)=id?.takeIf{target!=null && target==editor}
   // Snapshot on the UI thread. Only the exact native editor and text we
   // entered can survive the disappearance of its search placeholder.
-  class Focus<Node:Any>(private val editor:Node,private val receipt:VisibleQuery){
+  class Focus<Node:Any>(private val editor:Node?,private val receipt:VisibleQuery?,
+                        private val opening:SearchOpening<Node>?=null,val recovered:Boolean=false){
+    val readOnly get()=recovered && receipt?.spent==true
+    fun stillVisible(page:ObservedPage?,id:Int?,node:Node?):Boolean{
+      if(!readOnly || node==null || page==null || page.hasEditor || page.hasDraft ||
+         !PostNavigation.readable(page))return false
+      val field=page.nodes.singleOrNull{it.kind=="search"}?:return false
+      // The collector can renumber controls as results load. The Android
+      // node and its complete value must still be the ones we submitted.
+      return field.id==id && !field.inCollection &&
+        matchingLabel(node,page.app,page.window,field.role,field.key,field.context)==field.label
+    }
+    fun accepts(node:Node,app:String,window:Int)=opening?.accepts(node,app,window)==true
     fun matchingLabel(node:Node,app:String,window:Int,role:String,key:String,value:String?)=
-      if(editor==node)receipt.focusedLabel(app,window,role,key,value) else null
+      if(editor==node)receipt?.focusedLabel(app,window,role,key,value) else null
     fun matches(node:Node,app:String,window:Int,role:String,key:String,value:String?)=
       matchingLabel(node,app,window,role,key,value)!=null
   }
   fun focus():Focus<Node>? {
+    spentEcho?.let{return it}
+    activeOpening()?.let{return Focus(null,null,it,it.recovered)}
     val target=editor?:return null
-    return Focus(target,query?:return null)
+    return Focus(target,query?:return null,recovered=recovered)
   }
   fun confirmed(page:ObservedPage,id:Int?,target:Node?)= !page.hasDraft && !page.hasEditor &&
     query?.confirmed(page,ownedId(id,target))==true
   fun readable(page:ObservedPage,request:String)=query?.takeIf{editor!=null}?.readable(page,request)?:page
   fun canRefine(page:ObservedPage,request:String)=retained(page,request)!=null
+  fun consumedControl(page:ObservedPage,node:Control)=readOnlyEcho &&
+    (node.kind=="search" || node.kind=="tap" && (node.imeSearch.isNotBlank() ||
+      node.key.isBlank() && node.label.isBlank() || SearchOpening.nativeIcon(node) ||
+      VisibleNavigation.unavailableSubmit(page,node,null)))
+
   fun navigating(page:ObservedPage,step:Decision,request:String){
+    // Keep only through a passive result scroll. Every subsequent observation
+    // checks the real node, window and exact value again.
+    if(readOnlyEcho && step.type=="scroll" && page.nodes.any{it.id==step.id && it.kind in setOf("up","down")})return
     if(editor==null || !VisibleNavigation.keepsEditor(page,step,request,query))clear()
   }
 
@@ -189,6 +243,7 @@ internal class SearchEdit<Node:Any> {
     val publicSearch=PublicQuery.supports(page.app,request)
     val controls=page.nodes.mapNotNull{node->
       when{
+        consumedControl(page,node)->null
         publicSearch && VisibleNavigation.unavailableSubmit(page,node,query)->null
         node.kind!="search"->VisibleNavigation.describe(page,node,request,query)
         !usable->null
@@ -213,10 +268,14 @@ internal class SearchEdit<Node:Any> {
   /** Recheck the actual node immediately before the single native action.
    * A failed attempt consumes the permission too. Never replay a submission. */
   fun dispatch(page:ObservedPage,action:Decision,request:String,node:Node,perform:()->Boolean):Boolean {
+    if(readOnlyEcho)return false
     if(awaitingSubmit)return consumeSubmit(page,action,request,node) && perform()
     val owns=editor==node
     val previous=query
+    val wasRecovered=recovered
+    val entry=opening?.takeIf{it.recovered}
     clear()
+    if(entry!=null && (!entry.active(now()) || !entry.canType(page,action,request,node)))return false
     val field=page.nodes.singleOrNull{it.id==action.id}?:return false
     if(page.hasDraft || page.hasEditor || field.kind!="search" ||
        !VisibleNavigation.allowed(page,action,request,previous))return false
@@ -228,9 +287,10 @@ internal class SearchEdit<Node:Any> {
           return true
         }
         if(!owns || previous==null || previous.spent || !previous.matches(page,field) || !perform())return false
-        // The IME action is spent. Keep just enough information to verify
-        // a different public search in our own, unchanged editor.
-        if(PublicQuery.supports(page.app,request)){
+        // A recovered editor can only echo its submitted value. Public
+        // searches have a separate path for an explicitly different query.
+        if(wasRecovered)spentEcho=Focus(node,previous.submitted(),recovered=true)
+        else if(PublicQuery.supports(page.app,request)){
           query=previous.submitted()
           editor=node
         }
@@ -241,6 +301,7 @@ internal class SearchEdit<Node:Any> {
         if(!perform())return false
         editor=node
         query=VisibleQuery(page,action,previous)
+        recovered=entry!=null
         true
       }
       else->false

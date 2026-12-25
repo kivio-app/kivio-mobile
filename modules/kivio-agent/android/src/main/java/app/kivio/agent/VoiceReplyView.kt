@@ -8,6 +8,22 @@ import android.text.Spanned
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.text.style.RelativeSizeSpan
+import android.text.style.SuperscriptSpan
+import android.text.style.ClickableSpan
+import android.text.TextPaint
+
+// Keep the fast live text path unless we need the table renderer or an inert
+// fallback for an unrecognized card. Normal code examples stay unchanged.
+internal fun voiceReplyBlocks(raw:String,live:Boolean):List<ReplyBlocks.Block>{
+  val blocks=ReplyBlocks.split(raw)
+  if(!live || blocks.any{it is ReplyBlocks.Table || it is ReplyBlocks.Code && it.language.equals("kivio",true)})
+    return blocks
+  return listOf(ReplyBlocks.Text(raw))
+}
+
+// Controls from an earlier answer must not outlive their source list.
+internal fun voiceDirectLink(shown:OverlayReply?,reply:OverlayReply,address:String)=
+  shown===reply && reply.directSource(address)
 
 /** Small native surface for VoiceInteractionSession. It must also work before React has booted. */
 internal class VoiceReplyView(private val ui:SheetViews):ScrollView(ui.context) {
@@ -77,7 +93,16 @@ internal class VoiceReplyView(private val ui:SheetViews):ScrollView(ui.context) 
   private fun richText(reply:OverlayReply,value:String,open:(String)->Unit):CharSequence {
     // Link spans must originate in the host's citation list, never in generated Markdown.
     val compact=reply.copy(raw=value).compact(maxOf(8000,value.length))
-    val rich=SpannableStringBuilder(links.render(compact,ui.blue,open))
+    val rich=SpannableStringBuilder(links.render(compact.copy(links=compact.links.filterNot{it.footnote}),ui.blue,open))
+    for(link in compact.links)if(link.footnote){
+      val flags=Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+      rich.setSpan(SuperscriptSpan(),link.start,link.end,flags)
+      rich.setSpan(RelativeSizeSpan(.8f),link.start,link.end,flags)
+      rich.setSpan(object:ClickableSpan(){
+        override fun onClick(widget:View)=open(link.url)
+        override fun updateDrawState(ds:TextPaint){ds.color=ui.blue;ds.isUnderlineText=false}
+      },link.start,link.end,flags)
+    }
     if(compact.links.isNotEmpty() || value.length>7900 || value.contains("```"))return rich
     val styled=SpannableStringBuilder()
     val inline=Regex("""\*\*([^*\n]{1,200})\*\*|`([^`\n]{1,180})`""")
@@ -141,7 +166,8 @@ internal class VoiceReplyView(private val ui:SheetViews):ScrollView(ui.context) 
     }
     var confirm:View?=null
     val requestOpen:(String)->Unit={address->
-      if(address in reply.sources && displayed===reply){
+      if(voiceDirectLink(displayed,reply,address))open(address)
+      else if(address in reply.sources && displayed===reply){
         confirm?.let{list.removeView(it)}
         val dialog=list.put(column(),top=9)
         confirm=dialog
@@ -166,7 +192,7 @@ internal class VoiceReplyView(private val ui:SheetViews):ScrollView(ui.context) 
     fun addPart(value:String){
       val view=if(!usedMessage)message else label("",15)
       usedMessage=true
-      view.text=richText(reply,value,requestOpen)
+      view.text=richText(reply,reply.visibleProse(value),requestOpen)
       view.movementMethod=links
       view.setLineSpacing(px(5).toFloat(),1f)
       view.setPadding(px(6),px(5),px(5),px(4))
@@ -178,8 +204,7 @@ internal class VoiceReplyView(private val ui:SheetViews):ScrollView(ui.context) 
     var headCount=0
     var tailCount=0
     if(reply.raw.isNotBlank()){
-      if(copy==null)addPart(reply.raw)
-      else for(block in ReplyBlocks.split(reply.raw))when(block){
+      for(block in voiceReplyBlocks(reply.raw,copy==null))when(block){
         is ReplyBlocks.Text->addPart(block.body)
         is ReplyBlocks.Table->markdownTable(block,reply,requestOpen,longClick,"a"+headCount++)
         is ReplyBlocks.Code->codeBlock(block,copy)
@@ -213,7 +238,22 @@ internal class VoiceReplyView(private val ui:SheetViews):ScrollView(ui.context) 
       for(block in ReplyBlocks.split(reply.after))when(block){
         is ReplyBlocks.Text->addPart(block.body)
         is ReplyBlocks.Table->markdownTable(block,reply,requestOpen,longClick,"b"+tailCount++)
-        is ReplyBlocks.Code->codeBlock(block,copy?:{})
+        is ReplyBlocks.Code->codeBlock(block,copy)
+      }
+    }
+    val footnotes=reply.footnotes()
+    if(footnotes.isNotEmpty()){
+      val footer=list.put(column(),top=10)
+      footer.setPadding(px(6),px(5),px(5),0)
+      footer.put(label(ui.t("来源","Sources"),13,secondary,true)).isAccessibilityHeadingCompat()
+      for(source in footnotes){
+        footer.put(label(source.label+" ↗",14,blue)).apply{
+          minimumHeight=px(44)
+          gravity=Gravity.CENTER_VERTICAL
+          isFocusable=true
+          contentDescription=ui.t("打开来源 ","Open source ")+source.label
+          setKivioClickListener{requestOpen(source.url)}
+        }
       }
     }
     if(copy!=null&&reply.speed.isNotBlank()){
@@ -380,24 +420,37 @@ internal class VoiceReplyView(private val ui:SheetViews):ScrollView(ui.context) 
     }
     current.metrics[id]?.let{pick->metrics[pick.column]?.let{plot(pick.column,it,pick.row)}}
   }
-  private fun codeBlock(code:ReplyBlocks.Code,copy:(String)->Unit)=with(ui){
+  private fun codeBlock(code:ReplyBlocks.Code,copy:((String)->Unit)?)=with(ui){
     val box=list.put(column(),top=8)
     box.background=outline(Corners.FIELD)
     val head=box.put(row())
     head.setPadding(px(12),0,px(4),0)
-    head.put(label(code.language.ifEmpty{ui.t("代码","Code")},12,secondary,true).apply{
+    val title=head.put(label(code.language.ifEmpty{ui.t("代码","Code")},12,secondary,true).apply{
       maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END
     },-2,0,1f)
     val wrap=head.put(label(ui.t("换行","Wrap"),13,blue).apply{gravity=Gravity.CENTER},44,68)
-    head.put(label(ui.t("复制","Copy"),13,blue).apply{gravity=Gravity.CENTER;setKivioClickListener{copy(code.body)}},44,68)
+    if(copy!=null)head.put(label(ui.t("复制","Copy"),13,blue).apply{gravity=Gravity.CENTER;setKivioClickListener{copy(code.body)}},44,68)
     val scroll=box.put(HorizontalScrollView(context).kivioBar(ui,true))
     scroll.isNestedScrollingEnabled=true
     val body=label(code.body,13,ink).apply{
       typeface=Typeface.MONOSPACE
       setPadding(px(12),px(2),px(12),px(12))
-      setOnLongClickListener{copy(code.body);true}
+      if(copy!=null)setOnLongClickListener{copy(code.body);true}
     }
     scroll.addView(body,FrameLayout.LayoutParams(-2,-2))
+    if(code.language.equals("kivio",true)){
+      title.minimumHeight=px(44)
+      title.gravity=Gravity.CENTER_VERTICAL
+      title.compoundDrawablePadding=px(6)
+      fun reveal(show:Boolean){
+        scroll.visibility=if(show)VISIBLE else GONE
+        wrap.visibility=scroll.visibility
+        title.text=if(show)ui.t("收起原始数据","Hide raw data") else ui.t("查看原始数据","Show raw data")
+        title.setCompoundDrawables(null,null,VoiceIcon(if(show)"up" else "down",px(14),faint),null)
+      }
+      reveal(false)
+      title.setKivioClickListener{reveal(scroll.visibility!=VISIBLE)}
+    }
     wrap.setKivioClickListener{
       val wrapped=body.maxWidth!=Int.MAX_VALUE && body.maxWidth>0
       body.maxWidth=if(wrapped)Int.MAX_VALUE else scroll.width.coerceAtLeast(px(90))

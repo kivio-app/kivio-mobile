@@ -2156,7 +2156,7 @@ export class Session {
       check(this.live(g) && confirmed(), 'UNKNOWN')
     }
   }
-  async write(request: Write, ephemeral?: Row) {
+  async write(request: Write, ephemeral?: Row, beforeWrite?: () => void) {
     check(this.state.writable && this.state.status === 'online', 'DENIED')
     const g = this.generation
     const message = request.command === 'chat_send_message'
@@ -2172,6 +2172,9 @@ export class Session {
         this.checkWorkspaceCreation(entry.command, id(entry.args?.name))
       }
       if (message) check(this.ensureSendable(entry.conversationId, false, entry) === context, 'STALE')
+      // A handoff can lose its source while the intent is being flushed.
+      // Keep this guard out of the persisted request and any status lookup.
+      beforeWrite?.()
     } catch (error) {
       await this.journal.transition(entry, 'paused').catch(() => this.journal.uncertain(entry))
       throw error

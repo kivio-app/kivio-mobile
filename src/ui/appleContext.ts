@@ -16,7 +16,7 @@ export function fitScalars(value: string, budget: number, fromEnd = false) {
 
 // Match whole identifiers and adjacent CJK characters, with less weight
 // for terms shared by many exchanges. Never move an old fact past a correction.
-export function relatedExchange(query: string, prior: readonly string[]) {
+function contextScores(query: string, prior: readonly string[]) {
   const terms = (value: string) => {
     const words = new Set<string>()
     const eastern = /[\u3040-\u30ff\u3400-\u9fff\u{20000}-\u{323af}]+/gu
@@ -32,15 +32,19 @@ export function relatedExchange(query: string, prior: readonly string[]) {
     return words
   }
   const wanted = terms(query)
+  if (!wanted.size) return prior.map(() => 0)
   const frequencies = new Map<string, number>()
   const hits = prior.map((text) => {
     const matches = [...terms(text)].filter((key) => wanted.has(key))
     for (const key of matches) frequencies.set(key, (frequencies.get(key) ?? 0) + 1)
     return matches
   })
+  return hits.map(keys => keys.reduce((sum, key) => sum + Math.log1p(prior.length / frequencies.get(key)!), 0))
+}
+
+export function relatedExchange(query: string, prior: readonly string[]) {
   let best = -1, score = 0
-  hits.forEach((keys, index) => {
-    const rank = keys.reduce((sum, key) => sum + Math.log1p(prior.length / frequencies.get(key)!), 0)
+  contextScores(query, prior).forEach((rank, index) => {
     if (rank > 0 && rank >= score) { best = index; score = rank }
   })
   return best
@@ -73,23 +77,22 @@ function memoryPassages(lines: string[], limit: number) {
 // Rank locally, preserve the original order and leave room for corrections.
 // The model decides whether any of the notes apply.
 export function memoryExcerpt(value: string, budget: number, question: string) {
+  if (value.length <= budget && bytes(value) <= budget) return value
   const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-  const fragments = (text: string) => {
-    const terms = new Set<string>()
-    for (const word of text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
-      const chars = [...word]
-      for (let i = 1; i < chars.length; ++i) terms.add(chars[i - 1] + chars[i])
-    }
-    return terms
-  }
   if (budget >= 96) {
-    const query = fragments(question)
     const parts = memoryPassages(lines, Math.floor(budget / 6) - 5)
-    const ranked = parts.map(({ text }, i) => {
-      let score = 0
-      if (query.size) for (const term of fragments(text)) if (query.has(term)) ++score
-      return { i, score }
-    }).sort((a, b) => b.score - a.score || b.i - a.i)
+    // Rank on complete words even when the byte budget cuts a name. The
+    // overlap is for matching only, never inserted into the answer twice.
+    const labels = parts.map(({ line, text }, i) => {
+      const prev = parts[i - 1], next = parts[i + 1]
+      const left = prev?.line === line && /^[\p{L}\p{N}_-]/u.test(text)
+        ? prev.text.slice(-48).match(/(?:[\p{Script=Latin}\p{N}_-]+|\p{L})$/u)?.[0] : ''
+      const right = next?.line === line && /[\p{L}\p{N}_-]$/u.test(text)
+        ? next.text.slice(0, 48).match(/^(?:[\p{Script=Latin}\p{N}_-]+|\p{L})/u)?.[0] : ''
+      return (left ?? '') + text + (right ?? '')
+    })
+    const ranked = contextScores(question, labels).map((score, i) => ({ i, score }))
+      .sort((a, b) => b.score - a.score || b.i - a.i)
     const selected = new Set<number>()
     let left = budget
     const gap = '\n…\n'

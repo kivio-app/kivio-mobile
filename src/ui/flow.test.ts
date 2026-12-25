@@ -718,8 +718,11 @@ test('remote dispatch opens the selected session once, never sends after a conne
         updatedAt: 9,
       }
     },
-    send: async (key, id, text) => {
+    send: async (key, id, text, _uploads, _skill, _progress, _message, handoff) => {
+      assert.ok(handoff)
+      handoff.beforeWrite()
       log.push([key, id, text].join('/'))
+      handoff.received(true)
     },
   }
   const target = decideComputer([h], toComputer('让电脑上的同名项目项目，跑测试', '同名项目', '跑测试'))!

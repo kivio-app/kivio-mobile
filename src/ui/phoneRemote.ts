@@ -1,8 +1,25 @@
+import { errorCode } from '../core/decode'
 import type { Host, Mobile } from '../core/types'
-import type { Target } from './flow'
+import type { Page, Target } from './flow'
 import { agentSessions, hostFor, place, workspaces, type Place } from './phonePlaces'
 
 export type DesktopTool = 'terminal' | 'files' | 'diff'
+// Bots use the same paired-host directory as desktop conversations. Keep
+// the exact run and interaction when opening a pending decision from the list.
+export function remoteBotTarget(page: Page): Target | { phonePair: true | 'scan' | 'link' } | undefined {
+  switch (page.name) {
+    case 'chat': {
+      const { hostId, conversationId, interactionId, messageId, runId } = page
+      return { hostId, conversationId, interactionId, messageId, runId }
+    }
+    case 'bot': return { hostId: page.hostId, phoneBotId: page.id }
+    case 'item': return { hostId: page.hostId, phoneBotId: page.botId }
+    case 'device': return { hostId: page.hostId }
+    case 'pair': return { phonePair: page.scanNow ? 'scan' : true }
+    case 'link': return { phonePair: 'link' }
+  }
+}
+
 export type ComputerGoal = {
   tool: string
   prompt: string
@@ -36,7 +53,7 @@ export type Dispatch = {
   tool?: DesktopTool
   reportId?: string
 }
-export type ReceiptOutcome = 'opened' | 'submitted' | 'missing' | 'changed' | 'unknown'
+export type ReceiptOutcome = 'opened' | 'submitted' | 'missing' | 'changed' | 'failed' | 'cancelled' | 'unknown'
 
 export type ComputerOrigin = { key: string; started: number; level: string }
 
@@ -310,13 +327,23 @@ export function decideComputer(
   return { text, matches, direct, tool }
 }
 
+/** Changed means the message did not go out, even if a new chat was already created. */
+export function dispatchOutcome(error: unknown): 'changed' | 'failed' | 'unknown' {
+  if (!(error instanceof Error)) return 'unknown'
+  if (error.message === 'EXECUTION_FAILED') return 'failed'
+  return ['SOURCE_CHANGED', 'DESTINATION_CHANGED', 'UNAVAILABLE', 'NOT_READY', 'NO_AGENT', 'NOT_SENT', 'REJECTED']
+    .includes(error.message) ? 'changed' : 'unknown'
+}
+
 /** No fallback to a different computer or offline queue. Recheck after each async boundary. */
 export async function dispatchComputer(
   api: Pick<Mobile, 'snapshot' | 'open' | 'create' | 'send' | 'agents' | 'botChat'>,
   to: Destination,
   text: string,
+  isCurrent: () => boolean = () => true,
 ) {
   function check() {
+    if (!isCurrent()) throw Error('SOURCE_CHANGED')
     const h = api
       .snapshot()
       .hosts.find(
@@ -332,29 +359,55 @@ export async function dispatchComputer(
       throw Error('DESTINATION_CHANGED')
     return h
   }
-  if (!text.trim() || !to.available || to.kind === 'workspace') throw Error('UNAVAILABLE')
-  check()
   let id = to.id
-  if (to.kind === 'project') {
-    const agents = await api.agents(to.key, to.id)
+  function ready() {
+    const h = check()
+    const chat = h.chats[id]
+    if (
+      !chat ||
+      chat.archived ||
+      chat.runId ||
+      h.pending.some((p) => p.conversationId === id) ||
+      h.drafts[id]?.trim() ||
+      h.uploads[id]?.length
+    )
+      throw Error('NOT_READY')
+  }
+  let writing = false
+  let received: boolean | undefined
+  try {
+    if (!text.trim() || !to.available || to.kind === 'workspace') throw Error('UNAVAILABLE')
     check()
-    const agent = agents.find((a) => a.id === 'builtin' && !a.unavailable)
-    if (!agent) throw Error('NO_AGENT')
-    id = await api.create(to.key, { projectId: to.id, agentId: agent.id })
-  } else if (to.kind === 'bot') id = await api.botChat(to.key, to.id)
-  check()
-  await api.open(to.key, id)
-  const h = check()
-  const chat = h.chats[id]
-  if (
-    !chat ||
-    chat.archived ||
-    chat.runId ||
-    h.pending.some((p) => p.conversationId === id) ||
-    h.drafts[id]?.trim() ||
-    h.uploads[id]?.length
-  )
-    throw Error('NOT_READY')
-  await api.send(to.key, id, text.trim())
+    if (to.kind === 'project') {
+      const agents = await api.agents(to.key, to.id)
+      check()
+      const agent = agents.find((a) => a.id === 'builtin' && !a.unavailable)
+      if (!agent) throw Error('NO_AGENT')
+      id = await api.create(to.key, { projectId: to.id, agentId: agent.id }, check)
+    } else if (to.kind === 'bot') id = await api.botChat(to.key, to.id, undefined, check)
+    check()
+    await api.open(to.key, id)
+    ready()
+    await api.send(to.key, id, text.trim(), [], undefined, undefined, undefined, {
+      beforeWrite() {
+        ready()
+        writing = true
+      },
+      received(success) {
+        if (writing) received = success
+      },
+    })
+  } catch (error) {
+    if (errorCode(error) === 'REJECTED' || (error instanceof Error && error.message === 'REJECTED'))
+      throw Error('REJECTED')
+    if (writing) throw Error('UNKNOWN')
+    if (!isCurrent()) throw Error('SOURCE_CHANGED')
+    if (dispatchOutcome(error) === 'changed') throw error
+    throw Error('NOT_SENT')
+  }
+  // Losing focus after the RPC cannot undo a matched receipt. The caller
+  // reports it to the original turn and separately guards UI navigation.
+  if (received === false) throw Error('EXECUTION_FAILED')
+  if (received !== true) throw Error('UNKNOWN')
   return { hostId: to.key, conversationId: id, phoneEnvironment: to.environment, phonePeer: to.peer }
 }

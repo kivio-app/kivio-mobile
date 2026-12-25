@@ -53,9 +53,8 @@ internal class ContactSurvey(val apps:List<MessageChannel>){
     // identity (including a visible detail) is still in this result.
     // A stale or missing match must not suppress other installed apps.
     val picked=if(completed==0 && session.draft.fromMemory && !session.incomplete)
-      session.previous?.invoke(session.candidates) else null
-    completed=if(picked!=null && picked in session.candidates.indices &&
-      session.candidates[picked].description.isNotBlank())apps.size else completed+1
+      session.rememberedRow(session.candidates) else null
+    completed=if(picked!=null && picked>=0)apps.size else completed+1
   }
   // When a previous app comes back its window, row positions and node IDs
   // may all have changed. Require a new unique identity in the fresh list.

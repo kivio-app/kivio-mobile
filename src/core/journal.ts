@@ -531,7 +531,24 @@ export function workspaceOperation(command: string, name: unknown) {
   return 'new-workspace:' + JSON.stringify([command, name])
 }
 
-export function receipt(entry: Entry, value: unknown) {
+/** Also used in memory for handoffs that must never be written to the journal. */
+export function messageReceipt(conversationId: string, messageId: string | undefined, value: unknown) {
+  const body = object(value)
+  if (body.success === false && !record(body.conversation))
+    throw Object.assign(new Error('电脑未接收此消息'), { code: 'REJECTED' })
+  const c = object(body.conversation)
+  check(
+    messageId && c.id === conversationId &&
+      rows(c.messages).some((m) => m.id === messageId && m.role === 'user'),
+  )
+  check(typeof body.success === 'boolean')
+  return {
+    target: conversationId,
+    warning: body.success === false ? '电脑已保存消息，本轮执行失败' : undefined,
+  }
+}
+
+export function receipt(entry: Entry, value: unknown): { target: string; warning?: string } {
   if (isWorkspaceCreation(entry.command)) {
     const body = object(value)
     const project = entry.command === 'chat_create_project'
@@ -540,21 +557,8 @@ export function receipt(entry: Entry, value: unknown) {
     if (project) check(!group.rootPath && !group.root_path)
     return { target: id(group.id) }
   }
-  if (entry.command === 'chat_send_message') {
-    const body = object(value)
-    if (body.success === false && !record(body.conversation))
-      throw Object.assign(new Error('电脑未接收此消息'), { code: 'REJECTED' })
-    const c = object(body.conversation)
-    check(
-      c.id === entry.conversationId &&
-        rows(c.messages).some((m) => m.id === entry.messageId && m.role === 'user'),
-    )
-    check(typeof body.success === 'boolean')
-    return {
-      target: entry.conversationId,
-      warning: body.success === false ? '电脑已保存消息，本轮执行失败' : undefined,
-    }
-  }
+  if (entry.command === 'chat_send_message')
+    return messageReceipt(entry.conversationId, entry.messageId, value)
   if (entry.command === 'bot_group_post' || entry.command === 'bots_transfer_host') {
     const body = object(value),
       input = object(entry.args?.input)
@@ -668,7 +672,9 @@ export async function submit(
       await journal
         .transition(entry, 'rejected', undefined, '电脑拒绝了操作')
         .catch(() => journal.uncertain(entry))
-      throw new Error(stale ? 'STALE' : 'REJECTED')
+      // A rejected message never reached the conversation. Keep the
+      // conditional-run refresh signal for commands such as chat_stop_run.
+      throw new Error(stale && entry.command !== 'chat_send_message' ? 'STALE' : 'REJECTED')
     }
     if (!lookup) await journal.transition(entry, 'unknown', workspaceId).catch(() => journal.uncertain(entry))
     throw new Error('UNKNOWN')

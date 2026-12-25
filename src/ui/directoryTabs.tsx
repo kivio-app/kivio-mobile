@@ -1,8 +1,11 @@
-import React, { useRef } from 'react'
-import { ScrollView, Text, View } from 'react-native'
+import React, { useContext, useLayoutEffect, useRef, useState } from 'react'
+import { Animated, I18nManager, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { corners } from './corners'
+import { directoryOrder, directoryTrack } from './directoryTabsLayout'
+import { FocusablePressable, useSegmentTrack } from './gestures'
 import { useKit } from './kit'
-import { MotionPress } from './phoneMotion'
-import { row, useColors } from './phoneKit'
+import { row } from './phoneKit'
+import { ReservePaneSwipe } from './phonePane'
 import type { DirectoryTab } from './phonePlaces'
 
 export type { DirectoryTab } from './phonePlaces'
@@ -20,68 +23,92 @@ export function DirectoryTabs({
   compact?: boolean
   children?: React.ReactNode
 }) {
-  const { t, reduceMotion } = useKit()
-  const c = useColors()
+  const { c, t, feedback, reduceMotion } = useKit()
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const scroll = useRef<React.ElementRef<typeof ScrollView>>(null)
-  const viewport = useRef(0)
-  const positions = useRef(new Map<DirectoryTab, { x: number; width: number }>())
-  const entries = [
-    ['recent', t('最近', 'Recent')],
-    ['set', t('集', 'Sets')],
-    ['project', t('项目', 'Projects')],
-  ] as const
-  function reveal(key: DirectoryTab) {
-    const rect = positions.current.get(key)
-    if (!rect || !viewport.current || key !== value) return
-    const x = Math.max(0, rect.x + rect.width / 2 - viewport.current / 2)
-    scroll.current?.scrollTo?.({ x, animated: !reduceMotion })
+  const [viewport, setViewport] = useState(0)
+  const [content, setContent] = useState(0)
+  const { slide, scroll: overflow, reveal } = directoryTrack(viewport, content)
+  const labels = { recent: t('最近', 'Recent'), set: t('集', 'Sets'), project: t('项目', 'Projects') }
+  const fontSize = compact ? 15 : 16
+  function choose(i: number) {
+    const next = directoryOrder[i]
+    if (next && next !== value) onChange(next)
   }
-  React.useEffect(() => reveal(value), [value, reduceMotion])
+  const slider = useSegmentTrack(
+    directoryOrder.length, directoryOrder.indexOf(value), reduceMotion,
+    i => { if (slide) choose(i) }, () => feedback('select'), false, slide, String(viewport),
+  )
+  const frame = slider.frame
+  const offset = reveal(frame)
+  useLayoutEffect(() => {
+    if (offset !== undefined) scroll.current?.scrollTo({ x: offset, animated: overflow && !reduceMotion })
+  }, [offset, overflow, reduceMotion, value, viewport, content])
   return (
     <View style={[row, { minHeight: 46, paddingHorizontal: 10 }]}>
       <ScrollView
+        ref={scroll}
         horizontal
+        scrollEnabled={overflow}
+        disableScrollViewPanResponder={slide}
         keyboardShouldPersistTaps="handled"
         showsHorizontalScrollIndicator={false}
         bounces={false}
         style={{ flex: 1, minWidth: 0 }}
         contentContainerStyle={row}
-        onLayout={({nativeEvent}) => {
-          viewport.current = nativeEvent.layout.width
-          reveal(value)
-        }}
-        onContentSizeChange={() => reveal(value)}
+        onLayout={({ nativeEvent }) => setViewport(nativeEvent.layout.width)}
       >
-        {entries.map(([id, title], i) => (
-          <React.Fragment key={id}>
-            {i > 0 && (
-              <Text accessible={false} importantForAccessibility="no" style={{ color: c.sub, opacity: 0.52, fontSize: 15, fontWeight: '600' }}>/</Text>
+        <View onTouchStart={reserveSwipe} onLayout={({ nativeEvent }) => setContent(nativeEvent.layout.width)}>
+          <View
+            {...(slide && slider.handlers)}
+            style={[row, { paddingHorizontal: 4, borderRadius: corners.pill, backgroundColor: c.surface }]}
+          >
+            {frame && (
+              <Animated.View pointerEvents="none" style={{
+                position: 'absolute', ...(I18nManager.isRTL ? { end: 0 } : { start: 0 }),
+                top: frame.y + 4, width: frame.width, height: frame.height - 8,
+                borderRadius: corners.pill, borderCurve: 'continuous', backgroundColor: c.dockActive,
+                borderColor: c.glassBorder, borderWidth: StyleSheet.hairlineWidth,
+                boxShadow: '0 1px 3px ' + c.shadow,
+                transform: [{ translateX: Animated.subtract(slider.track, frame.width / 2) }],
+              }} />
             )}
-            <MotionPress
-              accessibilityRole="tab"
-              accessibilityLabel={title}
-              accessibilityState={{ selected: id === value }}
-              onPress={() => { if (id !== value) onChange(id) }}
-              onLayout={({nativeEvent}) => {
-                positions.current.set(id, nativeEvent.layout)
-                if (id === value) reveal(value)
-              }}
-              style={({ pressed }) => ({
-                paddingHorizontal: compact ? 6 : 8,
-                minWidth: 44, minHeight: 46, alignItems: 'center', justifyContent: 'center',
-                opacity: pressed ? 0.5 : 1,
-              })}
-            >
-              <Text numberOfLines={1} style={{
-                fontSize: compact ? 15 : 16,
-                fontWeight: id === value ? '700' : '500',
-                color: id === value ? c.text : c.sub,
-              }}>
-                {title}
-              </Text>
-            </MotionPress>
-          </React.Fragment>
-        ))}
+            {directoryOrder.map((id, i) => (
+              <FocusablePressable
+                key={id}
+                {...(slide && slider.hold(i))}
+                accessibilityRole="tab"
+                accessibilityLabel={labels[id]}
+                accessibilityHint={slide ? t('按住左右滑动，松开切换', 'Hold and slide sideways to switch') : undefined}
+                accessibilityState={{ selected: id === value }}
+                accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+                onAccessibilityAction={({ nativeEvent }) => {
+                  if (nativeEvent.actionName === 'increment') choose(i + 1)
+                  if (nativeEvent.actionName === 'decrement') choose(i - 1)
+                }}
+                onPress={() => choose(i)}
+                onLayout={({ nativeEvent }) => slider.measure(i, nativeEvent.layout)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: compact ? 8 : 10, paddingVertical: 8,
+                  minWidth: 44, minHeight: 46, alignItems: 'center', justifyContent: 'center',
+                  opacity: pressed ? 0.5 : 1,
+                })}
+              >
+                {/* The widest label in both languages keeps all three stops
+                    equal as the active title changes weight or text scales. */}
+                <Text accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+                  style={{ fontSize, fontWeight: '700', height: 0, opacity: 0 }}>{labels.project}</Text>
+                <Text numberOfLines={1} style={{
+                  fontSize,
+                  fontWeight: i === slider.highlighted ? '700' : '500',
+                  color: i === slider.highlighted ? c.text : c.muted,
+                }}>
+                  {labels[id]}
+                </Text>
+              </FocusablePressable>
+            ))}
+          </View>
+        </View>
       </ScrollView>
       {children}
     </View>

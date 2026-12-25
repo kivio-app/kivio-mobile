@@ -8,7 +8,8 @@ import { ClearBriefs } from './projectSuggestions'
 import {
   assignmentValue,
   automaticLightLabel,
-  decisionOnly,
+  isLuna,
+  lightPlanningNote,
   groupName,
   planningLabels,
   roleGroups,
@@ -75,7 +76,7 @@ export function ModelSettings({ choices, sources, manage, open }: RegistryProps)
             icon={icon}
             middle
             value={label}
-            sub={mode === 'auto' && choices.lunaLight ? automaticLightLabel(choices, t)
+            sub={mode === 'auto' && !choices.legacyApple ? automaticLightLabel(choices, t)
               : mode === 'fixed' && duplicate && item ? groupName(item) : undefined}
             onPress={() => open(role)}
           />
@@ -107,8 +108,10 @@ export function RolePicker({
   const hasSearch = choices.profiles.length > 7
   const chat = assignmentValue(choices, 'chat').item
   const planning = role === 'decision' ? planningLabels(choices, t) : undefined
-  const androidLight = role === 'light' && choices.lunaLight
-  const defaultHint = androidLight ? automaticLightLabel(choices, t) : planning?.whenOff ?? (chat && chat.endpoint !== 'device'
+  const androidLight = role === 'light' && choices.android
+  const lightNote = role === 'light' ? lightPlanningNote(choices, t) : undefined
+  const locked = choices.android && choices.taskRunning && role !== 'chat'
+  const defaultHint = lightNote ? automaticLightLabel(choices, t) : planning?.whenOff ?? (chat && chat.endpoint !== 'device'
     ? t(`使用 ${chat.model}，优先低思考`, `Prefer low effort on ${chat.model}`)
     : t('离线时只显示本机记录', 'Show saved activity while offline'))
   const { paneWidth, paneHeight, fontScale } = useModalRoom()
@@ -136,13 +139,19 @@ export function RolePicker({
           />
         </View>
       )}
+      {locked && (
+        <Text style={{ color: c.sub, fontSize: 13, lineHeight: 20, paddingHorizontal: 8, paddingBottom: 10 }}>
+          {t('任务进行中。请等任务结束后再切换规划相关的模型。', 'A task is running. Wait for it to finish before changing planning models.')}
+        </Text>
+      )}
       {role !== 'chat' && !query.trim() && (
         <Group>
           <Item
             icon={planning ? CircleOff : Sparkles}
-            title={planning ? t('关闭', 'Off') : t('自动', 'Automatic')}
+            title={planning ? t('关闭独立决策', 'No separate planner') : t('自动', 'Automatic')}
             sub={defaultHint}
             selected={!id}
+            disabled={locked}
             onPress={() => select('')}
           />
           {role === 'light' && (
@@ -150,10 +159,16 @@ export function RolePicker({
               icon={CircleOff}
               title={t('关闭', 'Off')}
               selected={id === 'off'}
+              disabled={locked}
               onPress={() => select('off')}
             />
           )}
         </Group>
+      )}
+      {lightNote && (
+        <Text style={{ color: c.sub, fontSize: 13, lineHeight: 20, paddingHorizontal: 8, paddingBottom: 12 }}>
+          {lightNote}
+        </Text>
       )}
       {planning && !query.trim() && (
         <View style={{ gap: 4, paddingHorizontal: 8, paddingBottom: 12 }}>
@@ -179,9 +194,12 @@ export function RolePicker({
       {(!androidLight || columns) && manager}
       {role === 'light' && (
         <Text style={{ color: c.sub, fontSize: 13, lineHeight: 20, paddingHorizontal: 10, paddingBottom: 9 }}>
-          {t(
+          {choices.android ? t(
             '用于项目建议、记忆整理和技能审阅。自动学习只提交标准步骤名称和成功次数。关闭后仍可在本机记录步骤、手动管理记忆。',
             'Used for project suggestions, memory management and skill review. Automatic learning sends only standard step names and success counts. When off, steps and manual edits stay local.',
+          ) : t(
+            '用于项目建议和开场建议。开场建议只提交语言和任务类别。技能审阅由对话模型处理。',
+            'Used for project suggestions and prompts. Prompt suggestions send only the language and task categories. Skill review uses the chat model.',
           )}
         </Text>
       )}
@@ -221,12 +239,13 @@ export function RolePicker({
                   key={p.id}
                   icon={local ? Cpu : Cloud}
                   title={p.model}
-                  sub={role === 'decision' && decisionOnly(p.model)
-                    ? t('Decisions · 仅分类，规划由对话模型负责', 'Decisions · Classifies only. Chat handles planning.')
-                    : androidLight && decisionOnly(p.model)
-                      ? t('用于轻量文本任务，不改变对话和决策模型。', 'For lightweight text tasks. Chat and planner selections stay unchanged.')
-                      : undefined}
+                  sub={!isLuna(p.model) ? undefined
+                    : choices.legacyApple ? t('旧版仅支持 Decisions 分类，规划由对话模型负责。', 'This older version supports Decisions only. Chat handles planning.')
+                    : role === 'decision' ? t('可用 Decisions 选择操作，也可通过文本接口规划。', 'Chooses actions with Decisions and plans via the text endpoint.')
+                    : role === 'light' ? t('优先使用普通文本接口。', 'Prefers the regular text endpoint.')
+                    : t('通过普通文本接口对话。', 'Uses the regular text endpoint for chat.')}
                   selected={p.id === id}
+                  disabled={locked}
                   onPress={() => select(p.id)}
                 />
               ))}

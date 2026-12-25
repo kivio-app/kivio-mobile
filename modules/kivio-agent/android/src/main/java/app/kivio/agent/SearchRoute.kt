@@ -52,13 +52,13 @@ internal class SearchRoute private constructor(val domestic:Boolean,private val 
   private val publisherLinks=java.util.concurrent.ConcurrentHashMap<String,PublicHit>()
   private val pageTitles=java.util.concurrent.ConcurrentHashMap<String,String>()
   fun pageTitle(url:String)=pageTitles[url]
-  fun observed(read:PublicDocument.Read,raw:String,term:String){
+  fun observed(read:PublicDocument.Read,raw:String,term:String,directory:Boolean=false){
     val url=read.hit.url
     if(!hasRead(url) || read.hit.body.isBlank() || read.hit.extracted)return
     if(read.documentTitle.isNotBlank())pageTitles.putIfAbsent(url,read.documentTitle)
     val parent=discovered(url)?:return
     val source=PublicDocument.targets(term,listOf(parent),true).singleOrNull()?:return
-    val candidate=PublicDocument.linkedIndex(source,raw,term)?.hit?:return
+    val candidate=PublicDocument.linkedIndex(source,raw,term,directory)?.hit?:return
     if(PublicDocument.publisherLink(parent,candidate,term))publisherLinks.putIfAbsent(url,candidate)
   }
   fun linked(parent:String,term:String):PublicHit?{
@@ -116,7 +116,9 @@ internal class SearchRoute private constructor(val domestic:Boolean,private val 
     }
     if(unused!=null || !query.requireBody)return unused
     val tried=attempts[query.text].orEmpty()
-    if(!freeIndexes.all{index->tried.any{it.engine==index}})return null
+    // No untried, available index remains. A sibling lookup can have
+    // closed one for quota before this term ever reached it. Do not
+    // require a request to that closed service to unlock a timeout retry.
     return freeIndexes.firstOrNull{index->
       tried.singleOrNull{it.engine==index}?.issue==PublicLookup.Failure.TIMEOUT &&
         !stoppedIndexes.containsKey(host(index))
@@ -229,6 +231,7 @@ internal class SearchService private constructor(
         "/api/v1/services/aigc/text-generation/generation")
     )
     private fun binding(p:JSONObject):Binding?{
+      if(p.has(ChatGptCatalog.ACCOUNT))return null
       val uri=runCatching{URI(p.getString("endpoint"))}.getOrNull()?:return null
       if(uri.scheme!="https" || uri.host==null || uri.rawUserInfo!=null || uri.port !in setOf(-1,443) ||
         uri.rawQuery!=null || uri.rawFragment!=null || uri.rawAuthority.lowercase() !in

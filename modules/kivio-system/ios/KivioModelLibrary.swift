@@ -4,13 +4,12 @@ import Foundation
 /// explicitly, so neither credentials nor the raw Keychain record reach JS.
 struct KivioModelLibrary: Codable {
   enum Issue: Error { case invalid, missing, changed }
-  static func decisionsOnly(_ model: String) -> Bool {
+  private static func supportsChoice(_ model: String) -> Bool {
     let tail = model.components(separatedBy: "/").last ?? ""
     let slug = tail.components(separatedBy: ":").first ?? ""
     return slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gpt-6-luna"
   }
   struct Entry: Codable {
-    var canGenerate: Bool { !KivioModelLibrary.decisionsOnly(model) }
     let id: String
     let model: String
     let levels: String
@@ -83,12 +82,12 @@ struct KivioModelLibrary: Codable {
     return library
   }
 
-  // Previously a decisions-only model could become the first chat assignment.
-  // Leave its group intact, but never silently switch servers or disclose a new prompt.
+  // Repair missing assignments only. A model that also offers classification
+  // remains a valid chat or lightweight text model.
   private mutating func repairRoles() {
-    if find(chat)?.entry.canGenerate != true { chat = ""; enabled = false }
+    if find(chat) == nil { chat = ""; enabled = false }
     if find(decision) == nil { decision = "" }
-    if !light.isEmpty, find(light)?.entry.canGenerate != true { light = ""; lightOff = true }
+    if !light.isEmpty, find(light) == nil { light = ""; lightOff = true }
   }
 
   private func find(_ id: String) -> (group: Group, entry: Entry)? {
@@ -106,7 +105,7 @@ struct KivioModelLibrary: Codable {
     let fast = find(decision)
     let small = find(light)
     var result = [
-      "support": "rust", "catalog": String(decoding: data, as: UTF8.self), "revision": revision,
+      "support": "rust", "planningMode": "v2", "catalog": String(decoding: data, as: UTF8.self), "revision": revision,
       "chatId": chat, "decisionId": decision, "lightId": light, "lightOff": lightOff ? "yes" : "no",
       "enabled": enabled ? "yes" : "no",
       "base": main?.group.base ?? "", "model": main?.entry.model ?? "",
@@ -142,7 +141,7 @@ struct KivioModelLibrary: Codable {
     let id = input["group"] ?? ""
     let index = groups.firstIndex(where: { $0.id == id })
     guard id.isEmpty || index != nil else { throw Issue.missing }
-    let hadModels = groups.contains { group in group.entries.contains(where: { $0.canGenerate }) }
+    let hadModels = groups.contains { !$0.entries.isEmpty }
     var edited: String?
     if input["action"] == "remove" {
       guard let index else { throw Issue.invalid }
@@ -184,7 +183,7 @@ struct KivioModelLibrary: Codable {
       chat = replacements[chat] ?? chat
       decision = replacements[decision] ?? decision
       light = replacements[light] ?? light
-      if !hadModels, let first = entries.first(where: { $0.canGenerate }) {
+      if !hadModels, let first = entries.first {
         chat = first.id
         enabled = true
       }
@@ -203,7 +202,7 @@ struct KivioModelLibrary: Codable {
     case "chat":
       if id == "device" { enabled = false }
       else {
-        guard find(id)?.entry.canGenerate == true else { throw Issue.missing }
+        guard find(id) != nil else { throw Issue.missing }
         chat = id
         enabled = true
       }
@@ -211,7 +210,7 @@ struct KivioModelLibrary: Codable {
       guard id.isEmpty || find(id) != nil else { throw Issue.missing }
       decision = id
     case "light":
-      guard id.isEmpty || id == "off" || find(id)?.entry.canGenerate == true else { throw Issue.missing }
+      guard id.isEmpty || id == "off" || find(id) != nil else { throw Issue.missing }
       lightOff = id == "off"
       light = lightOff ? "" : id
     default: throw Issue.invalid
@@ -221,27 +220,54 @@ struct KivioModelLibrary: Codable {
   }
 
   mutating func useOnline(_ on: Bool) throws {
-    guard !on || find(chat)?.entry.canGenerate == true else { throw Issue.missing }
+    guard !on || find(chat) != nil else { throw Issue.missing }
     enabled = on
     revision = UUID().uuidString
   }
 
   enum Role { case chat, decision, light }
-  func selected(_ role: Role, expected: [String: String]) throws -> (connection: Connection, model: String, main: Bool) {
-    guard enabled, let primary = find(chat), primary.entry.canGenerate, expected["revision"] == revision,
+  func selected(_ role: Role, expected: [String: String]) throws -> (connection: Connection, model: String, main: Bool, operation: String) {
+    guard enabled, expected["enabled"] == "yes", let primary = find(chat), expected["revision"] == revision,
           expected["chatId"] == chat, expected["model"] == primary.entry.model,
           expected["base"] == primary.group.base else { throw Issue.changed }
+    func lightTarget() throws -> String {
+      guard expected["lightOff"] == (lightOff ? "yes" : "no"), expected["lightId"] == light
+      else { throw Issue.changed }
+      if lightOff || light.isEmpty { return chat }
+      guard let target = find(light), expected["light"] == target.entry.model,
+            expected["lightBase"] == target.group.base else { throw Issue.changed }
+      return light
+    }
     let id: String
     switch role {
     case .chat: id = chat
     case .decision:
-      guard expected["decisionId"] == decision else { throw Issue.changed }
-      id = decision.isEmpty ? chat : decision
+      guard expected["decisionId"] == decision, expected["decision"] == (find(decision)?.entry.model ?? "")
+      else { throw Issue.changed }
+      if decision.isEmpty {
+        id = try lightTarget()
+        // An older client expected this role to stay on its chat account.
+        // Do not redirect its input to a new service without the v2 contract.
+        guard id == chat || (expected["planningMode"] == "v2" && expected["operation"] == "text")
+        else { throw Issue.changed }
+      } else {
+        id = decision
+      }
     case .light:
-      guard !lightOff, expected["lightId"] == light else { throw Issue.changed }
-      id = light.isEmpty ? chat : light
+      guard !lightOff else { throw Issue.changed }
+      id = try lightTarget()
     }
-    guard let target = find(id), role == .decision || target.entry.canGenerate else { throw Issue.missing }
-    return (Connection(base: target.group.base, key: target.group.key), target.entry.model, id == chat)
+    guard let target = find(id) else { throw Issue.missing }
+    // A model name alone never authorizes a classification. Legacy callers
+    // could send a closed list in the system field without naming a protocol.
+    // Reject that ambiguous call rather than forwarding it as a text prompt.
+    let operation = expected["operation"] ?? "text"
+    let classifier = role == .decision && !decision.isEmpty && Self.supportsChoice(target.entry.model)
+    if operation == "choice" {
+      guard classifier, expected["planningMode"] == "v2" else { throw Issue.invalid }
+    } else {
+      guard operation == "text", !classifier || expected["operation"] != nil else { throw Issue.invalid }
+    }
+    return (Connection(base: target.group.base, key: target.group.key), target.entry.model, id == chat, operation)
   }
 }

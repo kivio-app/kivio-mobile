@@ -1,4 +1,5 @@
 import { corners, innerCorner } from './corners'
+import { ReservePaneSwipe } from './paneGesture'
 import { validGrants } from './projectBrief'
 import { launchPhone, readDirectory, readPlace, type DirectoryTab, type PhoneRoot, type Place } from './phonePlaces'
 import { desktopPalette } from './desktopPalette'
@@ -28,6 +29,7 @@ import {
   Animated,
   I18nManager,
   type ActivityIndicatorProps,
+  type PressableProps,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -798,17 +800,25 @@ export function SurfaceCard({ children, style }: { children: ReactNode; style?: 
 // Quiet top-bar filter chip ("全部电脑 ▾", "2 台在线 ▾").
 export const FilterPill = memo(function FilterPill({
   label,
+  accessibilityLabel,
+  expanded,
+  anchorRef,
   icon: Icon,
   active,
   chevron = true,
   maxWidth,
+  slide,
   onPress,
 }: {
   label: string
+  accessibilityLabel?: string
+  expanded?: boolean
+  anchorRef?: RefObject<ElementRef<typeof View> | null>
   icon?: LucideIcon
   active?: boolean
   chevron?: boolean
   maxWidth?: number
+  slide?: Pick<PressableProps, 'delayLongPress' | 'onLongPress' | 'onTouchStart' | 'onTouchMove' | 'onTouchEnd' | 'onTouchCancel'>
   onPress: () => void
 }) {
   const { c, feedback, reduceMotion } = useKit()
@@ -821,14 +831,20 @@ export const FilterPill = memo(function FilterPill({
   const springPress = useScalePress(reduceMotion, 0.97)
   const fg = active ? c.accent : c.secondary
   return (
-    <Animated.View style={[kitStyles.filterPillWrap, { transform: [{ scale: springPress.scale }] }]}>
+    <Animated.View
+      ref={anchorRef}
+      collapsable={anchorRef ? false : undefined}
+      style={[kitStyles.filterPillWrap, { transform: [{ scale: springPress.scale }] }]}
+    >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={label}
-        accessibilityState={{ selected: active }}
+        accessibilityLabel={accessibilityLabel ?? label}
+        accessibilityValue={accessibilityLabel ? { text: label } : undefined}
+        accessibilityState={{ selected: active, expanded }}
         hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
         android_ripple={androidRipple(c.hover)}
         {...press}
+        {...slide}
         onPressIn={() => {
           press.onPressIn?.()
           springPress.onPressIn()
@@ -847,7 +863,7 @@ export const FilterPill = memo(function FilterPill({
         <Txt kind="meta" numberOfLines={1} style={{ color: fg, fontWeight: '500', maxWidth: textMax }}>
           {label}
         </Txt>
-        {chevron && <ChevronDown size={12} color={fg} strokeWidth={1.75} />}
+        {chevron && <ChevronDown size={12} color={fg} strokeWidth={1.75} style={expanded ? { transform: [{ rotate: '180deg' }] } : undefined} />}
       </Pressable>
     </Animated.View>
   )
@@ -1201,6 +1217,7 @@ function InlineHeaderSearch({
 }) {
   const { c, dark, t, feedback, reduceMotion } = useKit()
   const atRoot = useContext(ListAtRoot)
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const [focused, setFocused] = useState(false)
   const inputRef = useRef<ElementRef<typeof TextInput>>(null)
   const [enter] = useState(() => new Animated.Value(reduceMotion ? 1 : 0))
@@ -1286,6 +1303,7 @@ function InlineHeaderSearch({
           <Search color={focused ? c.accent : c.muted} size={16} strokeWidth={1.85} />
           <TextInput
             ref={inputRef}
+            onTouchStart={reserveSwipe}
             autoFocus={autoFocus}
             value={value}
             onChangeText={onChange}
@@ -1960,6 +1978,7 @@ export function Toggle({
   disabled,
   testID,
 }: SwitchProps) {
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const { c, feedback, reduceMotion } = useKit()
   const on = !!value
   const blocked = !!disabled || !onValueChange
@@ -2016,6 +2035,7 @@ export function Toggle({
   return (
     <View
       pointerEvents={!onValueChange ? 'none' : 'auto'}
+      onTouchStart={blocked ? undefined : reserveSwipe}
       onStartShouldSetResponderCapture={({ nativeEvent: e }) => {
         origin.current =
           !blocked && e.touches.length === 1 ? { x: e.pageX, y: e.pageY, on, axis: 'undecided' } : undefined
@@ -2140,6 +2160,7 @@ export function SearchBar({
 }) {
   const { c, dark, t, reduceMotion } = useKit()
   const inSheet = useContext(InsideSheet)
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const [focused, focus] = useState(false)
   const inputRef = useRef<ElementRef<typeof TextInput>>(null)
   const skipEnter = reduceMotion || inSheet
@@ -2190,6 +2211,7 @@ export function SearchBar({
       <Search color={focused ? c.accent : c.muted} size={17} strokeWidth={1.75} />
       <TextInput
         ref={inputRef}
+        onTouchStart={reserveSwipe}
         disableFullscreenUI
         autoFocus={autoFocus}
         onSubmitEditing={onSubmit ?? (() => Keyboard.dismiss())}
@@ -2241,7 +2263,7 @@ export function Segments({
   noMargin?: boolean
   preference?: {label:string;width:number; minWidth:number}
 }) {
-  const { c, dark, feedback, reduceMotion } = useKit()
+  const { c, t, feedback, reduceMotion } = useKit()
   const choose = (i: number) => {
     if (i === index || i < 0 || i >= items.length) return
     feedback('select')
@@ -2250,118 +2272,58 @@ export function Segments({
   const { width, fontScale } = useWindowMetrics()
   const column = useContext(ListPaneWidth)
   const paneWidth = preference?.width ?? column ?? width
-  const perPill = (paneWidth - (noMargin ? 0 : 40) - 6) / Math.max(1, items.length)
+  const perPill = (paneWidth - (noMargin ? 0 : 40) - 8) / Math.max(1, items.length)
   const compact = preference
     ? perPill < preference.minWidth * fontScale
-    : paneWidth / fontScale < 290 || (variant === 'pill' && items.length >= 3 && perPill / fontScale < 96)
-  const vertical = compact && variant === 'pill'
-  const slider = useSegmentTrack(items.length,index,reduceMotion,choose,() => feedback('select'),vertical)
-  const round = variant === 'pill' && !compact
-  if (variant === 'pill')
-    return (
-      <View
-        {...slider.handlers}
-        style={{
-          marginHorizontal: noMargin ? 0 : 20,
-          marginVertical: preference ? 0 : 4,
-          padding: 3,
-          borderRadius: round ? corners.pill : corners.field,
-          borderCurve: 'continuous',
-          backgroundColor: c.surface,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: preference ? 'transparent' : c.border,
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-        }}
-      >
-        {slider.frame && (
-          <Animated.View
-            pointerEvents="none"
-            style={{
-              position: 'absolute',
-              ...(I18nManager.isRTL ? { end: vertical ? slider.frame.x : 0 } : { start: vertical ? slider.frame.x : 0 }),
-              top: vertical ? 0 : slider.frame.y,
-              width: slider.frame.width,
-              height: slider.frame.height,
-              borderRadius: round ? corners.pill : innerCorner(corners.field, 3),
-              borderCurve: 'continuous',
-              backgroundColor: c.card,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: dark ? 'rgba(255, 255, 255, 0.12)' : c.border,
-              boxShadow: `0 1px 3px ${c.shadow}`,
-              transform: vertical
-                ? [{ translateY: Animated.subtract(slider.track,slider.frame.height/2) }]
-                : [{ translateX: Animated.subtract(slider.track, slider.frame.width / 2) }],
-            }}
-          />
-        )}
-        {items.map((label, i) => (
-          <Pressable
-            key={label}
-            accessibilityRole={preference?'radio':'tab'}
-            accessibilityLabel={preference?preference.label+' '+label:undefined}
-            accessibilityState={preference?{ checked:index===i }:{selected:index===i}}
-            accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
-            onAccessibilityAction={(e) => {
-              if (e.nativeEvent.actionName === 'increment') choose(i + 1)
-              if (e.nativeEvent.actionName === 'decrement') choose(i - 1)
-            }}
-            onLayout={(e) => slider.measure(i, e.nativeEvent.layout)}
-            onPress={() => choose(i)}
-            style={({ pressed }) => [
-              styles.centered,
-              {
-                flex: compact ? undefined : 1,
-                flexGrow: 1,
-                flexBasis: compact ? '100%' : 0,
-                minWidth: touch,
-                minHeight: preference ? 40 : touch - 8,
-                paddingHorizontal: compact ? 10 : preference ? 3 : 6,
-                paddingVertical: 7,
-                borderRadius: round ? corners.pill : innerCorner(corners.field, 3),
-                borderCurve: 'continuous',
-                backgroundColor:
-                  !slider.frame && index === i ? c.card : 'transparent',
-                opacity: pressed ? 0.65 : 1,
-              },
-            ]}
-          >
-            <Txt
-              kind="label"
-              numberOfLines={compact ? 2 : 1}
-              adjustsFontSizeToFit={!compact}
-              minimumFontScale={0.82}
-              style={{
-                textAlign: 'center',
-                fontWeight: index === i ? '600' : '500',
-                ...(preference && {fontSize:13.5}),
-                color: index === i ? c.text : c.muted,
-              }}
-            >
-              {label}
-            </Txt>
-          </Pressable>
-        ))}
-      </View>
-    )
+    : paneWidth / fontScale < 290 || (items.length >= 3 && perPill / fontScale < 96)
+  const vertical = compact
+  const slider = useSegmentTrack(items.length,index,reduceMotion,choose,() => feedback('select'),vertical,true,JSON.stringify(items))
+  const round = !compact
   return (
     <View
       {...slider.handlers}
       style={{
-        paddingHorizontal: compact ? 12 : 14,
-        marginBottom: 4,
-        gap: compact ? 2 : 12,
-        borderBottomWidth: StyleSheet.hairlineWidth,
-        borderColor: c.border,
+        marginHorizontal: noMargin ? 0 : 20,
+        marginVertical: preference ? 0 : 4,
+        padding: 4,
+        borderRadius: round ? corners.pill : corners.field,
+        borderCurve: 'continuous',
+        backgroundColor: c.surface,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: preference ? 'transparent' : c.border,
         flexDirection: 'row',
         flexWrap: 'wrap',
       }}
     >
+      {slider.frame && (
+        <Animated.View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            ...(I18nManager.isRTL ? { end: vertical ? slider.frame.x : 0 } : { start: vertical ? slider.frame.x : 0 }),
+            top: vertical ? 0 : slider.frame.y,
+            width: slider.frame.width,
+            height: slider.frame.height,
+            borderRadius: round ? corners.pill : innerCorner(corners.field, 4),
+            borderCurve: 'continuous',
+            backgroundColor: c.dockActive,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: c.glassBorder,
+            boxShadow: `0 1px 3px ${c.shadow}`,
+            transform: vertical
+              ? [{ translateY: Animated.subtract(slider.track,slider.frame.height/2) }]
+              : [{ translateX: Animated.subtract(slider.track, slider.frame.width / 2) }],
+          }}
+        />
+      )}
       {items.map((label, i) => (
         <Pressable
           key={label}
-          accessibilityRole="tab"
-          accessibilityState={{ selected: index === i }}
+          {...slider.hold(i)}
+          accessibilityHint={t('长按滑动，松开选择', 'Hold and slide to select')}
+          accessibilityRole={preference?'radio':'tab'}
+          accessibilityLabel={preference?preference.label+' '+label:undefined}
+          accessibilityState={preference?{ checked:index===i }:{selected:index===i}}
           accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
           onAccessibilityAction={(e) => {
             if (e.nativeEvent.actionName === 'increment') choose(i + 1)
@@ -2372,64 +2334,37 @@ export function Segments({
           style={({ pressed }) => [
             styles.centered,
             {
+              flex: compact ? undefined : 1,
+              flexGrow: 1,
+              flexBasis: compact ? '100%' : 0,
               minWidth: touch,
-              maxWidth: '100%',
-              minHeight: touch - 2,
-              paddingHorizontal: 10,
-              paddingVertical: 9,
-              borderRadius: corners.inset,
+              minHeight: preference ? 40 : variant === 'tabs' ? touch - 2 : touch - 8,
+              paddingHorizontal: compact ? 10 : preference ? 3 : 6,
+              paddingVertical: 7,
+              borderRadius: round ? corners.pill : innerCorner(corners.field, 4),
               borderCurve: 'continuous',
-              backgroundColor: pressed ? c.hover : undefined,
+              backgroundColor:
+                !slider.frame && index === i ? c.dockActive : 'transparent',
+              opacity: pressed ? 0.85 : 1,
             },
           ]}
         >
-          <View style={styles.centered}>
-            {/* Hidden bold copy reserves the 600-weight width so selecting a tab never nudges its neighbors */}
-            <Txt
-              kind="label"
-              accessible={false}
-              accessibilityElementsHidden
-              importantForAccessibility="no-hide-descendants"
-              style={{
-                textAlign: 'center',
-                fontWeight: '600',
-                height: 0,
-                opacity: 0,
-              }}
-            >
-              {label}
-            </Txt>
-            <Txt
-              kind="label"
-              style={{
-                textAlign: 'center',
-                fontWeight: index === i ? '600' : '500',
-                color: index === i ? c.text : c.muted,
-              }}
-            >
-              {label}
-            </Txt>
-          </View>
+          <Txt
+            kind="label"
+            numberOfLines={compact ? 2 : 1}
+            adjustsFontSizeToFit={!compact}
+            minimumFontScale={0.82}
+            style={{
+              textAlign: 'center',
+              fontWeight: slider.highlighted === i ? '600' : '500',
+              ...(preference && {fontSize:13.5}),
+              color: slider.highlighted === i ? c.text : c.muted,
+            }}
+          >
+            {label}
+          </Txt>
         </Pressable>
       ))}
-      {slider.bottom != null && (() => {
-        const indicatorW = slider.frame ? Math.min(34, Math.max(20, Math.round(slider.frame.width * 0.48))) : 24
-        return (
-          <Animated.View
-            pointerEvents="none"
-            style={{
-              position: 'absolute',
-              ...(I18nManager.isRTL ? { end: 0 } : { start: 0 }),
-              top: slider.bottom - 2.5,
-              width: indicatorW,
-              height: 2.5,
-              borderRadius: corners.pill,
-              backgroundColor: c.prominent,
-              transform: [{ translateX: Animated.subtract(slider.track, indicatorW / 2) }],
-            }}
-          />
-        )
-      })()}
     </View>
   )
 }

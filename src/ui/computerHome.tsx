@@ -1,4 +1,5 @@
 import { corners } from './corners'
+import { ReservePaneSwipe } from './paneGesture'
 import { MotionPress as Pressable, usePopupTransition } from './phoneMotion'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -118,6 +119,7 @@ function DevicePicker({
 }) {
   const c = useColors(),
     { t, reduceMotion, feedback } = useKit()
+  const reserveSwipe = React.useContext(ReservePaneSwipe)
   const { fontScale } = useWindowDimensions()
   const [over, hover] = useState(-1)
   const [width, measure] = useState(320)
@@ -219,12 +221,14 @@ function DevicePicker({
         <>
           <NativePressable
             pointerEvents={opened ? 'auto' : 'none'}
+            onTouchStart={opened ? reserveSwipe : undefined}
             accessibilityLabel={t('收起设备列表', 'Close device list')}
             accessibilityRole="button"
             onPress={close}
             style={[StyleSheet.absoluteFill, { top, zIndex: 2 }]}
           />
           <Animated.View
+            onTouchStart={reserveSwipe}
             accessibilityViewIsModal={opened}
             pointerEvents={opened ? 'auto' : 'none'}
             importantForAccessibility={opened ? 'auto' : 'no-hide-descendants'}
@@ -304,6 +308,7 @@ function DevicePicker({
   )
 }
 export function ComputerHome({ go, manage, actions, panel, indexed }: Props) {
+  const reserveSwipe = React.useContext(ReservePaneSwipe)
   const { hosts, ready } = useDirectory()
   const { settings, change, preferencesReady, t, zh, notice, feedback } = useKit()
   const c = useColors()
@@ -527,6 +532,7 @@ export function ComputerHome({ go, manage, actions, panel, indexed }: Props) {
         >
           <Search size={16} color={c.sub} />
           <TextInput
+            onTouchStart={reserveSwipe}
             disableFullscreenUI
             accessibilityLabel={t('搜索对话', 'Search chats')}
             placeholder={at.kind !== 'all' ? t('搜索对话', 'Search chats')

@@ -66,6 +66,10 @@ type AnchorProps = {
   children: (close: Finish, maxHeight: number, keyboardOpen: boolean, landscape:boolean) => React.ReactNode
 }
 
+// A child's local layout can stay fixed while the popup moves from one
+// side of its anchor to the other. Window-relative hit tests must update.
+export const PopupPosition = React.createContext('')
+
 /** Move a short distance from the trigger. Keep the surface, content and
  * corners in one coordinate system as the keyboard changes the available area. */
 export function AnchorPopup({
@@ -232,7 +236,9 @@ export function AnchorPopup({
               flexShrink: 1,
             }}
           >
-            {children(close, placement.maxHeight, keyboard.open, landscape)}
+            <PopupPosition.Provider value={[placement.left, placement.line, placement.flip, measured].join('/')}>
+              {children(close, placement.maxHeight, keyboard.open, landscape)}
+            </PopupPosition.Provider>
           </View>
         </Animated.View>
       </View>

@@ -82,11 +82,20 @@ internal class LiveTurn(now:Long) {
     // receipt captions, and pronounce operators rather than relying on TTS.
     private val equation=Regex("""(-?[0-9.]+)([×÷+\-])(-?[0-9.]+) = (-?[0-9.]+)""")
     fun result(reply:OverlayReply):String{
-      if(reply.complete!=true || reply.receipts.none{it.kind=="calculate" && it.state=="done"})return excerpt(reply.raw)
-      return excerpt(reply.raw.lines().joinToString("。"){row->
+      val text=prose(reply.raw)
+      val verified=reply.complete==true && reply.receipts.any{it.kind=="calculate" && it.state=="done"}
+      val head=if(!verified)text else text.lines().joinToString("。"){row->
         val main=row.substringBefore(" · 已在 ")
         if(equation.matches(main) && row.endsWith(" 核对"))main else row
-      })
+      }
+      val answer=shorten(head+"\n"+prose(reply.after),248)
+      if(answer.isNotBlank())return answer
+      // For a chart-only answer, speak the same point and units shown by
+      // the card. Do not send the underlying JSON or tool records to speech.
+      val card=reply.visual?:return ""
+      if(!card.numeric)return shorten(card.title,248)
+      val index=reply.selected.index.takeIf{it in card.items.indices}?:card.focus
+      return shorten(card.title+" "+card.items[index].label+" "+card.label(index),248)
     }
     fun spoken(text:String,english:Boolean):String=equation.replace(text){m->
       val (a,op,b,answer)=m.destructured
@@ -98,7 +107,11 @@ internal class LiveTurn(now:Long) {
       }
       listOf(a,sign,b,if(english)"equals" else "等于",answer).joinToString(" ")
     }
-    fun excerpt(raw:String,limit:Int=248):String{
+    // Exclude entire code/table blocks before the length limit. A long failed
+    // card, including one fenced with tildes, must not displace its conclusion.
+    private fun prose(raw:String)=ReplyBlocks.split(raw).filterIsInstance<ReplyBlocks.Text>().joinToString("\n"){it.body}
+    fun excerpt(raw:String,limit:Int=248)=shorten(prose(raw),limit)
+    private fun shorten(raw:String,limit:Int):String{
       val clean=raw.take(1800)
         .replace(Regex("(?s)\u0060\u0060\u0060.*?(?:\u0060\u0060\u0060|$)")," ")
         .replace(Regex("!?\\[([^\\]]{0,180})]\\([^)]*\\)"),"$1")

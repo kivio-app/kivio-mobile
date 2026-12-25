@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { assignmentValue, automaticLightLabel, phoneModels, planningLabels, roleGroups } from './modelRoles'
+import { assignmentValue, automaticLightLabel, lightPlanningNote, phoneModels, planningLabels, roleGroups } from './modelRoles'
 
 const device = { id: 'd', model: 'qwen', endpoint: 'device' }
 const team = { id: 'a', service: 'work', name: 'Studio', model: 'shared', endpoint: 'https://a.invalid/v1' }
@@ -53,10 +53,11 @@ test('a disabled or removed lightweight provider never becomes an implicit selec
   assert.equal(roleGroups({ ...local, installed: true }, 'light').length, 2)
 })
 
-test('Luna is selectable for light work on Android and remains unavailable for chat', () => {
+test('Android offers Luna in all three roles from current and migrated catalogs', () => {
   const luna = { ...team, id: 'route', model: 'gpt-6-luna' }
-  const choices = phoneModels({ ...base, decisionOnly: [luna] })
-  assert.equal(roleGroups(choices, 'chat', 'luna').length, 0)
+  const choices = phoneModels({ ...base, profiles: [...profiles, luna], decisionOnly: [] })
+  assert.deepEqual(roleGroups(choices, 'chat', 'luna')[0].models, [luna])
+  assert.deepEqual(roleGroups(phoneModels({ ...base, decisionOnly: [luna] }), 'chat', 'luna')[0].models, [luna])
   assert.deepEqual(roleGroups(choices, 'light', 'luna')[0].models, [luna])
   for (const alias of ['decision', 'Luna', '决策']) {
     assert.deepEqual(roleGroups(choices, 'decision', alias)[0]?.models.map((m) => m.id), ['route'])
@@ -72,7 +73,7 @@ test('turning off the extra model leaves chat planning active and identifies dup
   assert.equal(planningLabels(original, zh).summary, '关闭 · 由 shared · Studio 规划')
   assert.equal(planningLabels(next, zh).whenOff, '由对话模型 shared · Family 规划')
   assert.equal(planningLabels(next, en).summary, 'Off · shared · Family handles planning')
-  assert.match(planningLabels(next, en).detail, /chat model can retry/)
+  assert.match(planningLabels(next, en).detail, /lightweight model follows chat/)
   assert.equal(next.assignments.decision, '')
 })
 
@@ -87,18 +88,50 @@ test('pinning the chat profile differs from using an independent planner with fa
   assert.equal(separate.assignments.decision, 'b')
 })
 
-test('a pinned lightweight Luna profile is independent from classification and planning', () => {
+test('Android Luna can choose actions and plan through its text endpoint or handle chat', () => {
   const luna = { ...team, id: 'route', model: 'vendor/GPT-6-Luna:latest' }
   const choices = phoneModels({ ...base, decisionOnly: [luna], prefs: { decisionProfile: 'route', lightProfile: 'route' } })
   const before = JSON.stringify(choices)
-  assert.match(planningLabels(choices, zh).summary, /已启用分类.*GPT-6-Luna.*shared.*Studio.*规划/)
-  assert.match(planningLabels(choices, en).detail, /only classifies.*shared.*Studio.*plans and replies/)
+  assert.match(planningLabels(choices, zh).summary, /已启用.*GPT-6-Luna.*规划/)
+  assert.match(planningLabels(choices, en).detail, /Decisions.*text endpoint.*complex tasks.*Studio.*retry/)
   assert.deepEqual(assignmentValue(choices, 'light'), { mode: 'fixed', item: luna })
   assert.equal(JSON.stringify(choices), before)
-  const invalid = phoneModels({ ...base, profile: 'route', decisionOnly: [luna], prefs: {} })
-  assert.equal(assignmentValue(invalid, 'chat').item, undefined)
-  assert.equal(assignmentValue(invalid, 'decision').item, undefined)
-  assert.equal(planningLabels(invalid, zh).summary, '关闭 · 暂无可用对话模型')
+  const chat = phoneModels({ ...base, profile: 'route', profiles: [...profiles, luna], prefs: {} })
+  assert.equal(assignmentValue(chat, 'chat').item, luna)
+  assert.equal(assignmentValue(chat, 'light').item, luna)
+  assert.match(planningLabels(chat, zh).summary, /GPT-6-Luna.*规划/)
+  const light = phoneModels({ ...base, decisionOnly: [luna], prefs: { lightProfile: 'route' } })
+  assert.match(planningLabels(light, zh).summary, /轻量模型.*GPT-6-Luna/)
+  assert.doesNotMatch(planningLabels(light, zh).detail, /仅分类|Decisions/)
+})
+
+test('Android displays the active planner after switching, disabling and losing a profile', () => {
+  const assigned = phoneModels(base)
+  assert.match(planningLabels(assigned, zh).summary, /Family/)
+  assert.match(planningLabels(assigned, zh).whenOff, /轻量模型 mini/)
+  const selected = phoneModels({ ...base, prefs: { lightProfile: 'b' } })
+  assert.match(planningLabels(selected, zh).summary, /轻量模型.*Family/)
+  assert.match(planningLabels(selected, en).detail, /Switching.*changes the planner/)
+  assert.match(lightPlanningNote(selected, zh)!, /独立决策模型优先.*任务内容/)
+  for (const lightProfile of ['off', '', 'missing', 'a']) {
+    const fallback = phoneModels({ ...base, prefs: { lightProfile } })
+    assert.match(planningLabels(fallback, zh).summary, /由 shared · Studio 规划/)
+  }
+  const stale = phoneModels({ ...base, prefs: { decisionProfile: 'missing', lightProfile: 'c' } })
+  assert.match(planningLabels(stale, zh).summary, /不可用.*轻量模型 mini/)
+  assert.equal(phoneModels({ ...base, active: true }).taskRunning, true)
+  assert.equal(phoneModels({ ...base, device: { background: 'task' } }).taskRunning, true)
+  assert.equal(selected.taskRunning, false)
+})
+
+test('on-device chat does not enable remote planning through either Android role', () => {
+  for (const decisionProfile of ['', 'b']) {
+    const choices = phoneModels({ ...base, profile: 'd', modelInstalled: true, prefs: { decisionProfile, lightProfile: 'c' } })
+    const labels = planningLabels(choices, zh)
+    assert.match(labels.summary, /qwen/)
+    assert.doesNotMatch(labels.summary + labels.whenOff, /mini|Family/)
+    assert.match(labels.detail, /不会自动联网/)
+  }
 })
 
 test('an unavailable local chat or missing planner cannot claim a successful planning path', () => {
@@ -108,7 +141,7 @@ test('an unavailable local chat or missing planner cannot claim a successful pla
   assert.match(planningLabels(phoneModels({ ...base, profile: 'd' }), en).summary, /Planning unavailable/)
   assert.equal(planningLabels({ ...noModel, installed: true }, zh).summary, '关闭 · 由 qwen 规划')
   const missing = phoneModels({ ...base, prefs: { decisionProfile: 'deleted' } })
-  assert.equal(planningLabels(missing, zh).summary, '已选模型不可用')
+  assert.match(planningLabels(missing, zh).summary, /已选模型不可用.*Studio/)
   assert.match(planningLabels(missing, en).detail, /Select another/)
 })
 
@@ -128,7 +161,7 @@ test('iOS reports actual Apple Intelligence availability independently of the de
   assert.match(planningLabels({ ...phoneModels(base), appleIntelligence: false }, zh).summary, /已启用.*Family/)
 })
 
-test('Luna aliases use the exact saved profile and no accidental opt-in on iOS', () => {
+test('Luna aliases use the exact saved profile in every iOS and Android role', () => {
   const a = { ...team, id: 'luna-a', model: 'vendor/GPT-6-Luna:latest' }
   const b = { ...personal, id: 'luna-b', model: a.model }
   const android = phoneModels({ ...base, decisionOnly: [a, b, a],
@@ -137,10 +170,21 @@ test('Luna aliases use the exact saved profile and no accidental opt-in on iOS',
   assert.equal(assignmentValue(android, 'light').item, b)
   assert.equal(assignmentValue(android, 'decision').item, a)
   assert.equal(assignmentValue(android, 'chat').item, team)
-  const ios = { ...android, lunaLight: undefined }
-  assert.deepEqual(roleGroups(ios, 'light', 'Luna'), [])
-  assert.equal(assignmentValue(ios, 'light').mode, 'missing')
+  const ios = { ...android, android: undefined, appleIntelligence: true }
+  for (const role of ['chat', 'light', 'decision'] as const)
+    assert.deepEqual(roleGroups(ios, role, 'Luna').flatMap(g => g.models), [a, b])
+  assert.match(planningLabels(ios, en).detail, /Decisions.*text endpoint/)
+  assert.match(lightPlanningNote(ios, en)!, /current request/)
+  const appleNoPlanner = { ...ios, assignments: { ...ios.assignments, decision: '', light: 'c' } }
+  assert.match(planningLabels(appleNoPlanner, en).summary, /Lightweight model mini/)
+  assert.equal(assignmentValue(ios, 'light').item, b)
   assert.equal(assignmentValue(ios, 'decision').item, a)
+  const old = { ...ios, legacyApple: true }
+  assert.deepEqual(roleGroups(old, 'chat', 'Luna'), [])
+  assert.deepEqual(roleGroups(old, 'light', 'Luna'), [])
+  assert.match(planningLabels(old, en).detail, /only classifies/)
+  assert.equal(lightPlanningNote(old, en), undefined)
+  assert.equal(assignmentValue(old, 'light').mode, 'missing')
   assert.equal(assignmentValue({ ...android, profiles: [team, a] }, 'light').mode, 'missing')
 })
 

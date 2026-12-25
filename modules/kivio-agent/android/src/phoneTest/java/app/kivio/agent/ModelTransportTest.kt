@@ -5,6 +5,7 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -67,6 +68,102 @@ class ModelTransportTest {
         .body(text.toResponseBody(type.toMediaType())).build()
     }.build()
     try{test(client,requests)}finally{client.dispatcher.executorService.shutdownNow();client.connectionPool.evictAll()}
+  }
+
+  @Test fun oneObjectiveReadsBeforeTheOtherIndexesFinishUsingTheSameThreeNetworkPermits(){
+    val queries=listOf(query("Boreal study"),query("Cedar study"),query("Atlas study"))
+    val slow=CountDownLatch(2)
+    val firstRead=CountDownLatch(1)
+    val overlap=AtomicInteger()
+    val active=AtomicInteger()
+    val peak=AtomicInteger()
+    val progress=CopyOnWriteArrayList<Int>()
+    val reviews=CopyOnWriteArrayList<String>()
+    withClient({request->
+      val n=active.incrementAndGet()
+      peak.updateAndGet{maxOf(it,n)}
+      try{
+        if(request.url.host==parallel){
+          val text=term(request)
+          if(text==queries.last().text){
+            slow.await(3,TimeUnit.SECONDS)
+            200 to rows(parallel,"atlas.dev","second.dev")
+          }else{
+            slow.countDown()
+            // A batch barrier would prevent the real page read until
+            // both these waits have expired. Do not assert on wall time.
+            if(firstRead.await(3,TimeUnit.SECONDS))overlap.incrementAndGet()
+            200 to rows(parallel,if(text==queries.first().text)"boreal.dev" else "cedar.dev")
+          }
+        }else{
+          if(request.url.host in setOf("atlas.dev","second.dev"))firstRead.countDown()
+          200 to "<main>Original report from "+request.url.host+".</main>"
+        }
+      }finally{active.decrementAndGet()}
+    }){client,calls->
+      val lookup=PublicLookup(client,10_000,SearchRoute.indexes(SearchRoute.Engine.PARALLEL))
+      val engine=object:TaskResearch.EarlySearch{
+        override fun discover(queries:List<PublicLookup.Query>,early:(Int,PublicPage)->Unit)=
+          lookup.discover(queries,{done,_->progress+=done},early)
+        override fun search(queries:List<PublicLookup.Query>):List<PublicPage> = error("unexpected extra search")
+        override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>)=lookup.readResults(query,hits)
+        override fun review(input:String):String{
+          val packet=JSONObject(input)
+          reviews+=packet.getString("originalQuery")
+          val sources=packet.getJSONArray("sources")
+          val ids=if(sources.length()==2)"[1,2]" else "[1]"
+          return if(sources.getJSONObject(0).has("body"))"""{"use":$ids}""" else """{"read":$ids}"""
+        }
+        override fun cancel()=lookup.cancel()
+      }
+      val log=RunTrace()
+      val result=TaskResearch.reviewAll(queries,null,engine,10_000,log)
+      assertEquals(2,overlap.get())
+      assertEquals(3,peak.get())
+      assertEquals(listOf(0,1,2,3),progress.toList())
+      assertEquals(7,calls.size)
+      assertEquals(queries.last().text,reviews.first())
+      assertTrue(result.all{it.verified && it.selectedByModel})
+      assertEquals(listOf(1,1,2),result.map{it.hits.size})
+      val trace=log.snapshot()
+      for((i,q) in queries.withIndex()){
+        assertEquals(2,reviews.count{it==q.text})
+        assertEquals(q.text,result[i].term)
+        assertEquals(q.text,trace.getJSONObject(i).getJSONArray("queries").getString(0))
+      }
+    }
+  }
+
+  @Test fun directReadsRetainEachFailureEvenBesideASuccessfulDocument(){
+    val q=query()
+    val route=pair()
+    val hits=listOf("slow.dev","good.dev","closed.dev").map{PublicHit("Exa · report","https://$it/doc")}
+    route.remember(hits)
+    route.fromExa(hits)
+    withClient({request->when(request.url.host){
+      "slow.dev"->throw java.net.SocketTimeoutException("private transport diagnostics")
+      "good.dev"->200 to "<main>Only this paragraph is visible.</main>"
+      "closed.dev"->403 to "no access"
+      else->error("unexpected request")
+    }}){client,calls->
+      val service=PublicLookup(client,12000,route)
+      val partial=service.readResults(q,hits.take(2))
+      assertTrue(partial.hasReadableContent)
+      assertEquals(mapOf(hits[0].url to PublicLookup.Failure.DOCUMENT_TIMEOUT),partial.readIssues)
+      assertTrue(partial.hits[0].body.isBlank() && partial.hits[1].body.isNotBlank())
+      assertTrue(partial.forAnswer().readIssues.isEmpty())
+      val both=service.readResults(q,listOf(hits[2],hits[0]))
+      assertFalse(both.hasReadableContent)
+      assertEquals(mapOf(hits[2].url to PublicLookup.Failure.DOCUMENT_RESTRICTED,
+        hits[0].url to PublicLookup.Failure.DOCUMENT_TIMEOUT),both.readIssues)
+      assertTrue(both.forAnswer().readIssues.isEmpty())
+      assertFalse(route.canExtract(hits[2].url))
+      assertTrue(route.canExtract(hits[0].url))
+      assertEquals(4,calls.size)
+      for(answer in listOf(partial,both).map{it.forAnswer().render(3000)}){
+        assertFalse("DOCUMENT_" in answer || "private transport" in answer || "网页正文读取超时" in answer)
+      }
+    }
   }
 
   @Test fun onlyASelectedPublisherLinkCanLeadFromAnOriginalPageToItsReleaseNotes(){
@@ -163,6 +260,144 @@ class ModelTransportTest {
     for(prompt in listOf("只在 site:publisher.dev 查","用必应查这份报告","检查我的私信")){
       val restricted=PublicSearch.planned(step,prompt)
       assertFalse(restricted.canSwitchIndex || restricted.allowService)
+    }
+  }
+
+  @Test fun aSiteSearchUsesOnlyThisGoalsPublicReceiptAndKeepsEarlierSourcesReadable(){
+    for(provider in listOf(exa,parallel)){
+      val route=SearchRoute.indexes(if(provider==exa)SearchRoute.Engine.EXA else SearchRoute.Engine.PARALLEL)
+      val q=query("Independent historical reports")
+      val words="archive 2018"
+      withClient({r->when(r.url.host){
+        provider->200 to if(term(r)==q.text)rows(provider,"publisher.dev","second.dev")
+          else rows(provider,"unrelated.dev","docs.publisher.dev")
+        "second.dev"->200 to "<main>Original historical correspondence, 2018.</main>"
+        else->error("Unexpected destination")
+      }}){client,calls->
+        val http=PublicLookup(client,12000,route)
+        val first=http.discover(listOf(q)).single()
+        var turn=0
+        val driver=object:TaskResearch.Engine{
+          override fun cancel(){}
+          override fun search(queries:List<PublicLookup.Query>):List<PublicPage>{
+            val next=queries.single()
+            assertEquals("site:publisher.dev $words",next.text)
+            assertTrue(next.canSwitchIndex && !next.allowBackup && !next.allowService)
+            return http.discover(queries)
+          }
+          override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>)=http.readResults(query,hits)
+          override fun review(input:String):String{
+            val packet=JSONObject(input)
+            val sources=packet.getJSONArray("sources")
+            return when(++turn){
+              1->{
+                assertTrue(sources.getJSONObject(0).getBoolean("canSearchSite"))
+                """{"searchSite":{"id":1,"query":"$words"}}"""
+              }
+              2->{
+                assertEquals("docs.publisher.dev",sources.getJSONObject(0).getString("host"))
+                assertFalse(input.contains("unrelated.dev"))
+                """{"read":[2]}"""
+              }
+              else->"""{"use":[2]}"""
+            }
+          }
+        }
+        val answer=ModelResearch(q,driver,ModelResearch.Budget(listOf(q)),{true},route){_,_->}.run(first)
+        assertTrue(answer.verified && "2018" in answer.hits.single().body)
+        assertEquals(listOf(provider,provider,"second.dev"),calls.map{it.url.host})
+        assertEquals(listOf(q.text,words),calls.take(2).map(::term))
+        for(req in calls.take(2)){
+          val args=JSONObject(okio.Buffer().also{req.body!!.writeTo(it)}.readUtf8())
+            .getJSONObject("params").getJSONObject("arguments")
+          assertEquals(term(req),args.getString("objective"))
+          assertFalse(args.toString().contains("本轮问题不外发"))
+        }
+      }
+    }
+  }
+
+  @Test fun modelSelectedPostsUseOnlyTheirPublicReceiptAndCanChangeSearchLanguage(){
+    val step=GoalStep("search","网页","Atlas feedback","在指定平台核对使用者的实际体验",requiredSite="x.com")
+    val q=PublicSearch.planned(step,"帮我看看 Atlas 在 x 上的评价怎么样")
+    assertTrue(q.siteAllowed() && q.postSite && !q.canSwitchIndex && !q.allowService)
+    val link="https://x.com/reviewer/status/123456789"
+    val route=pair()
+    withClient({r->when(r.url.host){
+      bing->200 to if(term(r)==q.text)rows(bing,"atlas.dev","github.com")
+        else """<ol id=b_results><li class=b_algo><h2><a href="$link">Experience</a></h2><div class=b_caption><p>Review highlights</p></div></li></ol>"""
+      "publish.x.com"->200 to """{"url":"$link","author_name":"Reviewer","html":"<blockquote class='twitter-tweet'><p>Atlas 桌面版界面不错，但内存占用偏高。</p></blockquote>"}"""
+      else->error("Unexpected destination")
+    }}){client,calls->
+      val http=PublicLookup(client,12000,route)
+      val first=http.discover(listOf(q)).single()
+      assertTrue(first.hits.isEmpty())
+      var turn=0
+      val reader=object:TaskResearch.Engine{
+        override fun cancel(){}
+        override fun search(queries:List<PublicLookup.Query>)=http.discover(queries)
+        override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>)=http.readResults(query,hits)
+        override fun review(input:String):String{
+          val packet=JSONObject(input)
+          assertEquals("x.com",packet.getString("site"))
+          assertFalse("帮我看看" in input || "github.com" in input || "atlas.dev" in input)
+          val sources=packet.getJSONArray("sources")
+          return when(++turn){
+            1->{
+              assertTrue(sources.length()==0 && packet.has("feedback"))
+              """{"query":"Atlas 使用体验"}"""
+            }
+            2->{
+              assertEquals("x.com",sources.getJSONObject(0).getString("host"))
+              assertTrue(sources.getJSONObject(0).getBoolean("canRead"))
+              """{"read":[1]}"""
+            }
+            else->{
+              assertTrue("内存占用" in sources.getJSONObject(0).getString("body"))
+              """{"use":[1]}"""
+            }
+          }
+        }
+      }
+      val result=ModelResearch(q,reader,ModelResearch.Budget(listOf(q)),{true},route){_,_->}.run(first)
+      assertTrue(result.verified && result.selectedByModel)
+      assertEquals(link,result.hits.single().url)
+      assertEquals(listOf(bing,bing,"publish.x.com"),calls.map{it.url.host})
+      assertEquals(listOf("site:x.com Atlas feedback","site:x.com Atlas 使用体验"),calls.take(2).map(::term))
+      assertEquals(link,calls.last().url.queryParameter("url"))
+      assertNull(calls.last().header("Authorization"))
+      for(bad in listOf("https://x.com/other/status/333","https://x.com/reviewer","$link?private=1")){
+        assertFalse(http.readResults(q,listOf(PublicHit("Unknown",bad))).verified)
+      }
+      assertEquals(3,calls.size)
+    }
+  }
+
+  @Test fun invalidOrDisallowedSourceFiltersNeverReachAnIndexOrACredentialsProvider(){
+    for(site in listOf("","dev","co.uk","localhost","127.0.0.1","x.com:443","x.com/name","https://x.com",
+        "x.com?user=a","my@x.com","x.com other.dev","site:x.com","private.local","127.1","user123456789.dev"))
+      assertFalse(site,PublicSearch.validSite(site))
+    for(site in listOf("forum.dev","x.com","TWITTER.COM","reviews.publisher.dev"))
+      assertTrue(site,PublicSearch.validSite(site))
+    val step=GoalStep("search","网页","Atlas review",requiredSite="x.com")
+    val accepted=PublicSearch.planned(step,"在 X 上查 Atlas")
+    val inline=PublicSearch.planned(step.copy(requiredSite="",value="site:x.com Atlas review"),"在 X 上查 Atlas")
+    assertEquals(accepted,inline)
+    val blocked=listOf("不要在 X 查 Atlas","查我的 X 私信","只用 X 客户端查 Atlas","查 Atlas 的一般资料",
+      "Use app-only search on X for Atlas","Avoid X, find Atlas elsewhere").map{
+      PublicSearch.planned(step,it)
+    }+listOf(accepted.copy(text="site:other.dev Atlas"),accepted.copy(text="site:x.com my private messages"),
+      PublicSearch.planned(step.copy(value="site:other.dev Atlas"),"在 X 上查 Atlas"),
+      PublicSearch.planned(step.copy(requiredSite="other.dev"),"限制 site:forum.dev 查 Atlas"),
+      PublicSearch.planned(step.copy(requiredSite=""),"限制 site:forum.dev 查 Atlas"),
+      PublicSearch.planned(step.copy(requiredSite="",value="site: other.dev Atlas"),"查 Atlas"))
+    withClient({error("No network allowed")}){client,calls->
+      val http=PublicLookup(client)
+      for(query in blocked){
+        assertFalse(query.text,query.siteAllowed())
+        assertTrue(http.discover(listOf(query)).single().hits.isEmpty())
+      }
+      assertTrue(calls.isEmpty())
     }
   }
 

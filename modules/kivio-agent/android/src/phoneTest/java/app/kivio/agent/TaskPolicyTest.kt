@@ -39,6 +39,17 @@ class TaskPolicyTest {
     assertEquals("root",fresh.copy(service="authorized",rootConfigured=true).availableMode)
     assertEquals("root",fresh.copy(rootConfigured=true).availableMode)
   }
+  @Test fun foregroundControlsDoNotDependOnPrivilegedBackendsOrNotificationPermission(){
+    for(service in listOf("absent","ready","stopped","authorized")){
+      val current=fresh.copy(service=service,controls=true,rootAvailable=true,systemDisplay=true)
+      assertEquals("lsposed",current.availableMode)
+      assertEquals("root",current.copy(rootConfigured=true).availableMode)
+      assertEquals(SetupStep.NOTIFICATIONS,current.step)
+      assertEquals(SetupStep.READY,current.visibleStep)
+      assertEquals(SetupStep.READY,current.copy(supported=false,systemDisplay=false).visibleStep)
+      assertEquals(SetupStep.RECONNECT,current.copy(controls=false,controlsEnabled=true).visibleStep)
+    }
+  }
   @Test fun shellDoesNotOverrideAnExistingRootReceiptEvenWhenSuIsHidden(){
     for(service in listOf("absent","stopped","ready","authorized")){
       for(visible in listOf(false,true)){

@@ -46,7 +46,7 @@ const native = requireNativeModule<{
   projectBrief?(text:string,expected:AppleProfile):Promise<string>
   starterPrompts?(text: string, expected: AppleProfile): Promise<string>
   reviewSkill?(text: string, expected: AppleProfile): Promise<string>
-  phoneModelRun?(text: string, system: string, decision: boolean, expected: AppleProfile): Promise<string>
+  phoneModelRun?(text: string, system: string, decision: boolean, expected: AppleRun): Promise<string>
   devicePlan?(text: string, system: string): Promise<string>
   deviceMaterialPlan?(text: string, system: string): Promise<string>
   cancelPhoneModel?(): Promise<void>
@@ -72,6 +72,7 @@ const native = requireNativeModule<{
 }>('KivioSystem')
 export type AppleProfile = {
   support: 'rust' | 'unavailable'
+  planningMode?: 'v2'
   catalog?: string
   revision?: string
   edited?: string
@@ -90,6 +91,7 @@ export type AppleProfile = {
   effort?: string
   nested?: 'yes' | 'no'
 }
+type AppleRun = AppleProfile & { operation: 'text' | 'choice' }
 export type AppleConfig = { revision: string } & (
   | { action: 'chat' | 'decision' | 'light'; id: string }
   | { action: 'group'; group: string; base: string; key: string; name: string; entries: string }
@@ -100,7 +102,7 @@ type AppleList = { revision: string; base: string; key: string; group: string }
 
 // Do not echo unrelated provider URLs and model catalogs across the native
 // bridge on every token-generating request.
-function appleExpected({ catalog, edited, ...expected }: AppleProfile) {
+function appleExpected<T extends AppleProfile>({ catalog, edited, ...expected }: T) {
   return expected
 }
 
@@ -118,7 +120,7 @@ export const appleDevice = {
   projectBrief: async (text:string,expected:AppleProfile) => native.projectBrief?.(text,appleExpected(expected)),
   starterPrompts: async (text: string, expected: AppleProfile) => native.starterPrompts?.(text, appleExpected(expected)),
   reviewSkill: async (text: string, expected: AppleProfile) => native.reviewSkill?.(text, appleExpected(expected)),
-  online: async (text: string, system: string, decision: boolean, expected: AppleProfile) =>
+  online: async (text: string, system: string, decision: boolean, expected: AppleRun) =>
     native.phoneModelRun?.(text, system, decision, appleExpected(expected)),
   plan: async (text: string, system: string, material = false) => material && native.deviceMaterialPlan
     ? native.deviceMaterialPlan(text, system)

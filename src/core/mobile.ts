@@ -4,7 +4,7 @@ import type { Catalog, Transport, Host as Registration } from '../../modules/kiv
 import { check, errorCode, id, integer, object, record, rows, str, time, unique } from './decode'
 import type { Mobile, State, Task, Upload } from './types'
 import { pendingRows, sameRequest } from './chat'
-import { isPlain } from './journal'
+import { isPlain, messageReceipt } from './journal'
 import { Session } from './session'
 import * as work from './work'
 import { desktopEffort } from './modelEffort'
@@ -760,7 +760,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
       const s = hosts.get(key)
       return !!s && s.state.environmentId === environmentId && s.canReleaseFollowUp(cid)
     },
-    async send(key, cid, text, uploads = [], skillId, onUploaded, clientMessageId) {
+    async send(key, cid, text, uploads = [], skillId, onUploaded, clientMessageId, handoff) {
       const s = session(key)
       check(text.trim() || uploads.length, 'INVALID')
       id(cid)
@@ -771,6 +771,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
       const userMessageId = validClientMsgId ?? 'msg_' + uuid()
       const host = s.state
       if (host.status !== 'online') {
+        check(!handoff, 'OFFLINE')
         check(
           stage >= 2 &&
             (host.status === 'offline' || host.status === 'connecting') &&
@@ -798,18 +799,29 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
         }
         try {
           if (isPlain(text)) {
-            await s.write({
+            const result = await s.write({
               command: 'chat_send_message',
               args,
               conversationId: cid,
               text,
               draftVersion,
               uploadVersion,
-            })
+            }, undefined, handoff?.beforeWrite)
+            // write() verifies the exact userMessageId before committing the receipt.
+            handoff?.received(object(result.value).success === true)
           } else {
             // Sensitive or signed inputs have no local retry path.
-            const value = object(await rpc('chat_send_message', args, uuid()))
-            check(value.success === true && object(value.conversation).id === cid, 'UNKNOWN')
+            handoff?.beforeWrite()
+            const value = object(await rpc('chat_send_message', args, uuid()).catch(error => {
+              // Same explicit rejection as a journalled message. A local
+              // STALE or a lost reply does not tell us whether it arrived.
+              if (handoff && errorCode(error) === 'STALE_RUN') throw new Error('REJECTED')
+              throw error
+            }))
+            if (handoff) {
+              messageReceipt(cid, userMessageId, value)
+              handoff.received(value.success === true)
+            } else check(value.success === true && object(value.conversation).id === cid, 'UNKNOWN')
             if (s.state.drafts[cid] === text && draftVersion === s.journal.draftVersion(cid))
               await s.journal.draft(cid, '')
             if (uploadVersion) await s.journal.draftUploads(cid, [], uploadVersion)
@@ -829,7 +841,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
     async createWorkspace(key, kind, name) {
       return session(key).createWorkspace(kind, name)
     },
-    async create(key, input) {
+    async create(key, input, beforeWrite) {
       const s = session(key)
       const { projectId, setId, agentId, model, providerId, reasoning } = input
       check(
@@ -841,7 +853,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
       return s.exclusive(target, async () => {
         const remote = agentId !== 'builtin' && agentId !== 'chat'
         const args = { projectId, setId, ...(!remote ? { model, providerId } : {}) }
-        const result = await s.write({ command: 'chat_create_conversation', args, conversationId: target })
+        const result = await s.write({ command: 'chat_create_conversation', args, conversationId: target }, undefined, beforeWrite)
         const cid = result.target
         const c = object(object(result.value).conversation)
         check(projectId ? c.project_id === projectId : c.set_id === setId, 'STALE')
@@ -860,7 +872,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
             command: 'chat_set_agent_runtime',
             args: { conversationId: cid, agentRuntime },
             conversationId: cid,
-          })
+          }, undefined, beforeWrite)
           const runtime = object(object(object(set.value).conversation).agent_runtime)
           check(
             runtime.kind === kind &&
@@ -874,6 +886,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
           // Older desktops ignore thinkingLevel during creation. Confirm the
           // selected provider/model even at default effort, before moving a draft.
           if (!remote && reasoning) {
+            beforeWrite?.()
             await s.request(true)(
               'chat_update_conversation',
               { conversationId: cid, thinkingLevel: reasoning },
@@ -895,14 +908,14 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
         return cid
       })
     },
-    async botChat(key, botId, title) {
+    async botChat(key, botId, title, beforeWrite) {
       const s = session(key)
       const bot = s.state.bots.find((b) => b.id === botId)
       check(bot, 'STALE')
       if (title === undefined && bot.homeConversationId) return bot.homeConversationId
       return s.exclusive('bot:' + botId, async () => {
         const op = title === undefined ? 'bots_open_home_chat' : 'bots_create_topic_chat'
-        const out = await s.write({ command: op, conversationId: botId, args: { botId, title } })
+        const out = await s.write({ command: op, conversationId: botId, args: { botId, title } }, undefined, beforeWrite)
         const c = object(object(out.value).conversation)
         check((c.bot_id ?? c.botId) === botId, 'STALE')
         void s.resync()

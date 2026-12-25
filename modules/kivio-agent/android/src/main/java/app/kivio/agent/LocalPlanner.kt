@@ -27,7 +27,11 @@ internal object LocalPlanner {
     }
     LocalIntent.resolve(intent,::review)?.let{return it}
     progress("正在选择本机工具","Choosing a device tool")
-    val apps=LocalGoal.vocabulary(goal,labels())
+    val installed=labels()
+    if(!steering && !afterCompletion){
+      LocalGoal.reviewedLauncher(goal,installed,select)?.let{return it}
+    }
+    val apps=LocalGoal.vocabulary(goal,installed)
     val code=choose(LocalGoal.policy,LocalGoal.samples(apps),LocalGoal.grammar(apps),LocalGoal.prefix)
     fun visibility():String{
       progress("正在确认执行屏幕","Checking which display to use")

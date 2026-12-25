@@ -1,5 +1,7 @@
 package app.kivio.agent
 
+import java.text.Normalizer
+
 /** What may be entered in an already verified search field. A query is data,
  * not a button caption. "更新" and "release" must work as search terms.
  * The model picks the query, language and native search operators. */
@@ -14,15 +16,96 @@ internal object PublicQuery {
   fun supports(app:String,request:String)=request.isNotBlank() &&
     TaskRouter.knownHandler("social",TargetApp(app,"")) && !privateText.containsMatchIn(request)
 
+  // A local search receipt cannot grant access to private terms or a web
+  // index. Ordinary titles may contain words such as "My" and "Me".
+  fun safeRecoveryText(text:String)=text.isNotBlank() && !privateText.containsMatchIn(text) &&
+    !PublicWeb.privateScope(text) && ScreenPrivacy.scrub(text)==text &&
+    !ScreenPrivacy.sensitiveCaption.containsMatchIn(text)
+
+  // Voice guidance appends a new line to the in-flight goal. Only relax
+  // line breaks for scope checks. A typed term must still be one literal.
+  fun safeRecoveryRequest(request:String)=safeRecoveryText(request.replace('\n',' ').replace('\r',' '))
+
   private val spaces=Regex("""[\s\p{Zs}]+""")
   fun key(v:String)=v.lowercase().trim().replace(spaces," ")
+
+  // Used only for repeat detection. Keep the actual spelling for receipts,
+  // ownership of an editor and verification of a result heading.
+  private val separators=Regex("""[\s\p{Z}\p{P}]+""")
+  fun attemptKey(value:String)=Normalizer.normalize(value,Normalizer.Form.NFKC)
+    .lowercase().replace(separators,"").ifEmpty{key(value)}
+
+  private val operator=Regex("""(?i)(?<![a-z0-9_])-?[a-z_]+[:：]\S+""")
+  private val tokens=Regex("""[\p{L}\p{M}\p{N}_+-]+""")
+  private val quoted=Regex("""["“‘「『《]([^"”’」』》]{2,48})["”’」』》]""")
+  private val spaced=Regex("""(?<=\s)\p{IsHan}{2,8}(?=\s)""")
+
+  // Keep adjacent scripts separate without guessing how to translate a name
+  // or which qualifiers to join it with. Every part is an original substring.
+  private fun parts(source:String)=sequence{
+    for(match in tokens.findAll(source)){
+      val token=match.value
+      var start=0
+      var script:Character.UnicodeScript?=null
+      var end=0
+      while(end<token.length){
+        val i=end
+        val code=token.codePointAt(i)
+        end+=Character.charCount(code)
+        if(!Character.isLetter(code))continue
+        val next=Character.UnicodeScript.of(code)
+        if(next==Character.UnicodeScript.COMMON)continue
+        if(script!=null && script!=next){
+          yield(token.substring(start,i))
+          start=i
+        }
+        script=next
+      }
+      yield(token.substring(start))
+    }
+  }
+
+  // Hints are optional planning input even before the first search. A
+  // confirmed query can delimit a name in unsegmented text, but cannot
+  // introduce a new subject, account selector or user preference.
+  fun termHints(app:String,goal:String,verified:List<String> = emptyList()):List<String>{
+    if(!supports(app,goal) || PublicWeb.privateScope(goal) || ScreenPrivacy.scrub(goal)!=goal ||
+       ScreenPrivacy.sensitiveCaption.containsMatchIn(goal))return emptyList()
+    fun clean(text:String)=ResearchReview.publicExtract(text,text.length).replace(operator," ")
+    val original=PublicSearch.sourceScope(PostExcerpt.lookupScope(goal))
+    val subject=clean(original)
+    if(subject.isBlank())return emptyList()
+    val hints=linkedMapOf<String,String>()
+    fun offer(raw:String){
+      val term=raw.trim(' ','-','_')
+      if(hints.size>=6 || term.length !in 2..48 || term.none(Char::isLetter) ||
+         term.lowercase() in common || term in emptyHan || PublicWeb.genericWord(term) ||
+         term !in original || !PublicWeb.indexTerm(term) || !allowed(app,goal,term))return
+      hints.putIfAbsent(attemptKey(term),term)
+    }
+    for(part in parts(subject))if(!han.containsMatchIn(part))offer(part)
+    quoted.findAll(subject).forEach{offer(it.groupValues[1])}
+    // An entire run of Han characters can be the user's whole instruction.
+    // Reuse only delimited portions or a confirmed term found in that run.
+    if(hints.isEmpty())spaced.findAll(subject).forEach{offer(it.value)}
+    for(query in verified){
+      if(!allowed(app,goal,query) || PublicWeb.privateScope(query))continue
+      for(part in parts(clean(query))){
+        if(!han.matches(part))continue
+        val exact=Regex("(?<![a-z0-9_])"+Regex.escape(part)+"(?![a-z0-9_])",RegexOption.IGNORE_CASE)
+        if(exact.containsMatchIn(subject))offer(part)
+      }
+    }
+    return hints.values.toList()
+  }
+
   fun allowed(app:String,request:String,value:String):Boolean{
     if(value.length !in 1..120 || value.isBlank() || value.any(Char::isISOControl))return false
     if(!supports(app,request))return value in request && NavigationGoal.safe(value)
     if(privateText.containsMatchIn(value) || ScreenPrivacy.scrub(value)!=value)return false
     // Privacy and app eligibility use the full goal. A reply-language
     // preference alone cannot anchor the text typed into a search field.
-    val subject=PublicSearch.sourceScope(request)
+    val subject=PublicSearch.sourceScope(PostExcerpt.lookupScope(request))
     if(subject.contains(value,true))return true
     // Keep a topical anchor when combining/translating terms. Page content
     // cannot redirect a search to an unrelated account or a private value.

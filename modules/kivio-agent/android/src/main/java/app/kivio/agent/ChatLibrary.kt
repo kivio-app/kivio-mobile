@@ -13,15 +13,24 @@ internal class ChatLibrary(private val db:SQLiteDatabase) {
       instructions TEXT NOT NULL DEFAULT '', collapsed INTEGER NOT NULL DEFAULT 0)""")
     db.execSQL("""CREATE TABLE IF NOT EXISTS chat_filing(
       chat TEXT PRIMARY KEY, folder TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0)""")
+    // Losing a project must not silently make its old history eligible
+    // for personal suggestions. Keep provenance across REPLACE of chats.
+    val hasDetached=db.rawQuery("PRAGMA table_info(chat_filing)",null).use{rows->
+      generateSequence{if(rows.moveToNext())rows.getString(1) else null}.any{it=="detached"}
+    }
+    if(!hasDetached)db.execSQL("ALTER TABLE chat_filing ADD COLUMN detached INTEGER NOT NULL DEFAULT 0")
     db.execSQL("CREATE INDEX IF NOT EXISTS filing_folder ON chat_filing(folder)")
     DesktopCopy.install(db)
   }
   var draft=""
     private set
   fun reset(){draft=""}
-  fun group(id:String)=db.rawQuery("SELECT folder FROM chat_filing WHERE chat=?",arrayOf(id)).use{
-    if(it.moveToFirst())it.getString(0) else ""
+  data class Location(val folder:String,val detached:Boolean=false)
+  fun location(id:String)=db.rawQuery("SELECT folder,detached FROM chat_filing WHERE chat=?",arrayOf(id)).use{
+    if(it.moveToFirst())Location(it.getString(0),it.getInt(1)!=0) else Location("")
   }
+  fun group(id:String)=location(id).folder
+  fun detached(id:String)=location(id).detached
   fun instructions(id:String)=if(id.isEmpty())"" else db.rawQuery(
     "SELECT instructions FROM phone_groups WHERE id=? AND kind='project'",arrayOf(id)).use{
     if(it.moveToFirst())it.getString(0) else ""
@@ -38,6 +47,12 @@ internal class ChatLibrary(private val db:SQLiteDatabase) {
   fun enter(chat:String){
     if(draft.isEmpty())return
     db.execSQL("INSERT INTO chat_filing(chat,folder) VALUES (?,?)",arrayOf(chat,draft))
+  }
+  fun fork(source:String,target:String){
+    val folder=group(source)
+    if(folder.isNotEmpty())move(folder,listOf(target))
+    else db.execSQL("""INSERT INTO chat_filing(chat,detached)
+      SELECT ?,detached FROM chat_filing WHERE chat=? AND detached<>0""",arrayOf(target,source))
   }
   fun forget(ids:List<String>){
     for(id in ids){
@@ -73,7 +88,7 @@ internal class ChatLibrary(private val db:SQLiteDatabase) {
       "remove"->{
         check(db.delete("phone_groups","id=?",arrayOf(id))==1)
         DesktopCopy.drop(db,id)
-        db.execSQL("UPDATE chat_filing SET folder='' WHERE folder=?",arrayOf(id))
+        db.execSQL("UPDATE chat_filing SET folder='',detached=1 WHERE folder=?",arrayOf(id))
       }
       "move"->move(id,ids)
       "archive"->for(chat in ids){
@@ -89,7 +104,9 @@ internal class ChatLibrary(private val db:SQLiteDatabase) {
     require(id.isEmpty()||exists(id))
     for(chat in ids){
       db.execSQL("INSERT OR IGNORE INTO chat_filing(chat) VALUES(?)",arrayOf(chat))
-      db.execSQL("UPDATE chat_filing SET folder=? WHERE chat=?",arrayOf(id,chat))
+      // An explicit move into a named destination adopts the new scope.
+      db.execSQL("UPDATE chat_filing SET folder=?,detached=CASE WHEN ?<>'' THEN 0 WHEN folder<>'' THEN 1 ELSE detached END WHERE chat=?",
+        arrayOf(id,id,chat))
     }
     if(id.isNotBlank())db.execSQL("UPDATE phone_groups SET collapsed=0 WHERE id=?",arrayOf(id))
   }

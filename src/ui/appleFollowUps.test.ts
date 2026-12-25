@@ -251,6 +251,7 @@ test('no automatic sends or guidance after changing conversation, Bot, model or 
     followUpRoute('next', 'model-bot', 'sensitive'),
     followUpRoute('thread', 'different', 'sensitive'),
     followUpRoute('thread', 'model-bot', 'always'),
+    followUpRoute('thread', 'model-bot', 'sensitive', 'new-light-planner'),
   ]) {
     const q = new AppleFollowUps()
     q.offer(route, 'private')

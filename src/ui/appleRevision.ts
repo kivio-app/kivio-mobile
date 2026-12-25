@@ -60,6 +60,7 @@ export function reviseAppleThread(
       metrics,
       chartIndex,
       chartTable,
+      chartBase,
       servings,
     }, i): AppleTurn => ({
       id,
@@ -77,6 +78,7 @@ export function reviseAppleThread(
       metrics,
       chartIndex,
       chartTable,
+      chartBase,
       servings,
     }),
   )

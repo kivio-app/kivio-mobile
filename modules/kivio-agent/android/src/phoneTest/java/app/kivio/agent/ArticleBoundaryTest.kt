@@ -8,6 +8,49 @@ class ArticleBoundaryTest {
   private fun article(rest:String)=PublicHit("Report","https://publisher.dev/report",
     body="Opening ".padEnd(3200,'a'),remainingText=rest)
 
+  @Test fun aTransportBoundaryDoesNotDropTheEndOfAnOrdinaryOrMultibyteSentence(){
+    val start="。本次更新包含 Little Ardia".padStart(3200,'文')
+    val tail=" 在 3.14.159 版加入的分组功能。"
+    val more="下一条记录。"+"其他内容".repeat(5000)
+    val original=article(tail+more).copy(body=start)
+    for(expand in listOf(false,true)){
+      val hit=ArticleWindows.opening(original,2,expand)
+      assertEquals(start+tail,hit.body)
+      assertEquals(more,hit.remainingText)
+      assertFalse(hit.sourceTruncated)
+      val reader=ArticleWindows(hit)
+      assertEquals(start+tail,reader.receipt().body)
+      while(true)reader.show(reader.next(null)?:break)
+      assertEquals(start+tail+more,reader.receipt().body)
+    }
+  }
+
+  @Test fun aCompressedOpeningCanFinishItsSentenceAndStillKeepTheTail(){
+    val start="Opening. Little Ardia".padStart(299,'x')
+    val end=" adds workspaces in v2.1.3 today."
+    val text=start+end+" Other notes. ".repeat(180)+"Final statement."
+    val excerpt=ReadPassages(listOf(text),emptyList()).render(text,400)
+    assertTrue(excerpt.length<=400)
+    assertTrue(excerpt.startsWith(start+end))
+    assertTrue(excerpt.endsWith("Final statement."))
+  }
+
+  @Test fun aShortExactQuoteRetainsItsSentenceWithoutBorrowingUnreviewedWords(){
+    val claim="This build ships v3.14.159 with improved support for 🌏."
+    val text="Opening. ".repeat(160)+claim+" Later entries. ".repeat(160)
+    val reader=ArticleWindows(article("Unreviewed conclusion.").copy(body=text))
+    reader.keep("v3.14.159")
+    val hit=reader.receipt()
+    val passages=checkNotNull(hit.passages)
+    for(size in 1..500){
+      val selected=passages.render(hit.body,size)
+      assertTrue(selected.length<=size)
+      assertEquals(selected,selected.toByteArray().toString(Charsets.UTF_8))
+      if(size>=150)assertTrue(claim in selected)
+      assertFalse("Unreviewed" in selected)
+    }
+  }
+
   @Test fun aLocatedSectionFinishesItsSentenceAndKeepsTheFollowingHeading(){
     val preceding="Never selected".padEnd(7500,'x')
     val lead="Security Considerations. Access authentication will be discussed in a"

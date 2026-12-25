@@ -59,7 +59,8 @@ internal data class TaskHelp(
     fun planning(failure:PlanFailure,english:Boolean):TaskHelp?{
       if(failure.kind in setOf("cancelled","locked"))return null
       val title=when(failure.kind){
-        "format","empty","context"->if(english)"What should I focus on?" else "最需要我完成哪一步？"
+        "format","empty"->if(english)"Retry this request?" else "重新规划这次请求？"
+        "context"->if(english)"What should I focus on?" else "最需要我完成哪一步？"
         else->if(english)"I couldn’t start this task" else "任务还没开始"
       }
       return TaskHelp(title,failure.describe(english),

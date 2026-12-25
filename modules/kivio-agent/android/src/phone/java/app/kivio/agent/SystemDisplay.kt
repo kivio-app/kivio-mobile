@@ -17,6 +17,7 @@ internal class DisplayBinding<S:Any,H:Any>(val service:S) {
   private var closed=false
   private var pending:String?=null
   private var since=0L
+  private var lastReconnect:Long?=null
   @Volatile var host:H?=null
     private set
   @Volatile var scoped=false
@@ -44,6 +45,18 @@ internal class DisplayBinding<S:Any,H:Any>(val service:S) {
     return true
   }
   @Synchronized fun lost(worker:H){if(host===worker)host=null}
+  // The module service can remain bound after losing just its display worker.
+  // Recheck its scope once before suggesting another backend. Never retry a
+  // lease, launch or gesture here, and never do IPC under the binding lock.
+  fun disconnected(worker:H,now:Long,recheck:(S)->Unit){
+    synchronized(this){
+      if(host!==worker)return
+      host=null
+      if(closed || !scoped || lastReconnect?.let{now-it in 0L until TTL}==true)return
+      lastReconnect=now
+    }
+    recheck(service)
+  }
   // A live Binder is not proof the user still selected the system scope.
   // Read it on the display worker, outside the binding lock. A delayed
   // negative reply must never clear a newer host.
@@ -69,7 +82,7 @@ internal object SystemDisplay {
   val ready get()=binding?.let{it.scoped && it.host?.binder?.isBinderAlive==true}==true
 
   private class Worker(val binder:IBinder):IBinder.DeathRecipient {
-    override fun binderDied(){binding?.lost(this)}
+    override fun binderDied(){binding?.disconnected(this,SystemClock.elapsedRealtime(),::probe)}
     fun unlink(){runCatching{binder.unlinkToDeath(this,0)}}
   }
 

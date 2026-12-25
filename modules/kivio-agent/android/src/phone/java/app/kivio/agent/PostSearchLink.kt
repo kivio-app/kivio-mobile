@@ -40,7 +40,7 @@ internal class PostSearchLink {
   private var resolved=false
   private var displayBlocked=false
   val checking get()=pending!=null
-  fun attempted(value:String)=PublicQuery.key(value) in issued
+  fun attempted(value:String)=issued.any{PublicQuery.attemptKey(value)==PublicQuery.attemptKey(it)}
 
   // Keep the one-shot terms across a pause. The offer, pending launch,
   // display check and editor all have to be acquired again on the live page.
@@ -188,9 +188,9 @@ internal class PostSearchLink {
     private fun validQuery(goal:String,value:String)=value.trim()==value && value!=goal &&
       RunTrace.validQuery("X",value) && !nonQuery.containsMatchIn(value) &&
       !ScreenPrivacy.sensitiveCaption.containsMatchIn(value) && PublicQuery.allowed(PACKAGE,goal,value) &&
-      PublicWeb.Topic(goal).mentions(value)
+      PublicWeb.Topic(PostExcerpt.lookupScope(goal)).mentions(value)
     private fun inScope(page:ObservedPage,goal:String)=page.app==PACKAGE && page.window>=0 &&
-      !goal.contains("site:",true) && PostExcerpt.scoped(page,goal) && PublicWeb.Topic(goal).hasTerms
+      !goal.contains("site:",true) && PostExcerpt.scoped(page,goal) && PublicWeb.Topic(PostExcerpt.lookupScope(goal)).hasTerms
     private fun hasPendingField(page:ObservedPage)=page.nodes.any{it.kind=="search" && it.context.isNotBlank()} &&
       PostResultPage.query(page)==null
     fun eligible(page:ObservedPage,goal:String)=inScope(page,goal) && !hasPendingField(page)

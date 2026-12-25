@@ -177,7 +177,7 @@ internal class ProviderChoices(
       val value=when {
         data.size==0 -> t("从服务商获取列表，或输入模型 ID。","Fetch a list from this provider or enter a model ID.")
         search.text.toString().trim().lowercase() in setOf("decision","decisions","决策","决策模型","gpt-6-luna") && !onlyPicked ->
-          t("列表中没有专用决策模型。使用 OpenAI Decisions 时，需服务支持 gpt-6-luna。","No dedicated model is listed. OpenAI Decisions requires access to gpt-6-luna.")
+          t("列表中没有匹配的模型。普通对话模型也可以规划任务。","No matching models. Chat models can also plan tasks.")
         else -> t("没有匹配的模型","No matching models")
       }
       rows.put(label(value,14,secondary).apply {

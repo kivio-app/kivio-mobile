@@ -67,7 +67,23 @@ export type ReplyPerformance = {
   decodeTokens?:number
   source?:'plan'|'actions'
 }
+export type ArtImage = { id: string; uri: string; width: number; height: number; parent?: string }
+export type PhoneArt = {
+  status: 'review' | 'running' | 'done' | 'partial' | 'failed' | 'cancelled'
+  profile: string
+  ticket?: string
+  model: string
+  provider: string
+  prompt: string
+  secondPrompt?: string
+  size: string
+  count: number
+  reference?: ArtImage
+  images?: ArtImage[]
+  usage?: { total_tokens?: number; input_tokens?: number; output_tokens?: number; prompt_tokens?: number; completion_tokens?: number }
+}
 export type Turn = Partial<Progress> & {
+  art?: PhoneArt
   citations?: { url: string; title: string; kind: 'body' | 'snippet' | 'title' | 'unknown' }[]
   performance?: ReplyPerformance
   privateResult?:boolean
@@ -87,6 +103,7 @@ export type Turn = Partial<Progress> & {
   metrics?: Record<string, [number, number]>
   servings?: number
   chartIndex?: number
+  chartBase?: number
   chartTable?: boolean
   toolsExpanded?:boolean
   toolDetails?:number[]
@@ -99,7 +116,9 @@ export type Turn = Partial<Progress> & {
   duration?: number
   device?: boolean
 }
-export type Profile = { name?: string; service?: string; id: string; model: string; endpoint: string }
+export type Profile = { name?: string; service?: string; id: string; model: string; endpoint: string; chatgptAccount?: string }
+export type ChatGPTAccount = { id: string; label: string; connected: boolean }
+export type ChatGPTOperation = 'login' | 'models' | 'select' | 'logout' | 'usage'
 export type BotOrigin = {
   device:string
   bot:string
@@ -119,6 +138,8 @@ export type PhoneBot = {
 }
 export type PhoneGroup = { id:string; name:string; kind:'project'|'set'; pinned:boolean; collapsed:boolean; instructions:string }
 export type PhoneView = {
+  chatgpt?: { accounts: ChatGPTAccount[]; active?: string; limited?: boolean }
+  artModels?: {id:string; name:string; model:string}[]
   webServices?: {profile:string;engine:string}[]
   regionalSearch?: boolean
   decisionOnly?: Profile[]
@@ -194,7 +215,7 @@ export type PhoneView = {
   active: boolean
   turns: Turn[]
   sources?: Record<string, string>
-  history: { profile?: string; starterEligible?: boolean; folder:string; archived:boolean; bot: string; id: string; title: string; model: string; updated: number; pinned: boolean }[]
+  history: { profile?: string; starterEligible?: boolean; starterQuestion?: string; folder:string; archived:boolean; bot: string; id: string; title: string; model: string; updated: number; pinned: boolean }[]
   files: string[]
   problem?: string
 }
@@ -210,6 +231,7 @@ type Bridge = {
   stop(): Promise<void>
   stopCurrent(record:string):Promise<void>
   select(id: string): Promise<void>
+  chatExcerpt?(id: string, updated: number): Promise<string>
   library(op:string,body:string):Promise<string>
   deleteChat(id: string): Promise<void>
   settings(mode: string): Promise<boolean>
@@ -253,6 +275,10 @@ type Bridge = {
   provision(): Promise<void>
   taskStatus(): Promise<string>
   resourceProgress(): Promise<string>
+  phoneUpdate?(operation: 'check' | 'pick' | 'download' | 'install' | 'settings', ticket: string): Promise<string>
+  art?(op: string, raw: string): Promise<string>
+  chatgpt?(op: ChatGPTOperation, raw: string): Promise<string>
+  cancelChatgpt?(): Promise<void>
   document(name: string): Promise<string | null>
   checkRuntime(): Promise<string>
 }

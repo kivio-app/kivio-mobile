@@ -25,6 +25,10 @@ internal data class FollowUp(
 internal fun guidedPrompt(previous:String,extra:String)=
   previous.trim()+"\n\n用户追加引导（如有冲突，以最新要求为准）\n"+extra.trim()
 
+// Only a whole user utterance can stop the task it was addressed to.
+private val cancelWords=Regex("""(?:算了|取消|停下|停止|别查了|不用了|别继续了|不用查了|取消发送|(?:别|不要|不用)(?:再)?发(?:送)?|cancel|stop|never mind|nevermind|(?:do not|don['’]t) send)[吧啊了\s。.!！]*""",RegexOption.IGNORE_CASE)
+internal fun cancelsTask(text:String)=cancelWords.matches(text.trim())
+
 /** Immutable, so a failed SQLite statement never consumes a message. */
 internal class FollowUps(val entries:List<FollowUp> = emptyList()) {
   fun publicValues()=JSONArray(entries.map{it.publicValue()})

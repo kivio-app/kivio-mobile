@@ -5,12 +5,17 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.graphics.*
 import android.os.Build
+import android.text.TextUtils.TruncateAt
 import android.view.*
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import kotlin.math.*
 
-internal enum class OrbMode { LISTEN, SEND, WORK, SPEAK, WAIT }
+internal enum class OrbMode {
+  LISTEN, SEND, WORK, SPEAK, WAIT;
+
+  fun followsTail(value:String)=(this==LISTEN || this==SEND) && value.isNotBlank()
+}
 
 /** A movable child of the system's currently visible assistant window.
  * No permanent overlay, background permission or independent task state.
@@ -72,8 +77,8 @@ internal class AssistantOrb(
       }
       glow.setOnLongClickListener{fold(!compact);true}
       captionView.gravity=Gravity.CENTER_VERTICAL
-      captionView.maxLines=1
-      captionView.ellipsize=android.text.TextUtils.TruncateAt.END
+      captionView.setSingleLine(true)
+      captionView.ellipsize=TruncateAt.END
       captionView.setPadding(px(6),0,px(5),0)
       captionView.setKivioClickListener{if(!compact)expand()}
       captionView.setOnLongClickListener{fold(true);true}
@@ -312,6 +317,9 @@ internal class AssistantOrb(
     return dragging
   }
 
+  fun shown()=!removed && pill.isAttachedToWindow && pill.isShown && pill.windowVisibility==View.VISIBLE &&
+    pill.alpha>.1f && pill.width>0 && pill.height>0 && pill.getGlobalVisibleRect(android.graphics.Rect())
+
   fun region(region:Region){
     region.setEmpty()
     if(removed || !pill.isShown || pill.width==0)return
@@ -321,8 +329,11 @@ internal class AssistantOrb(
 
   fun voice(rms:Float=0f,recognized:Boolean=false) = glow.sample(rms,recognized)
   fun quiet(){glow.active=false}
-  fun update(next:OrbMode,text:String){
+  fun update(next:OrbMode,value:String,whenBlank:()->String={""}){
     if(removed)return
+    // The same words can switch from dictation to a hint. Only change how the view clips them.
+    captionView.ellipsize=if(next.followsTail(value))TruncateAt.START else TruncateAt.END
+    val text=value.ifBlank(whenBlank)
     if(captionView.text.toString()!=text){
       captionView.text=text
       captionView.contentDescription=ui.t("展开助手","Open assistant")+" · "+text

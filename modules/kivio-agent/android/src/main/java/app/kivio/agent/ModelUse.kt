@@ -3,12 +3,12 @@ package app.kivio.agent
 /** Classify known protocol families, not user instructions. Unknown IDs remain
  * available for compatible custom gateways via their manual model field. */
 internal enum class ModelUse(val title:String,val shortLabel:String) {
-  DECISION("决策 / 轻量","Decisions / Light"), CHAT("对话 / 决策","Chat"), INPUT("语音识别","ASR"), OUTPUT("语音朗读","TTS"), LIVE("实时对话","Live"), OTHER("其他接口","Other");
+  CHAT("对话 / 决策","Chat"), INPUT("语音识别","ASR"), OUTPUT("语音朗读","TTS"), LIVE("实时对话","Live"), IMAGE("图片生成","Images"), OTHER("其他接口","Other");
   companion object {
     fun name(id:String)=id.substringAfterLast('/').substringBefore(':').trim().lowercase()
     fun of(id:String):ModelUse {
       val name=name(id)
-      if(name=="gpt-6-luna")return DECISION
+      if(name.startsWith("gpt-image") && ImageService.supports(id))return IMAGE
       return when {
         name.contains("transcrib") || name.contains("transcript") || name.contains("whisper") ||
           name.contains("seedasr") || name.contains("sauc") || name.startsWith("nova-") ||
@@ -27,7 +27,8 @@ internal enum class ModelUse(val title:String,val shortLabel:String) {
       if(id.contains(q,true)) return true
       val kind=of(id)
       if(kind!=CHAT && (kind.title.contains(q,true) || kind.shortLabel.contains(q,true)))return true
-      return (kind==DECISION &&
+      if(kind==IMAGE && listOf("生图","绘图","图片生成","图像生成","image generation").any{it.contains(q,true)})return true
+      return (name(id)==DecisionRoute.MODEL &&
         listOf("decision","decisions","决策","决策模型","openai decisions","轻量模型","lightweight").any{it.contains(q,true)})
     }
     fun canChat(id:String)=id.isNotBlank() && of(id)==CHAT

@@ -1,4 +1,5 @@
 use super::*;
+mod image;
 
 #[test]
 fn tool_observations_do_not_masquerade_as_attachments() {
@@ -127,6 +128,7 @@ fn provider(endpoint: String) -> Provider {
         key: "test-token-never-store".into(),
         effort: None,
         nested_effort: false,
+        chatgpt: false,
     }
 }
 

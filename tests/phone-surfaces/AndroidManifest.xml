@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.kivio.fixtures"
+    android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
+    <application android:label="Kivio 离线场景" android:allowBackup="false" android:usesCleartextTraffic="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar" android:supportsRtl="true">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".WeatherActivity" android:exported="true" android:label="逐时天气"/>
+        <activity android:name=".SocialActivity" android:exported="true" android:label="公开帖子" android:windowSoftInputMode="adjustResize"/>
+        <activity android:name=".SettingsActivity" android:exported="true" android:label="时钟设置"/>
+        <activity android:name=".ReaderActivity" android:exported="true" android:label="网页阅读" android:windowSoftInputMode="adjustResize"/>
+    </application>
+</manifest>

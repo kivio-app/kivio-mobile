@@ -21,6 +21,76 @@ class SharedResearchTest {
     override fun search(queries:List<PublicLookup.Query>)=queries.map{PublicPage(it.source,it.text)}
   }
 
+  @Test fun singleMixedLegacyAndDuplicateLookupsKeepTheirExistingPath(){
+    assertTrue(TaskResearch.canReviewEarly(listOf(left,right)))
+    assertFalse(TaskResearch.canReviewEarly(listOf(left)))
+    assertFalse(TaskResearch.canReviewEarly(listOf(left,left)))
+    assertFalse(TaskResearch.canReviewEarly(listOf(left,PublicLookup.Query("网页","regular"))))
+    assertFalse(TaskResearch.canReviewEarly(listOf(left,PublicLookup.Query("GitHub","sample"))))
+  }
+
+  @Test fun timeoutDuringDiscoveryKeepsAnAlreadyReviewedSiblingAndIgnoresLateCallbacks(){
+    val released=CountDownLatch(1)
+    val exited=CountDownLatch(1)
+    val calls=CopyOnWriteArrayList<String>()
+    val done=page(right,preview(right).copy(body="A real report."))
+    val reader=object:Reader(),TaskResearch.EarlySearch{
+      override fun discover(queries:List<PublicLookup.Query>,early:(Int,PublicPage)->Unit):List<PublicPage>{
+        early(0,done) // Wrong objective.
+        early(1,done)
+        early(1,done)
+        released.await(5,TimeUnit.SECONDS)
+        early(0,page(left,preview(left).copy(body="A late result.")))
+        exited.countDown()
+        return listOf(page(left),done)
+      }
+      override fun review(input:String):String{
+        calls+=JSONObject(input).getString("originalQuery")
+        return """{"use":[1]}"""
+      }
+      override fun cancel(){released.countDown()}
+    }
+    val log=RunTrace()
+    val result=TaskResearch.reviewAll(listOf(left,right),null,reader,1200,log)
+    assertTrue(exited.await(2,TimeUnit.SECONDS))
+    assertEquals(listOf(right.text),calls.toList())
+    assertEquals("网页核对超时",result.first().unavailable)
+    assertTrue(result.first().hits.isEmpty())
+    assertTrue(result.last().verified && result.last().selectedByModel)
+    assertFalse(log.snapshot().getJSONObject(0).has("queries"))
+  }
+
+  @Test fun revokedDiscoveryCancelsTheInFlightReviewBeforeItsProposedSearch(){
+    val entered=CountDownLatch(1)
+    val released=CountDownLatch(1)
+    val exited=CountDownLatch(1)
+    val calls=CopyOnWriteArrayList<String>()
+    val reader=object:Reader(),TaskResearch.EarlySearch{
+      override fun discover(queries:List<PublicLookup.Query>,early:(Int,PublicPage)->Unit):List<PublicPage>{
+        early(1,page(right,preview(right)))
+        entered.await(3,TimeUnit.SECONDS)
+        throw java.util.concurrent.CancellationException()
+      }
+      override fun review(input:String):String{
+        entered.countDown()
+        released.await(3,TimeUnit.SECONDS)
+        exited.countDown()
+        return """{"query":"unwanted extra search"}"""
+      }
+      override fun search(queries:List<PublicLookup.Query>):List<PublicPage>{
+        calls.addAll(queries.map{it.text})
+        return emptyList()
+      }
+      override fun cancel(){released.countDown()}
+    }
+    try{
+      TaskResearch.reviewAll(listOf(left,right),null,reader,6000,null)
+      fail("Revoked batch was delivered")
+    }catch(_:java.util.concurrent.CancellationException){}
+    assertTrue(exited.await(2,TimeUnit.SECONDS))
+    assertTrue(calls.isEmpty())
+  }
+
   @Test fun separateLookupsAndSeparateReadsAreNotNegations(){
     val step=GoalStep("search","网页","publisher report")
     for(prompt in listOf("分别查两家公司的公开资料","分別查两个项目","请分别看两个项目")){
@@ -65,6 +135,44 @@ class SharedResearchTest {
       assertTrue(answer.verified && answer.selectedByModel)
       assertEquals(queries[i].text,answer.term)
       assertEquals(sources[i].hits.map{it.copy(body="Original "+it.url)},answer.hits)
+    }
+  }
+
+  @Test fun aSharedFailureUsesEachObjectivesOwnSourceNumberAndTitle(){
+    val calls=CopyOnWriteArrayList<String>()
+    val observed=java.util.concurrent.ConcurrentHashMap<String,JSONObject>()
+    val entered=CountDownLatch(2)
+    val reader=object:Reader(){
+      override fun review(input:String):String{
+        val packet=JSONObject(input)
+        val term=packet.getString("originalQuery")
+        if(packet.getJSONArray("attempts").length()==1)return """{"read":[1,2]}"""
+        observed[term]=packet
+        return if(term==left.text)"""{"use":[2]}""" else """{"use":[1]}"""
+      }
+      override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>):PublicPage{
+        calls.addAll(hits.map{it.url})
+        entered.countDown()
+        check(entered.await(2,TimeUnit.SECONDS))
+        val errors=if(hits.any{it.url==shared})mapOf(shared to PublicLookup.Failure.DOCUMENT_DNS_FAILED) else emptyMap()
+        return PublicPage(query.source,query.text,hits.map{
+          if(it.url==shared)it else it.copy(body="Original "+query.text)
+        },readIssues=errors)
+      }
+    }
+    val pages=listOf(page(left,preview(left),preview(left,"https://publisher.dev/first")),
+      page(right,preview(right,"https://publisher.dev/second"),preview(right)))
+    val answers=TaskResearch.reviewAll(listOf(left,right),pages,reader,6000,null)
+    assertEquals(3,calls.size)
+    assertEquals(1,calls.count{it==shared})
+    for((i,target) in listOf(left,right).withIndex()){
+      val packet=observed.getValue(target.text)
+      val failed=packet.getJSONArray("sources").getJSONObject(i)
+      assertEquals(i+1,failed.getInt("id"))
+      assertEquals(preview(target).label,failed.getString("title"))
+      assertEquals("DOCUMENT_DNS_FAILED",failed.getString("lastReadIssue"))
+      assertEquals("Original "+target.text,answers[i].hits.single().body)
+      assertTrue(answers[i].verified && answers[i].readIssues.isEmpty())
     }
   }
 

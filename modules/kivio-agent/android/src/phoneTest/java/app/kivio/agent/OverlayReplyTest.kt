@@ -58,6 +58,52 @@ class OverlayReplyTest {
   private val version = "https://github.com/team/project/releases/tag/v1.3.0"
   private val hn = "https://news.ycombinator.com/item?id=456"
   private val wiki = "https://en.wikipedia.org/?curid=42"
+
+  @Test fun footnotesUseNativeNumbersAcrossFragmentsAndKeepUnknownUrlsInert(){
+    val raw="结论 [1] 与 [3]($repo)[$wiki]($wiki)，见 <$repo>。\n`$repo` ![image]($repo) $wiki#fake"
+    val sources=linkedMapOf(repo to "[2] github.com",wiki to "[1] en.wikipedia.org")
+    val reply=OverlayReply(raw,sources)
+    val result=reply.compact()
+    assertEquals(listOf(repo,wiki,repo),result.links.map{it.url})
+    assertTrue(result.links.all{it.footnote})
+    assertEquals(listOf("[2]","[1]","[2]"),result.links.map{result.text.substring(it.start,it.end)})
+    assertTrue(result.text.startsWith("结论 [1] 与 [2]\u2009[1]，见 [2]。"))
+    assertTrue(result.text.endsWith("`$repo` ![image]($repo) $wiki#fake"))
+    assertEquals(listOf(wiki,repo),reply.footnotes().map{it.url})
+    assertEquals("[2]",reply.copy(raw=repo).compact().text)
+    assertEquals(raw,reply.raw)
+  }
+
+  @Test fun savedVoiceTurnRestoresItsOwnCitationsIncludingAnEmptyOrPrivateList(){
+    val trace=RunTrace().apply{page(PublicPage("网页","release",listOf(PublicHit("Release",version,"Notes"))))}
+    val turn=org.json.JSONObject().put("text","阅读 $version").put("activity",trace.snapshot())
+    SourceCitations.attach(turn)
+    fun restore()=OverlayReply.fromTurn("chat",turn,emptyMap())
+    val reply=restore()
+    assertEquals("阅读 [1]",reply.compact().text)
+    assertEquals("[1] github.com",reply.footnotes().single().label)
+    assertEquals(version,reply.footnotes().single().url)
+    turn.put("privateResult",true)
+    assertTrue(OverlayReply.fromTurn("chat",turn,reply.sources).sources.isEmpty())
+    turn.remove("privateResult")
+    turn.put("citations",org.json.JSONArray())
+    assertTrue(OverlayReply.fromTurn("chat",turn,reply.sources).sources.isEmpty())
+  }
+
+  @Test fun footerOnlyReplacesAnEntireRecognizedBibliography(){
+    val body="说明 $repo"
+    val raw="$body\n\n### 参考来源\n- [1]($repo)\n- <$wiki>"
+    val reply=OverlayReply(raw,mapOf(repo to "[1] github.com",wiki to "[2] en.wikipedia.org"))
+    assertEquals(body,reply.visibleProse(raw))
+    assertEquals(raw,reply.copyText(reply.selected))
+    val between="| A | B |\n| 1 | 2 |\n\n**来源链接：**\n- <$repo>\n- [2]($wiki)\n- <$repo>\n\n**注意**\n保留"
+    assertEquals("| A | B |\n| 1 | 2 |\n<$repo><$wiki>\n\n**注意**\n保留",reply.visibleProse(between))
+    val example="~~~\n$between\n~~~"
+    assertEquals(example,reply.visibleProse(example))
+    for(mixed in listOf("$raw\n$hn","$raw\n保留备注","$body\nSources\n![]($repo)","$body\n$wiki")){
+      assertEquals(mixed,reply.visibleProse(mixed))
+    }
+  }
   private fun evidence() = GoalEvidence().apply {
     add(PublicPage("GitHub 仓库", "NVIDIA/NOCA", listOf(PublicHit("NOCA", repo))))
     add(PublicPage("GitHub Release", "team/project", listOf(PublicHit("release", version))))

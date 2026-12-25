@@ -5,13 +5,12 @@ import { useAppActive, useScreenFocused } from './motionClock'
 import { findNearby } from '../../modules/kivio-transport'
 import { discoverComputers } from './peerDiscovery'
 import type { NearbyComputer } from '../../modules/kivio-transport/nearby'
-import { Platform, View, Text, ScrollView, TextInput, RefreshControl } from 'react-native'
+import { Platform, View, Text, ScrollView, RefreshControl } from 'react-native'
 import {
   Bot,
   FolderOpen,
   GitCompareArrows,
   Terminal,
-  MessageSquare,
   Monitor,
   RefreshCw,
   ScanQrCode,
@@ -20,13 +19,12 @@ import {
   ChevronRight,
   UserRound,
   ArrowRightLeft,
-  BookOpen,
 } from 'lucide-react-native'
 import { platform } from './catalog'
-import { mobile, type Host } from '../core'
+import { mobile } from '../core'
 import { deviceStatus, pairingInstructions, problem, useDirectory, type Target } from './flow'
 import { linkExpired, linkNotice } from './linkStatus'
-import { Group, Icon, Item, PlainList, row, useColors } from './phoneKit'
+import { Group, Item, PlainList, row, useColors } from './phoneKit'
 import { Button, Field, useKit } from './kit'
 import { visibleDestinations, type Dispatch, type Destination } from './phoneRemote'
 
@@ -182,8 +180,6 @@ export function Segments({
 export type ComputerLink = Target | { phonePair: true | 'link' | 'scan' }
 type Props = {
   go: (target: ComputerLink) => void
-  sync?: (host: Host, category?: 'bot') => void
-  bots?: boolean
 }
 
 export function useComputerRefresh() {
@@ -489,139 +485,57 @@ export function ConnectStart({ go }: Props) {
   )
 }
 
-export function Computers({ go, bots, sync }: Props) {
+export function Computers({ go }: Props) {
   const c = useColors(),
     { t } = useKit()
   const directory = useDirectory()
   const { hosts, account } = directory
   const { refresh, refreshing } = useComputerRefresh()
-  const [filter, search] = useState('')
   if (!hosts.length) return <ConnectStart go={go} />
   return (
     <ScrollView
       keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: bots ? 105 : 32 }}
+      contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 32 }}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={c.sub} />}
     >
       <PlainList>
-        {bots ? (
-          <>
-            <View style={[row, { gap: 8, marginTop: 14 }]}>
-              <TextInput
-                accessibilityLabel={t('搜索电脑上的 Bot', 'Find a desktop Bot')}
-                placeholder={t('搜索电脑上的 Bot', 'Find a desktop Bot')}
-                placeholderTextColor={c.sub}
-                value={filter}
-                onChangeText={search}
-                style={{
-                  flex: 1,
-                  backgroundColor: c.surface,
-                  color: c.text,
-                  borderRadius: corners.pill,
-                  paddingHorizontal: 13,
-                  height: 44,
-                }}
-              />
-              <Icon
-                icon={RefreshCw}
-                label={t('刷新', 'Refresh')}
-                disabled={refreshing}
-                onPress={() => void refresh()}
-              />
-            </View>
-            {hosts.map((h) => {
-              const people = h.bots
-                .filter((b) => b.name.toLowerCase().includes(filter.trim().toLowerCase()))
-                .sort((a, b) => (b.needsYouCount || 0) - (a.needsYouCount || 0))
-              return (
-                <Group key={h.key} title={h.label || h.machine}>
-                  {h.status !== 'online' ? (
-                    <Item
-                      icon={Monitor}
-                      title={t('检查连接', 'Check connection')}
-                      sub={deviceStatus(h, t)}
-                      onPress={() => go({ hostId: h.key })}
-                    />
-                  ) : people.length ? (
-                    people.map((b) => (
-                      <Item
-                        key={b.id}
-                        title={b.name}
-                        icon={Bot}
-                        sub={
-                          b.paused
-                            ? t('已暂停', 'Paused')
-                            : b.needsYouCount
-                              ? t(b.needsYouCount + ' 项待处理', b.needsYouCount + ' pending')
-                              : b.preview
-                        }
-                        onPress={() => go({ hostId: h.key, phoneBotId: b.id })}
-                        right={
-                          b.homeConversationId && !b.paused ? (
-                            <Icon
-                              icon={MessageSquare}
-                              label={t('与' + b.name + '对话', 'Chat with ' + b.name)}
-                              onPress={() => go({ hostId: h.key, conversationId: b.homeConversationId })}
-                            />
-                          ) : undefined
-                        }
-                      />
-                    ))
-                  ) : (
-                    <Item
-                      title={
-                        filter ? t('没有匹配的 Bot', 'No matches') : t('暂无可用的 Bot', 'No Bots available')
-                      }
-                    />
-                  )}
-                  {sync && (
-                    <Item icon={BookOpen} title={t('同步 Bots', 'Sync Bots')} onPress={() => sync(h, 'bot')} />
-                  )}
-                </Group>
-              )
-            })}
-          </>
-        ) : (
-          <>
-            <Group title={t('我的电脑', 'My computers')}>
-              {hosts.map((h) => (
-                <Item
-                  key={h.key}
-                  icon={Monitor}
-                  title={h.label || h.machine}
-                  sub={[
-                    platform(h.os),
-                    h.kind === 'link' ? 'Kivio Link' : h.lanAddress ? t('局域网直连', 'Direct LAN') : 'HTTPS',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                  value={deviceStatus(h, t)}
-                  onPress={() => go({ hostId: h.key })}
-                />
-              ))}
-            </Group>
-            <Group title={t('添加电脑', 'Add a computer')}>
-              <Item
-                icon={Cloud}
-                title={
-                  account
-                    ? t('Kivio Link 账号', 'Kivio Link account')
-                    : t('登录 Kivio Link', 'Sign in with Kivio Link')
-                }
-                sub={account ? (linkExpired(directory) ? t('登录已过期', 'Session expired') : t('已登录', 'Signed in'))
-                  + ' · ' + (account.email || account.relay) : undefined}
-                onPress={() => go({ phonePair: 'link' })}
-              />
-              <Item
-                icon={ScanQrCode}
-                title={t('扫码连接', 'Scan QR code')}
-                onPress={() => go({ phonePair: 'scan' })}
-              />
-            </Group>
-            {(Platform.OS === 'android' || account) && (
-              <NearbyResults key={JSON.stringify([account?.relay, account?.email])} go={go} onDevices />
-            )}
-          </>
+        <Group title={t('我的电脑', 'My computers')}>
+          {hosts.map((h) => (
+            <Item
+              key={h.key}
+              icon={Monitor}
+              title={h.label || h.machine}
+              sub={[
+                platform(h.os),
+                h.kind === 'link' ? 'Kivio Link' : h.lanAddress ? t('局域网直连', 'Direct LAN') : 'HTTPS',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+              value={deviceStatus(h, t)}
+              onPress={() => go({ hostId: h.key })}
+            />
+          ))}
+        </Group>
+        <Group title={t('添加电脑', 'Add a computer')}>
+          <Item
+            icon={Cloud}
+            title={
+              account
+                ? t('Kivio Link 账号', 'Kivio Link account')
+                : t('登录 Kivio Link', 'Sign in with Kivio Link')
+            }
+            sub={account ? (linkExpired(directory) ? t('登录已过期', 'Session expired') : t('已登录', 'Signed in'))
+              + ' · ' + (account.email || account.relay) : undefined}
+            onPress={() => go({ phonePair: 'link' })}
+          />
+          <Item
+            icon={ScanQrCode}
+            title={t('扫码连接', 'Scan QR code')}
+            onPress={() => go({ phonePair: 'scan' })}
+          />
+        </Group>
+        {(Platform.OS === 'android' || account) && (
+          <NearbyResults key={JSON.stringify([account?.relay, account?.email])} go={go} onDevices />
         )}
       </PlainList>
     </ScrollView>

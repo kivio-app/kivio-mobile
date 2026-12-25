@@ -2,7 +2,7 @@ import type { Turn } from '../../modules/kivio-agent'
 
 type Display = Pick<
   Turn,
-  'marked' | 'metrics' | 'servings' | 'chartIndex' | 'chartTable' | 'toolsExpanded' | 'toolDetails'
+  'marked' | 'metrics' | 'servings' | 'chartIndex' | 'chartTable' | 'chartBase' | 'toolsExpanded' | 'toolDetails'
 >
 
 function indices(value: unknown, cap: number) {
@@ -50,10 +50,14 @@ export function displayChange(key: 'mark' | 'replyView', raw: string): Display |
       if (!Number.isSafeInteger(v.servings) || v.servings < 1 || v.servings > 99) return
       patch.servings = v.servings
     }
-    if ('chartIndex' in v || 'chartTable' in v) {
+    if ('chartIndex' in v || 'chartTable' in v || 'chartBase' in v) {
       if (!Number.isInteger(v.chartIndex) || v.chartIndex < 0 || v.chartIndex >= 10 || typeof v.chartTable !== 'boolean') return
       patch.chartIndex = v.chartIndex
       patch.chartTable = v.chartTable
+      if ('chartBase' in v) {
+        if (!Number.isInteger(v.chartBase) || v.chartBase < -1 || v.chartBase >= 10) return
+        patch.chartBase = v.chartBase
+      }
     }
     if (typeof v.toolsExpanded === 'boolean') patch.toolsExpanded = v.toolsExpanded
     if ('toolDetails' in v) {

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-pub(super) fn dedicated(id: &str) -> bool {
+pub(super) fn supports_choice(id: &str) -> bool {
     id.rsplit('/')
         .next()
         .unwrap_or_default()
@@ -141,8 +141,8 @@ mod tests {
     const CHOICES: &str = r#"[{"value":"plan","description":"other"},{"value":"shortcut_1","description":"morning"}]"#;
     #[test]
     fn accepts_only_known_decision_families_and_typed_options() {
-        assert!(dedicated("openai/GPT-6-LUNA:online"));
-        assert!(!dedicated("team/gpt-6-luna-text"));
+        assert!(supports_choice("openai/GPT-6-LUNA:online"));
+        assert!(!supports_choice("team/gpt-6-luna-text"));
         assert!(options(CHOICES).is_ok());
         for bad in [
             "plan",
@@ -245,6 +245,7 @@ mod tests {
                 key: "dummy-test".into(),
                 effort: None,
                 nested_effort: false,
+                chatgpt: false,
             }),
         };
         let response = tokio::runtime::Builder::new_current_thread()

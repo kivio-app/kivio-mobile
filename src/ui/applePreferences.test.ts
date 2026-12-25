@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {appleEfforts,extractEfforts,initialApplePrefs,restoreApplePrefs,upsertThread} from './applePreferences'
+import {appleChatAccess,appleEfforts,extractEfforts,initialApplePrefs,restoreApplePrefs,upsertThread} from './applePreferences'
+import {appleDirectory} from './appleDirectory'
 import {selectedReply,assistantPolicy} from './appleAssistant'
 import {emptyBook,builtins,blankSkill} from './phoneSkills'
 import {appleSpeechOrigin, type AppleTurn} from './appleTurn'
@@ -108,8 +109,8 @@ test('iOS sends only enabled descriptions until the model chooses a private skil
 test('iOS keeps accepted event identities and original titles when restoring a thread',()=>{
  const action={kind:'event' as const,title:'QA',location:'London',start:123,end:234}
  const t:AppleTurn={id:1,question:'First',reply:{text:'Calendar',actions:[action]},applied:[action],scope:'qa',marked:[1]}
- const first=upsertThread([],'a','bot',[t])
- const next=upsertThread(first,'a','bot',[t,{...t,id:2,question:'Second'}])
+ const first=upsertThread([],'a','',[t])
+ const next=upsertThread(first,'a','',[t,{...t,id:2,question:'Second'}])
  const list=restoreApplePrefs(JSON.stringify({...initialApplePrefs(),threads:next}))
  assert.equal(list.threads.length,1)
  assert.equal(list.threads[0].title,'First')
@@ -117,4 +118,32 @@ test('iOS keeps accepted event identities and original titles when restoring a t
  assert.ok(item.applied.includes(item.reply.actions[0]))
  assert.deepEqual(item.marked,[1])
  assert.throws(()=>restoreApplePrefs('{"threads":10}'))
+})
+
+test('iOS keeps earlier Bot conversations searchable and read-only without reusing their role or skill book', () => {
+  const previous = JSON.stringify(['model', 'old'])
+  const main = JSON.stringify(['model', ''])
+  const turn: AppleTurn = { id: 1, question: 'Question', scope: previous,
+    reply: { text: 'Previous answer', actions: [] }, applied: [] }
+  const restored = restoreApplePrefs(JSON.stringify({
+    ...initialApplePrefs(), memory: 'phone note',
+    bots: { old: { id: 'old', name: 'Archive', role: 'PRIVATE', memory: 'hidden', items: '', paused: false } },
+    books: { [previous]: emptyBook(previous), [main]: emptyBook(main) },
+    threads: [{ id: 'legacy', title: 'Earlier chat', bot: 'old', folder: 'project', turns: [turn] }],
+  }))
+  const old = restored.threads[0]
+  assert.equal(appleDirectory(restored, 'recent', 'Archive', new Set()).rows.length, 1)
+  assert.equal(old.turns[0].reply.text, 'Previous answer')
+  assert.deepEqual(appleChatAccess('model', old), { scope: main, readonly: true })
+  assert.equal(upsertThread(restored.threads, old.id, '', [turn]), restored.threads)
+  assert.equal(upsertThread(restored.threads, 'new', old.bot, [turn]), restored.threads)
+  const access = appleChatAccess('model')
+  const ordinary = upsertThread(restored.threads, 'new', '', [{ ...turn, scope: access.scope }])
+  assert.deepEqual(appleChatAccess('model', ordinary[0]), { scope: main, readonly: false })
+  assert.equal(ordinary[1], old)
+  assert.equal(old.folder, 'project')
+  assert.equal(restored.books[previous].scope, previous)
+  const policy = assistantPolicy('plan', true, restored.books[access.scope], undefined, undefined, true, restored.memory)
+  assert.match(policy.system, /phone note/)
+  assert.doesNotMatch(policy.system, /PRIVATE|hidden/)
 })

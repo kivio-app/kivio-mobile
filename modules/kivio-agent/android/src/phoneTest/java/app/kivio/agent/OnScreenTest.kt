@@ -22,6 +22,19 @@ class OnScreenTest {
     assertTrue(task.assessmentFailure(service,2).contains("重试 2 次"))
     assertFalse(task.sent)
   }
+  @Test fun ambiguousResponsePermitsOneFreshReadAndNoWriteOrPermanentRetry(){
+    for(code in listOf(0,200)){
+      val failure=DecisionError("no model reply","request",code)
+      assertNull(observationDelay(failure,0))
+      assertEquals(850L,observationDelay(failure,0,true))
+      assertNull(observationDelay(failure,1,true))
+    }
+    for(code in listOf(400,401,403,404,413,429,501))
+      assertNull(observationDelay(DecisionError("blocked","request",code),0,true))
+    for(kind in listOf("auth","limit","context","cancelled",""))
+      assertNull(observationDelay(DecisionError("blocked",kind),0,true))
+  }
+
   @Test fun onlyBoundedObservationFailuresAreRetryable(){
     val network=DecisionError("连接失败，请检查网络、服务地址和 HTTPS 证书。")
     assertEquals(850L,observationDelay(network,0))

@@ -1,6 +1,6 @@
 import type { AppleProfile } from '../system'
 import type { AppleMode } from './appleTask'
-import { decisionOnly, type ModelChoices, type ModelSource } from './modelRoles'
+import { isLuna, type ModelChoices, type ModelSource } from './modelRoles'
 
 export type AppleGroup = ModelSource & { entries: { id: string; model: string; levels: string }[] }
 
@@ -57,6 +57,7 @@ export function appleGroups(profile: AppleProfile): AppleGroup[] {
 export function appleModels(profile: AppleProfile, groups: AppleGroup[], deviceLabel: string): ModelChoices {
   return {
     installed: true,
+    legacyApple: profile.planningMode !== 'v2',
     profiles: [
       { id: 'device', model: deviceLabel, endpoint: 'device' },
       ...groups.flatMap((g) =>
@@ -77,16 +78,46 @@ export function appleModels(profile: AppleProfile, groups: AppleGroup[], deviceL
   }
 }
 
+// Native settings supply IDs for individual accounts. Sharing a model name
+// or an endpoint never grants a planner access to conversation history.
+export function applePlanner(p: AppleProfile) {
+  if (p.support !== 'rust' || p.enabled !== 'yes' || !p.model) return
+  if (p.decisionId && p.decision) {
+    const shared = p.decisionId === p.chatId
+    if (shared && p.decision !== p.model) return
+    return { id: p.decisionId, model: p.decision, role: 'decision' as const, shared }
+  }
+  if (p.planningMode !== 'v2') {
+    // A few older bridges provided only a name. Never infer an explicit
+    // choice operation, or send text to an implicit Decisions endpoint.
+    if (p.decisionId === undefined && p.decision && p.decision !== p.model && !isLuna(p.decision))
+      return { id: '', model: p.decision, role: 'decision' as const, shared: false }
+    return
+  }
+  if (p.decisionId === '' && p.lightOff !== 'yes' && p.lightId && p.lightId !== 'off' &&
+      p.lightId !== p.chatId && p.light && p.lightBase)
+    return { id: p.lightId, model: p.light, role: 'light' as const, shared: false }
+}
+
 export function separatePlanner(profile: AppleProfile) {
-  // An explicit empty ID means off, even if a stale label remains in a
-  // cached snapshot. Older bridges had only the saved model names.
-  if (profile.enabled !== 'yes' || !profile.decision || profile.decisionId === '') return false
-  return profile.decisionId && profile.chatId
-    ? profile.decisionId !== profile.chatId
-    : profile.decision !== profile.model
+  return applePlanner(profile)?.shared === false
+}
+
+export function appleReviewProfile(p: AppleProfile, allowModel = true): AppleProfile {
+  // Older native builds could send a private skill to the planning account.
+  if (!allowModel || p.support !== 'rust' || p.enabled !== 'yes' || !p.model ||
+      (p.planningMode !== 'v2' && separatePlanner(p) && !isLuna(p.decision || '')))
+    return { support: p.support, enabled: 'no' }
+  return p
 }
 
 export type ApplePlanningRoute = 'chat' | 'shared' | 'planner' | 'classifier'
+
+export function appleTextRoute(profile: AppleProfile): Exclude<ApplePlanningRoute, 'classifier'> {
+  const target = applePlanner(profile)
+  if (!target || (profile.planningMode !== 'v2' && isLuna(target.model))) return 'chat'
+  return target.shared ? 'shared' : 'planner'
+}
 
 /** Resolve every new request, including a correction. An uploaded document,
  * a rewrite or an explicitly selected private skill stays on the chat path.
@@ -99,13 +130,14 @@ export function applePlanningRoute(profile: AppleProfile, input: {
   spoken: boolean
   hasContext: boolean
 }): ApplePlanningRoute {
-  if (profile.enabled !== 'yes' || !profile.model || !profile.decision ||
-      input.mode !== 'plan' || input.attachment || input.revision || input.manualSkill) return 'chat'
-  if (profile.decisionId && profile.decisionId === profile.chatId && profile.decision === profile.model &&
-      !decisionOnly(profile.model)) return 'shared'
-  if (!separatePlanner(profile)) return 'chat'
-  if (decisionOnly(profile.decision)) return input.spoken || input.hasContext ? 'chat' : 'classifier'
-  return 'planner'
+  if (input.mode !== 'plan' || input.attachment || input.revision || input.manualSkill) return 'chat'
+  const target = applePlanner(profile)
+  // A separate planner sees only the current words. Its proposal for a
+  // contextual follow-up would always have to be re-planned by the owner.
+  if (input.hasContext && !target?.shared) return 'chat'
+  if (target?.role === 'decision' && isLuna(target.model) && !input.spoken && !input.hasContext &&
+      (!target.shared || profile.planningMode === 'v2')) return 'classifier'
+  return appleTextRoute(profile)
 }
 
 // Keep manually entered IDs and saved models when a provider returns only a partial list.
@@ -116,5 +148,5 @@ export function groupSelection(selected: string[], manual: string) {
 export function appleModelRows(selected: string[], fetched: string[], query: string) {
   const match = query.trim().toLowerCase()
   return [...new Set([...fetched, ...selected])].filter((model) =>
-    model.toLowerCase().includes(match) || (decisionOnly(model) && 'openai decisions 决策模型'.includes(match)))
+    model.toLowerCase().includes(match) || (isLuna(model) && 'openai chat 对话模型 lightweight 轻量模型 decisions 决策模型'.includes(match)))
 }

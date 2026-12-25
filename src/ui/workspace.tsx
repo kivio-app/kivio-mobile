@@ -87,7 +87,7 @@ import {
   useLoad,
 } from './flow'
 import { replaceLiveDraft, useDraft } from './draft'
-import { shortcutScope, intentDrafts, appendShortcutText } from './intentDrafts'
+import { shortcutScope, intentDrafts, appendShortcutText, draftLifetime, draftAfterFailure, draftReviewSlot, type DraftReview } from './intentDrafts'
 import { shouldUpdateViewportState } from './keyboardMath'
 import {
   beginLocalSend,
@@ -1005,15 +1005,24 @@ export function NewConversation({
     !h.deliveries.some((d) => d.command === 'chat_send_message' && d.conversationId === latest.conversationId)
   const recovered = hasUnsentConversation && !busy && !!text.trim() ? latest : undefined
   const shortcutScopeId = shortcutScope(h, { projectId, setId })
-  const [shortcut, setShortcut] = useState<{ scope: string; text: string }>()
+  const [shortcut, setShortcut] = useState<{ scope: string; text: string; ticket: number; review?: DraftReview }>()
+  const [reviews] = useState(draftReviewSlot)
+  useEffect(() => () => reviews.discard(), [reviews])
   useEffect(() => {
+    reviews.reconcile(draftTicket, shortcutScopeId, !!group && h.writable && h.status === 'online')
     if (draftTicket === undefined || !group || busy || recording || needsLookup) return
-    const incoming = intentDrafts.take(draftTicket, h, { projectId, setId })
+    let review: DraftReview | undefined
+    const incoming = intentDrafts.take(draftTicket, h, { projectId, setId }, tracked => {
+      review = tracked
+    })
     if (!incoming) return
+    reviews.offer(review)
     if (!text.trim() && !hasUnsentConversation) {
+      setShortcut(undefined)
       void edit(incoming, true)
+      reviews.load(review, incoming)
     } else {
-      setShortcut({ scope: shortcutScopeId, text: incoming })
+      setShortcut({ scope: shortcutScopeId, text: incoming, ticket: draftTicket, review })
     }
   }, [
     draftTicket,
@@ -1028,16 +1037,20 @@ export function NewConversation({
     setId,
     shortcutScopeId,
     edit,
+    reviews,
   ])
   useEffect(() => {
     if (!shortcut) return
-    if (shortcut.scope !== shortcutScopeId || !h.writable || h.status !== 'online') {
-      setShortcut(undefined)
+    if (shortcut.ticket !== draftTicket || shortcut.scope !== shortcutScopeId || !h.writable || h.status !== 'online') {
+      setShortcut(active => active === shortcut ? undefined : active)
       return
     }
-    const expire = setTimeout(() => setShortcut(undefined), 300_000)
+    const expire = setTimeout(() => {
+      shortcut.review?.discard('expired')
+      setShortcut(active => active === shortcut ? undefined : active)
+    }, draftLifetime)
     return () => clearTimeout(expire)
-  }, [shortcut, shortcutScopeId, h.writable, h.status])
+  }, [shortcut, draftTicket, shortcutScopeId, h.writable, h.status])
 
   const review = () =>
     run(async () => {
@@ -1183,6 +1196,7 @@ export function NewConversation({
     if (!canSend || !agent) return
     feedback('confirm')
     run(async () => {
+      const review = reviews.current()
       fail('')
       saveComposeRun(h.environmentId, projectId, setId, {
         agentId: agent.id,
@@ -1226,29 +1240,33 @@ export function NewConversation({
         createdAt: Date.now(),
       })
       void mobile.draft(h.key, conversationId, '').catch(() => {})
+      const target = {
+        hostId: h.key, projectId, setId, scope: shortcutScopeId, conversationId, messageId: msgId,
+      }
+      const settleReview = reviews.dispatch(review, currentText, target)
       if (flow.isVisible()) flow.replace({ name: 'chat', hostId: h.key, conversationId })
-      let discardImmediate = false
+      let failure: ReturnType<typeof draftAfterFailure> | undefined
       void mobile
         .send(h.key, conversationId, currentText, sentUploads, undefined, undefined, msgId)
         .catch((err) => {
           const code = errorCode(err) || (err instanceof Error ? err.message : '')
           if (code === 'UNKNOWN') return
           const snap = routesOf(mobile.snapshot()).find((x) => x.key === h.key)
-          const recorded =
-            snap?.deliveries.some((d) => d.messageId === msgId) ||
-            snap?.chats[conversationId]?.messages.some((m) => m.id === msgId)
-          if (!recorded) {
-            discardImmediate = true
-            if (currentText) replaceLiveDraft(snap ?? h, conversationId, currentText, false)
+          failure = snap ? draftAfterFailure(snap, target) : 'changed'
+          if (failure === 'restore' && snap) {
+            if (currentText && !snap.drafts[conversationId]) replaceLiveDraft(snap, conversationId, currentText, false)
             if (sentUploads.length) {
-              void mobile.draftUploads(h.key, conversationId, sentUploads, snap?.uploads[conversationId] ?? null).catch(() => {})
+              void mobile.draftUploads(h.key, conversationId, sentUploads, null).catch(() => {})
             }
             notice(problem(err, t))
+          } else if (failure === 'changed') {
+            notice(t('电脑连接已变化，请在原电脑核对消息。', 'Connection changed. Check the original computer for the message.'))
           }
         })
         .finally(() => {
-          if (discardImmediate) endLocalSend(outboxKey, msgId)
+          if (failure === 'restore' || failure === 'changed') endLocalSend(outboxKey, msgId)
           else settleLocalSend(outboxKey, msgId)
+          settleReview?.(failure === 'restore' ? 'unrecorded' : 'observe')
         })
     }, fail)
   }
@@ -1443,7 +1461,7 @@ export function NewConversation({
           )}
         </ScrollView>
 
-        {shortcut && shortcut.scope === shortcutScopeId && h.writable && h.status === 'online' && (
+        {shortcut && shortcut.ticket === draftTicket && shortcut.scope === shortcutScopeId && h.writable && h.status === 'online' && (
           <SurfaceCard style={{ padding: 12, gap: 8 }}>
             <Txt kind="body" numberOfLines={2}>
               {shortcut.text}
@@ -1458,10 +1476,14 @@ export function NewConversation({
                     return notice(t('合并后过长，请先精简草稿。', 'Shorten your draft before appending.'))
                   if (hasUnsentConversation && latest) dismiss(latest.id)
                   void edit(next, true)
+                  reviews.load(shortcut.review, next)
                   setShortcut(undefined)
                 }}
               />
-              <Button label={t('保留原稿', 'Keep original')} onPress={() => setShortcut(undefined)} />
+              <Button label={t('保留原稿', 'Keep original')} onPress={() => {
+                shortcut.review?.discard()
+                setShortcut(undefined)
+              }} />
             </View>
           </SurfaceCard>
         )}

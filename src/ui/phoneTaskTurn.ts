@@ -74,7 +74,17 @@ export function phoneReplyContent(turn: Turn, inReview: boolean, running: boolea
     : streaming ? (current ? live?.text : undefined) : turn.text
   const actionOnly = !!turn.action && turn.action.label.trim() === candidate?.trim()
   const text = actionOnly || !candidate?.trim() ? evidence : candidate
-  return { text: text ?? '', reviewing, streaming, hideActions: reviewing || actionOnly }
+  // The native retry card already shows the error and owns the controls.
+  const inlineError = inReview ? undefined : turn.error
+  // A completed planning receipt can precede a long search. Show the current
+  // native phase between calls, without adding an event to the saved trace.
+  // The iOS working bubble has no record on either side.
+  const events = live?.activity?.length ? live.activity : turn.activity
+  const waiting = streaming && !text && !turn.text?.trim() && !turn.error && !turn.art && !turn.action && !turn.draft &&
+    !turn.task && !turn.receipt && turn.completed == null && !live?.calls?.length &&
+    (!live || live.record === turn.recordId) && !events?.some(event => event?.state === 'running')
+  const stage = waiting ? (typeof live?.stage === 'string' ? live.stage.trim() : '') : undefined
+  return { text: text ?? '', reviewing, streaming, inlineError, hideActions: reviewing || actionOnly, stage }
 }
 
 // Older hosts publish the search event before committing its parent turn.

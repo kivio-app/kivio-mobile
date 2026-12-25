@@ -11,8 +11,8 @@ export type AppleLine = {
   cycle?: number
 }
 
-export function followUpRoute(thread: string, scope: string, approval: string) {
-  return JSON.stringify([thread, scope, approval])
+export function followUpRoute(thread: string, scope: string, approval: string, lightPlanner = '') {
+  return JSON.stringify([thread, scope, approval, lightPlanner])
 }
 
 // One per unsaved request. The native actor has a single active operation.

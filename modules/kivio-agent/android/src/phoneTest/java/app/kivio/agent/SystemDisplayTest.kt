@@ -53,6 +53,34 @@ class SystemDisplayTest {
     assertNotNull(link.challenge(7))
   }
 
+  @Test fun onlyTheCurrentLostWorkerMayTriggerOneBoundedScopeRecheck(){
+    val link=DisplayBinding<String,Any>("module")
+    val old=Any()
+    val newer=Any()
+    val checks=mutableListOf<String>()
+    fun verify(service:String){
+      assertFalse(Thread.holdsLock(link))
+      assertNull(link.host)
+      checks+=service
+    }
+    assertTrue(link.accept(checkNotNull(link.challenge(0)),1,old))
+    link.disconnected(old,2,::verify)
+    assertEquals(listOf("module"),checks)
+    assertTrue(link.accept(checkNotNull(link.challenge(3)),4,newer))
+    link.disconnected(old,5,::verify)
+    assertSame(newer,link.host)
+    link.disconnected(newer,6,::verify)
+    assertNull(link.host)
+    assertEquals(1,checks.size)
+    assertTrue(link.accept(checkNotNull(link.challenge(10)),11,newer))
+    link.disconnected(newer,5002,::verify)
+    assertEquals(2,checks.size)
+    assertTrue(link.accept(checkNotNull(link.challenge(5003)),5004,newer))
+    link.clear(close=true)
+    link.disconnected(newer,12000,::verify)
+    assertEquals(2,checks.size)
+  }
+
   @Test fun aBusyWorkerCanFinishItsLastHeartbeatBeforeTheNextLease(){
     val tickets=mutableListOf<String>()
     var now=0L

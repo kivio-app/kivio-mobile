@@ -53,6 +53,70 @@ internal object SourceCitations {
     return JSONObject().put("url",url).put("label",title(hit.label)).put("kind",kind)
   }
 
+  // This index exists for one inference only. Use the final evidence after
+  // passage selection, intersected with this turn's own native search receipts.
+  // The model need not reproduce a URL or determine the visible numbering.
+  fun prepare(request:JSONObject,activity:JSONArray,pages:List<PublicPage>):List<String>{
+    val context=request.optJSONObject("context")?:return emptyList()
+    if(!context.optBoolean("observations"))return emptyList()
+    val document=context.optString("document")
+    val available=pages.flatMap{it.forAnswer().hits}.mapTo(hashSetOf()){it.url}
+    val receipts=recorded(activity)?.keys?.intersect(available).orEmpty()
+    if(receipts.isEmpty())return emptyList()
+    val urls=mutableListOf<String>()
+    var extra=32768-document.toByteArray().size
+    val labeled=document.lineSequence().joinToString("\n"){line->
+      if(line !in receipts || extra<8 || (urls.size>=12 && line !in urls))line else {
+        if(line !in urls)urls.add(line)
+        val marker="[[S"+(urls.indexOf(line)+1)+"]] "
+        extra-=marker.length
+        marker+line
+      }
+    }
+    if(urls.isNotEmpty()){
+      context.put("document",labeled)
+      request.put("instructions",request.optString("instructions")+
+        "\n用网址行前的 [[S数字]] 代号引用该来源。只在有依据的结论末尾照抄对应代号，同一来源复用代号。不要输出网址、来源标签、脚注清单或自编编号，客户端会自动显示角标和文末来源。")
+    }
+    return urls
+  }
+
+  private val marker=Regex("""\[\[S([0-9]{1,6})\]\]""")
+  private val incomplete=Regex("""\[\[(?:S[0-9]{0,6}\]?)?$""")
+  private val fence=Regex("""^ {0,3}(\x60{3,}|~{3,})""")
+  private val examples=Regex("""\x60+[^\x60\n]*\x60+|!?\[[^\]\n]{0,320}\]\([^)\n]{0,520}\)|\\\[\[S[0-9]+\]\]""")
+
+  // Leave examples alone. Store normal Markdown autolinks for existing
+  // copy/export, history and overlay readers. A plain [1] is never resolved.
+  fun resolve(text:String,urls:List<String>,preview:Boolean=false):String{
+    if("[[" !in text || (!preview && urls.isEmpty()))return text
+    var block=""
+    var count=0
+    val body=text.split('\n').joinToString("\n"){line->
+      val boundary=fence.find(line)?.groupValues?.get(1)
+      if(boundary!=null || block.isNotEmpty()){
+        if(block.isEmpty())block=boundary.orEmpty()
+        else if(boundary!=null && boundary.first()==block.first() && boundary.length>=block.length &&
+          line.trim()==boundary)block=""
+        line
+      }else if("[[" !in line || line.startsWith("    ") || line.startsWith('\t'))line
+      else {
+        val skip=examples.findAll(line).map{it.range}.iterator()
+        var next=if(skip.hasNext())skip.next() else null
+        marker.replace(line){match->
+          while(next!=null && next!!.last<match.range.first)next=if(skip.hasNext())skip.next() else null
+          val number=match.groupValues[1]
+          when{
+            next?.contains(match.range.first)==true->match.value
+            preview || number.startsWith('0') || count++>=64->""
+            else->urls.getOrNull(number.toInt()-1)?.let{"<$it>"}.orEmpty()
+          }
+        }
+      }
+    }
+    return if(preview)body.replace(incomplete,"") else body
+  }
+
   // Call only on the turn receiving native receipts. A pending web task can
   // add evidence after the virtual display has finished or been released.
   fun attach(turn:JSONObject) {
@@ -60,7 +124,15 @@ internal object SourceCitations {
       turn.remove("citations")
       return
     }
-    val activity=turn.optJSONArray("activity")?:return
+    val sources=recorded(turn.optJSONArray("activity")?:return)?:return
+    val answer=turn.optString("webResult")+"\n"+turn.optString("text")
+    val ordered=sources.values.sortedBy{row->
+      answer.indexOf(row.getString("url")).takeIf{it>=0}?:Int.MAX_VALUE
+    }.take(12)
+    turn.put("citations",JSONArray(ordered))
+  }
+
+  private fun recorded(activity:JSONArray):Map<String,JSONObject>? {
     val sources=linkedMapOf<String,JSONObject>()
     var recorded=false
     for(i in maxOf(0,activity.length()-40) until activity.length()){
@@ -82,12 +154,7 @@ internal object SourceCitations {
         }
       }
     }
-    if(!recorded)return
-    val answer=turn.optString("webResult")+"\n"+turn.optString("text")
-    val ordered=sources.values.sortedBy{row->
-      answer.indexOf(row.getString("url")).takeIf{it>=0}?:Int.MAX_VALUE
-    }.take(12)
-    turn.put("citations",JSONArray(ordered))
+    return sources.takeIf{recorded}
   }
 
   fun shortcuts(turn:JSONObject):Map<String,String> {

@@ -102,6 +102,28 @@ class ReplanningTest {
     assertEquals(0,JSONObject().also{trail.include(it)}.length())
   }
 
+  @Test fun missingDetailsReconsiderCurrentNavigationOnceWithoutChoosingForTheModel(){
+    val app=TargetApp("example.reader","Reader")
+    val page=ObservedPage(app.packageId,22,listOf(more.copy(label="Search",key="search")),listOf("Home"))
+    val goal="Find the release notes"
+    val proof=TaskEvidence().apply{start(listOf(TaskEvidence.Item(app,goal)));observe(app,page)}
+    for(main in listOf(true,false)){
+      val trail=PageProgress()
+      fun decide(x:Exchange,p:ObservedPage=page)=x.planner.decide(profile,goal,listOf(app),app,p,emptyList(),false,null,
+        foreground=main,trail=trail,requirements=proof.requirements(listOf(app)))
+      val gap="当前页面没有该地点的可用详情入口，因此无法核实"
+      fun ask(reason:String="user",text:String=gap)=Exchange("""{"type":"ask","reason":"$reason","value":"$text"}""")
+      for(r in listOf("auth","restricted","other"))assertFalse(trail.reconsider(decide(ask(r))))
+      assertFalse(trail.reconsider(decide(ask(text=gap+"，请提供用户名"))))
+      assertFalse(trail.reconsider(decide(ask(),page.copy(nodes=emptyList()))))
+      assertTrue(trail.reconsider(decide(ask())))
+      val next=ask()
+      assertFalse(trail.reconsider(decide(next,page.copy(text=listOf("New banner"),nodes=listOf(page.nodes.single().copy(id=76))))))
+      assertEquals("[76]",next.state.getJSONArray("readOptions").toString())
+      assertEquals(AgentContext.MAX_REPLANS-1,next.state.getInt("replansLeft"))
+    }
+  }
+
   @Test fun onlyAnExplicitEvidenceGapWithAnAvailableOptionCanBeReconsidered(){
     val gap="""{"type":"ask","reason":"not_found","value":"Where else should I look?"}"""
     for(foreground in listOf(true,false)){

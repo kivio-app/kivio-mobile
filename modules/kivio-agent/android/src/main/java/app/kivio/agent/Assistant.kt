@@ -262,7 +262,7 @@ internal fun android.view.Window.transparentSystemBars(){
   decorView.requestApplyInsets()
 }
 
-private enum class WakeWindow { SHEET, FLOATING, PREVIEW }
+private enum class WakeWindow { SHEET, FLOATING, PREVIEW, LAUNCH }
 
 private class AssistantSession(context: Context) : VoiceInteractionSession(context) {
   private var previousInputFlags=0
@@ -342,6 +342,8 @@ private class AssistantSession(context: Context) : VoiceInteractionSession(conte
       // user explicitly taps a text field in this window.
       val flags=when(mode){
         WakeWindow.FLOATING->mask
+        WakeWindow.LAUNCH->android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+          android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
         WakeWindow.PREVIEW->android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
         WakeWindow.SHEET->previousInputFlags
       }
@@ -566,7 +568,7 @@ private class WakeController(private val context:Context, private val systemSess
     inputMode(next)
   }
   fun compactRegion(region:android.graphics.Region):Boolean{
-    if(mode!=WakeWindow.FLOATING)return false
+    if(mode!=WakeWindow.FLOATING && mode!=WakeWindow.LAUNCH)return false
     val mode=hands?:return false
     mode.orb.region(region)
     mini?.includeRegion(region)
@@ -575,14 +577,13 @@ private class WakeController(private val context:Context, private val systemSess
   private fun reviewNeeded()=pendingAction!=null && (!task || rememberTask!=null || wakeOffer!=null)
   private fun startLive(){
     val ui=panel?:return
-    if(!systemSession || !open || locked || hands!=null || preview!=null || reading || reviewNeeded())return
+    if(!systemSession || !open || locked || hands!=null || preview!=null || reading || reviewNeeded() || ReviewHub.pending())return
     if(listening==null && words.isNotBlank() && pendingSend==null){
       ui.status.text=t("先发送或清空输入","Send or clear your draft")
       return
     }
     if(!permitted || engine()==VoicePolicy.Engine.NONE){listen(keepAnswer=true);return}
     interacted=true
-    ui.hideRoles(false)
     ui.dismissKeyboard()
     val mode=LiveSession(ui)
     hands=mode
@@ -603,6 +604,7 @@ private class WakeController(private val context:Context, private val systemSess
     private var captionUntil=0L
     var overlap=false
     private var inspecting:String?=null
+    private var launching=false
     private var attempt=0
     val orb=AssistantOrb(ui,::toggle,{leaveLive()},::inspect,::dismiss)
     private fun display():LiveDisplay?=if(!task)null
@@ -620,6 +622,39 @@ private class WakeController(private val context:Context, private val systemSess
       if(inspecting==null)return false
       preview?.back()?:returnToOrb()
       return true
+    }
+
+    // A floating capsule intentionally gives the underlying app keyboard
+    // focus. Only a named, resolved launcher can request it back for a frame.
+    // Recheck the real capsule, current turn and any in-flight correction.
+    fun canContinue()=hands===this && !turn.paused && inspecting==null && !reading &&
+      !working && !task && pendingSend==null && words.isBlank() && partial.isBlank() &&
+      (listening==null || lastSpeech==0L) && !reviewNeeded() && !ReviewHub.pending()
+    fun focusLauncher(decide:(Boolean)->Unit){
+      if(!canContinue() || !orb.shown()){decide(false);return}
+      val epoch=version
+      val deadline=now()+750L
+      launching=true
+      stopListening()
+      windowMode(WakeWindow.LAUNCH)
+      fun checkFocus(){
+        if(!open || epoch!=version || panel!==ui || locked)return
+        val visible=launching && canContinue() && orb.shown() && mode==WakeWindow.LAUNCH &&
+          context.getSystemService(android.os.PowerManager::class.java).isInteractive
+        if(visible && !ui.root.hasWindowFocus() && now()<deadline){
+          main.postDelayed(::checkFocus,16L)
+          return
+        }
+        launching=false
+        try{decide(visible && ui.root.hasWindowFocus())}
+        finally{if(hands===this && mode==WakeWindow.LAUNCH)windowMode(WakeWindow.FLOATING)}
+      }
+      main.post(::checkFocus)
+    }
+    fun launchFeedback(message:String){
+      if(!turn.paused && partial.isBlank() && !playback.speaking && !working && !task)speak(message)
+      hint(message,3200)
+      render()
     }
 
     // A pass-through VoiceInteractionSession has no window focus. Reclaim it
@@ -710,6 +745,7 @@ private class WakeController(private val context:Context, private val systemSess
     private fun toggle(){
       if(hands!==this || locked || !open)return
       when {
+        launching->{launching=false;turn.pause()}
         playback.speaking->{
           playback.interrupt()
           turn.interrupted(now())
@@ -767,7 +803,7 @@ private class WakeController(private val context:Context, private val systemSess
     fun answer(reply:OverlayReply){
       // Let the monitor finish resolving launch requests and permission cards.
       main.post{
-        if(hands!==this || working || task || !open || locked || reviewNeeded())return@post
+        if(hands!==this || launching || working || task || !open || locked || reviewNeeded())return@post
         if(pendingSend!=null || words.isNotBlank())return@post
         // A guide listener must never send a new question to a completed turn.
         if(listening!=null)stopListening()
@@ -782,11 +818,11 @@ private class WakeController(private val context:Context, private val systemSess
       val hint=caption.takeIf{now<captionUntil}
       when{
         playback.speaking->orb.update(OrbMode.SPEAK,caption.ifBlank{t("正在朗读","Speaking")})
-        pendingSend!=null->orb.update(OrbMode.SEND,words.ifBlank{t("即将发送","Sending")})
+        pendingSend!=null->orb.update(OrbMode.SEND,words){t("即将发送","Sending")}
         turn.paused && (working || task)->orb.update(if(PhoneActions.taskPhase=="paused")OrbMode.WAIT else OrbMode.WORK,hint?:step())
         turn.paused->orb.update(OrbMode.WAIT,hint?:t("已暂停","Paused"))
-        listening!=null->orb.update(OrbMode.LISTEN,partial.ifBlank{hint?:
-          if(working || task)step() else if(ui.mark.active)t("正在听","Listening") else t("正在连接","Connecting")})
+        listening!=null->orb.update(OrbMode.LISTEN,partial){hint?:
+          if(working || task)step() else if(ui.mark.active)t("正在听","Listening") else t("正在连接","Connecting")}
         working || task->orb.update(OrbMode.WORK,hint?:step())
         else->orb.update(OrbMode.WAIT,hint?:t("实时对话","Live voice"))
       }
@@ -800,6 +836,10 @@ private class WakeController(private val context:Context, private val systemSess
       }
       if(!permitted || reviewNeeded()){stopListening();leaveLive();return}
       val now=now()
+      if(launching){
+        main.postDelayed(loop,120)
+        return
+      }
       if(pendingSend==null && !reading && words.isBlank()){
         val report=display()?.spokenProgress(english(),now-taskStarted)
         // Never interrupt a partial correction with a progress announcement.
@@ -858,7 +898,6 @@ private class WakeController(private val context:Context, private val systemSess
       setOnFocusChangeListener{_,focused->
         if(focused){
           interacted=true
-          ui.hideRoles()
           cancelSend()
           spokenTarget=null
           stopListening()
@@ -900,33 +939,20 @@ private class WakeController(private val context:Context, private val systemSess
     ui.onDrag={
       interacted=true
       cancelSend()
-      ui.hideRoles()
     }
     ui.expand.setKivioClickListener{ui.onExpand()}
-    fun picker(){
+    ui.live.setKivioClickListener{startLive()}
+    fun openRemoteBots(){
       if(locked || !open || working || task || reviewNeeded() || ReviewHub.pending())return
       interacted=true
       cancelSend()
       stopListening()
       ui.dismissKeyboard()
       ui.status.text=""
-      ui.showRoles(host.wakeChoices(),wakeBot,{id->
-        runCatching{host.preference("wakeBot",id)}.onSuccess{
-          if(wakeBot!=id){
-            ui.clearReply()
-            ui.output.visibility=View.GONE
-            action()
-          }
-          wakeBot=id
-          ui.role(host.wakeChoices()[id]?.name?:"Kivio",true)
-          ui.status.text=t("默认唤醒","Default voice assistant")
-          if(words.isBlank() && permitted && prefs.getString("wakeVoice","1")=="1" &&
-              engine()!=VoicePolicy.Engine.NONE)listen()
-        }.onFailure{ui.status.text=t("请重新选择","Choose again")}
-      },{send("",words,"bots")})
+      send("",words,"bots")
     }
-    ui.name.setKivioClickListener{picker()}
-    ui.mark.setKivioClickListener{if(systemSession)startLive() else picker()}
+    ui.name.setKivioClickListener{openRemoteBots()}
+    ui.mark.setKivioClickListener{if(systemSession)startLive() else openRemoteBots()}
     ui.action.setKivioClickListener{if(!locked && open)pendingAction?.invoke()}
     ui.remember.setKivioClickListener{
       wakeOffer?.let{approveScreen(it,true);return@setKivioClickListener}
@@ -967,12 +993,13 @@ private class WakeController(private val context:Context, private val systemSess
     action()
     ui.send.visibility=if(locked)View.GONE else View.VISIBLE
     ui.mark.isEnabled=!locked
-    ui.mark.contentDescription=if(locked)"Kivio" else if(systemSession)t("实时对话","Live conversation") else t("切换助手","Switch bot")
+    ui.mark.contentDescription=if(locked)"Kivio" else if(systemSession)t("连续对话","Live conversation") else t("打开电脑上的 Bots","Open computer Bots")
+    ui.live.visibility=if(systemSession && !locked)View.VISIBLE else View.GONE
     ui.expand.visibility=if(locked)View.GONE else View.VISIBLE
     val entry=if(locked)null else host.showWake(explicitReview)
     conversation=entry
     wakeBot=entry?.bot.orEmpty()
-    ui.role(if(locked)"Kivio" else host.wakeChoices()[wakeBot]?.name?:"Kivio",!locked && !host.running())
+    ui.botShortcut(!locked && !host.running())
     ui.show()
     ui.status.text=if(locked)t("解锁后使用","Unlock to continue") else ""
     update()
@@ -1073,6 +1100,8 @@ private class WakeController(private val context:Context, private val systemSess
   private fun update(){
     val ui=panel?:return
     ui.mark.busy=working || task
+    ui.live.isEnabled=!locked && !reading && !reviewNeeded() && !ReviewHub.pending()
+    ui.live.alpha=if(ui.live.isEnabled)1f else .4f
     val hint=when{
       locked->t("请先解锁手机","Unlock to continue")
       listening!=null->t("正在听…","Listening…")
@@ -1154,6 +1183,10 @@ private class WakeController(private val context:Context, private val systemSess
       leaveLive()
     }
     panel?.actionRow(label,run!=null,rememberFor!=null || offer!=null)
+    panel?.live?.let{button->
+      button.isEnabled=!locked && !reading && !reviewNeeded() && !ReviewHub.pending()
+      button.alpha=if(button.isEnabled)1f else .4f
+    }
   }
   private fun approveScreen(offer:WakeScreenConsent.Offer,remember:Boolean){
     if(!open || locked || panel?.root?.hasWindowFocus()!=true || wakeOffer!==offer)return
@@ -1327,8 +1360,11 @@ private class WakeController(private val context:Context, private val systemSess
       }else conversation?.let{host.wakeAction(it)}?.let{cmd->
         val kind=cmd.optString("kind")
         if(kind==MessageRequest.KIND || ReviewHub.pending()){action();panel?.output?.visibility=View.GONE;return}
-        fun launch(){
-          if(!open || locked || panel?.root?.hasWindowFocus()!=true || conversation?.let{host.wakeAction(it)}!==cmd)return
+        val live=hands
+        val app=live?.let{host.pendingWakeApp(turn,cmd)}
+        fun launch(resume:Boolean=false){
+          if(!open || locked || ReviewHub.pending() || panel?.root?.hasWindowFocus()!=true ||
+            conversation?.let{host.wakeAction(it)}!==cmd)return
           action()
           if(kind=="prepareTask"){
             runCatching {
@@ -1343,19 +1379,34 @@ private class WakeController(private val context:Context, private val systemSess
             return
           }
           runCatching{
-            context.startActivity(PhoneActions.plannedIntent(context,kind,cmd.optString("value"))
-              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-          }.onSuccess{host.dispatched(cmd);release();hide()}.onFailure{
-            display(when(kind){
+            val intent=PhoneActions.plannedIntent(context,kind,cmd.optString("value"))
+            if(app!=null)check(app.matches(cmd) && intent.action==Intent.ACTION_MAIN &&
+              intent.hasCategory(Intent.CATEGORY_LAUNCHER) && intent.component?.packageName==app.packageId && intent.data==null)
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+          }.onSuccess{
+            host.dispatched(cmd,app)
+            if(app==null){release();hide()}
+            else if(open && !locked && panel?.root?.isShown==true){
+              val message=app.receipt(context.englishUi())
+              display(message)
+              if(resume && permitted && engine()!=VoicePolicy.Engine.NONE)startLive()
+              hands?.launchFeedback(message)
+            }
+          }.onFailure{
+            val message=when(kind){
               "alarm"->t("闹钟时间已过或时钟不可用，请重新说一次时间。","The alarm time has passed or Clock is unavailable. Try another time.")
               "background","onScreen"->t("手机任务无法启动，请在解锁后重试。","Couldn't start this task. Unlock and try again.")
               "app","visibleApp"->t("应用入口已变化，请检查桌面上的应用名称。","Check the app's launcher name and try again.")
               else->t("系统没有可打开此操作的应用。","No system app can handle this action.")
-            })
+            }
+            display(message)
+            hands?.launchFeedback(message)
           }
         }
-        if(turn.isNotEmpty() && host.claimWakeLaunch(turn,cmd,visible))launch()
-        else {
+        fun decide(focused:Boolean){
+          if(!open || locked || ReviewHub.pending() || conversation?.let{host.wakeAction(it)}!==cmd)return
+          if(turn.isNotEmpty() && host.claimWakeLaunch(turn,cmd,focused)){launch();return}
+          val resume=app!=null && live?.canContinue()==true
           val label=when(kind){
             "timer"->t("开始倒计时","Start timer")
             "alarm"->t("交给系统时钟","Set in Clock")
@@ -1363,8 +1414,11 @@ private class WakeController(private val context:Context, private val systemSess
             else->cmd.optString("label")
           }
           if(label==panel?.output?.text?.toString())panel?.output?.visibility=View.GONE
-          action(label){launch()}
+          action(label){launch(resume)}
         }
+        if(app!=null && live!=null)live.focusLauncher{focused->
+          decide(focused && host.pendingWakeApp(turn,cmd)===app)
+        }else decide(visible && live==null)
       }
     }
   }
@@ -1405,7 +1459,6 @@ private class WakeController(private val context:Context, private val systemSess
     val ui=panel?:return
     val owner=guideOwner()
     if(locked||!open||listening!=null||((working||task) && owner==null)||reading)return
-    ui.hideRoles()
     if(!permitted){
       if(askMic!=null)return askMic.invoke()
       val intent=Intent(context,TryAssistantActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("ask",true)

@@ -62,7 +62,7 @@ internal class PostNavigation {
     const val GAP="post_not_found"
     const val UNCLEAR="clarify_post_gap"
     const val GUIDE="""公开查帖以用户原话和 requirements 为准。apps.objective 仅供参考。查版本时不要自行限定官方账号，未要求 postDate 时也不强求发布时间。核对产品、作者和正文，有版本但无时间时只报告该帖提到的版本，不断言最新。各来源分别核对，网页不能代替帖文。
-没有输入框也要检查当前 controls。结合产品、页面、triedQueries 和上次结果选能获得新信息的动作，例如点搜索或探索入口、切换排序、翻页、返回后换词。文字不足且 allowImage 时可用 look。只用当前编号，避免重复无效路径。仅有 recovery.backControl 或 recovery.returnToSearch 为 true 时可用 {"type":"back"} 返回再观察。
+先区分用户授权的查阅与禁止的互动。保留指定来源、作者及时间范围，禁止点赞、转发、评论、关注或修改内容。没有输入框也要检查 searchProgress 及当前 controls。结合主题、页面、triedQueries 和上次结果选能获得新信息的动作，例如应用内检索、点搜索入口、切换排序、翻页、返回后换词。文字不足且 allowImage 时可用 look。控件操作只用当前编号，避免重复无效路径。仅有 recovery.backControl 或 recovery.returnToSearch 为 true 时可用 {"type":"back"} 返回再观察。
 ask 必须带 reason。需要登录用 auth，权限、隐私或受限用 restricted，确实需要用户决定或补充信息用 user。仅在查找路径耗尽且缺证据时用 not_found，value 说明已核实和仍缺的内容，不要求用户指定搜索位置。"""
 
     /** An omitted reason allows one clarification on a new observation.
@@ -77,11 +77,17 @@ ask 必须带 reason。需要登录用 auth，权限、隐私或受限用 restri
     // The text is never used as a query or as permission to take any action.
     private val editor=Regex("""搜索框|搜寻框|搜索栏|输入控件|搜索入口|搜索控件|搜索按钮|搜索位置|\b(?:search|input) (?:box|field|control|bar|button|entry)\b""",RegexOption.IGNORE_CASE)
     private val absent=Regex("""不可用|没有|未(?:找到|发现|识别|显示)|无法|找不到|看不到|不能|不支持|\b(?:missing|unavailable|no|cannot|can['’]t|couldn['’]t|not (?:find|available|visible))\b""",RegexOption.IGNORE_CASE)
+    private val missingId=Regex("""控件\s*(?:编号|标识|ID)|\b(?:control|field|input|element)\s+(?:number|id|identifier)\b""",RegexOption.IGNORE_CASE)
     private val decision=Regex("""登录|注册|权限|授权|隐私|受限|密码|验证|解锁|账号|账户|选择|同意|确认|哪[个种家条]|是否|[?？]|\b(?:login|log in|sign in|account|access|permission|grant|private|restricted|password|verify|choose|confirm|which|unlock)\b""",RegexOption.IGNORE_CASE)
+    fun missingControl(value:String)=editor.containsMatchIn(value) && absent.containsMatchIn(value) &&
+      !decision.containsMatchIn(value) && !PublicWeb.looksRestricted(value) &&
+      !ScreenPrivacy.sensitiveCaption.containsMatchIn(value)
     fun question(raw:Any?,value:String,offered:List<Control>):String {
-      if(raw=="user" && offered.none{it.kind=="search" || it.imeSearch.isNotEmpty()} &&
-          editor.containsMatchIn(value) && absent.containsMatchIn(value) && !decision.containsMatchIn(value) &&
-          !PublicWeb.looksRestricted(value) && !ScreenPrivacy.sensitiveCaption.containsMatchIn(value))return GAP
+      if(raw=="user" && missingControl(value)){
+        val current=offered.singleOrNull{it.kind=="search"}
+        if(offered.none{it.kind=="search" || it.imeSearch.isNotEmpty()} ||
+           missingId.containsMatchIn(value) && current!=null && !current.inCollection && current.context.isEmpty())return GAP
+      }
       return question(raw)
     }
     private val protected=Regex("""^(?:login|log in|sign in|sign up|verify identity|allow access|authorize|unlock|captcha|登录|登入|注册|验证身份|安全验证|授权|允许|解锁)$""",RegexOption.IGNORE_CASE)

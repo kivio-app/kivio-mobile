@@ -25,7 +25,7 @@ internal object NavigationGoal {
     listOf("历史记录","History"),listOf("列表","List"),listOf("更多选项","More options","More"),
     listOf("下载","下载目录","下载内容","Downloads"),listOf("图片","Images","Pictures"),
     listOf("文档","Documents"),listOf("音频","Audio"),listOf("视频","Videos"),
-    listOf("菜单","Open navigation drawer","Show roots","Navigation drawer","显示根目录"),
+    listOf("设置","Settings"),listOf("菜单","Menu","Open navigation drawer","Show roots","Navigation drawer","显示根目录"),
     listOf("返回","Navigate up","Back","向上导航"),listOf("帮助","Help")
   )
   private val forbidden=Regex("发出|发布|开启权限|保存|充值|拨打|更新|重置|退出|签名|清除|交易|购买|关注|红包|解锁|账号|账户|扫码|登录|授权|同意|提交|确定|标记|转发|付款|下单|退款|订阅|支付|转账|删除|清空|卸载|发送|允许|确认|密码|验证码|安装|分享|添加联系人|密码管理|复制密钥|批准|approve|reset|account|authenticat|private|remove|buy|post|proceed|agree|submit|log ?in|sign ?in|unlock|subscribe|save|security|privacy|call|clear|^ok$|payment|password|confirm|grant|allow|accept|send|purchase|delete|install|transfer|checkout|\\bpay\\b|\\bshare\\b|\\botp\\b",RegexOption.IGNORE_CASE)
@@ -41,7 +41,7 @@ internal data class Control(
   val bounds:String,val kind:String,val context:String="",val fileZone:String="",
   val inCollection:Boolean=false,val imeSearch:String="",
   val title:String="", val detail:String="", val section:String="",val clockTab:Boolean=false,
-  val clockTitle:String=""
+  val clockTitle:String="",val granular:Boolean=false,val shortSwipe:Boolean=false
 ) {
   fun matches(name:String)=clockTab && clockTitle.isNotBlank() && clockTitle==name ||
     label.equals(name,true)||key.replace('_',' ').equals(name,true)||
@@ -56,7 +56,11 @@ internal data class ObservedPage(
   val viewport:List<Int> = emptyList(),val selectedTabs:Set<String> = emptySet(),
   val searchFeedback:SearchFeedback=SearchFeedback.UNKNOWN,
   val observation:PageFacts.Observation?=null,
-  val idleReply:Boolean=false
+  val idleReply:Boolean=false,
+  val nativeStrips:List<ScrollRegion.Strip> = emptyList(),
+  val switches:List<SwitchReading> = emptyList(),
+  // Local vetoes only. Omitted or disabled controls still occupy pixels.
+  val excludedHits:List<ScreenLine> = emptyList()
 ) {
   // Ignore clocks, animation and bounds for progress. Use full controls for action validation.
   val structure get()=listOf(app,window,selectedTabs,nodes.map{listOf(it.kind,it.key,it.label,it.selected,it.fileZone,it.inCollection,it.clockTab,it.clockTitle)}).hashCode()
@@ -83,14 +87,14 @@ internal data class ObservedPage(
     if(!sameReadSurface(before) || !stillApplies(before,d))return false
     val target=before.nodes.singleOrNull{it.id==d.id}?:return false
     if(nodes.singleOrNull{it.id==d.id}!=target || target.bounds.isBlank() || target.selected ||
-       target.inCollection || target.imeSearch.isNotEmpty() || !target.navigationSafe(app))return false
+       target.inCollection && !target.scrollDirection || target.imeSearch.isNotEmpty() || !target.navigationSafe(app))return false
     when(d.type){
       "tap"->if(target.kind!="tap")return false
-      "scroll"->if(target.kind!="up" && target.kind!="down")return false
+      "scroll"->if(!target.scrollDirection)return false
       else->return false
     }
     fun unique(page:ObservedPage)=page.nodes.count{it.key==target.key && it.role==target.role &&
-      it.kind==target.kind && it.label==target.label}==1
+      it.kind==target.kind && it.label==target.label && (!target.scrollDirection || it.bounds==target.bounds)}==1
     return unique(before) && unique(this)
   }
   fun routeState(d:Decision):Int{
@@ -138,9 +142,10 @@ internal data class ObservedPage(
     if(nodes==before.nodes)return true
     if(d.type in setOf("tap","type","scroll")){
       val target=before.nodes.singleOrNull{it.id==d.id}?:return false
-      if(target.key.isBlank() && target.label.isBlank())return false
+      if(target.key.isBlank() && target.label.isBlank() &&
+        !(d.type=="scroll" && target.scrollDirection && target.bounds.isNotBlank() && sameReadSurface(before)))return false
       return target in nodes && nodes.count{it.key==target.key && it.label==target.label &&
-        it.kind==target.kind && it.role==target.role}==1
+        it.kind==target.kind && it.role==target.role && (!target.scrollDirection || it.bounds==target.bounds)}==1
     }
     // Progress/read-only decisions are valid when only the clock counter changed,
     // never when another actionable label (e.g. Start vs Pause) changed.
@@ -157,7 +162,7 @@ internal data class ObservedPage(
     val tapped=before.nodes.firstOrNull{it.id==d.id}?:return false
     return when(d.type){
       "type" ->nodes.any{it.kind=="search"&&it.context==d.value&&it.context!=tapped.context}
-      "scroll" ->structure!=before.structure||text!=before.text
+      "scroll" ->ScrollRegion.changed(before,this,tapped)
       "tap" ->{
         val selected=!tapped.selected && nodes.any{it.selected && it.kind=="tap" && (it.label==tapped.label ||
           (it.key.isNotEmpty()&&it.key==tapped.key&&it.bounds==tapped.bounds))}
@@ -204,8 +209,15 @@ internal class ContentArrival {
   }
 }
 
+internal enum class ScrollAmount { PAGE, SMALL, FINE }
+
 internal data class Decision(val type:String,val id:Int=-1,val value:String="",val reason:String="",
-                             val checks:List<TaskEvidence.Claim> = emptyList())
+                             val checks:List<TaskEvidence.Claim> = emptyList(),
+                             val surveys:Map<Int,PostSurvey.Review> = emptyMap(),
+                             val amount:ScrollAmount=ScrollAmount.PAGE,val requestsImage:Boolean=false,val imageBrief:String="",
+                             val visual:VisualNavigation.Target?=null){
+  val smallScroll get()=amount!=ScrollAmount.PAGE
+}
 
 /** No arbitrary total action cap. Account for stalled observations and recurring
  * decisions at the same objective, including a model oscillating between pages. */
@@ -213,7 +225,9 @@ internal class LoopWatch {
   private val trail=ArrayDeque<Triple<Int,String,Int>>()
   fun clear(){trail.clear()}
   private fun signature(screen:Int,choice:Decision,scroll:Int?):Triple<Int,String,Int>{
-    if(scroll!=null && choice.type=="scroll")return Triple(scroll,choice.type,0)
+    // The planning loop can respond to an overshoot by selecting a short
+    // step. A new node id alone must never reset the repetition guard.
+    if(scroll!=null && choice.type=="scroll")return Triple(scroll,choice.type,if(choice.smallScroll)1 else 0)
     // A different authorized search is a new route on the same layout.
     // Do not retain the raw text in the loop detector.
     val state=if(choice.type=="type")31*screen+PublicQuery.key(choice.value).hashCode() else screen

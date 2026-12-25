@@ -10,6 +10,53 @@ class SourceCitationsTest {
   private val app="https://acme.dev/download"
   private val social="https://x.com/acme/status/123456789"
 
+  @Test fun onlyLabelsFromTheRenderedPassagesAndThisTurnResolve(){
+    val page=PublicPage("网页","Acme",listOf(PublicHit("Changelog",note,body="Version"),PublicHit("App",app,body="New app")))
+    val trace=RunTrace().apply{page(page)}
+    val context=JSONObject().put("observations",true).put("document",page.render(3000)+"\n"+social)
+    val request=JSONObject().put("context",context).put("instructions","Answer briefly.")
+    val ids=SourceCitations.prepare(request,trace.snapshot(),listOf(page))
+    assertEquals(listOf(note,app),ids)
+    assertTrue(context.getString("document").endsWith("[[S2]] $app\n$social"))
+    assertTrue(request.getString("instructions").startsWith("Answer briefly."))
+    val reply=SourceCitations.resolve("版本[[S2]]，原文[[S1]][[S2]]。 [1][[S9]]",ids)
+    assertEquals("版本<$app>，原文<$note><$app>。 [1]",reply)
+    val turn=JSONObject().put("text",reply).put("activity",trace.snapshot())
+    SourceCitations.attach(turn)
+    assertEquals(listOf(app,note),SourceCitations.shortcuts(turn).keys.toList())
+    assertEquals(listOf(app,note,app),OverlayReply(reply,SourceCitations.shortcuts(turn)).compact().links.map{it.url})
+    context.put("document",note)
+    assertTrue(SourceCitations.prepare(request,JSONArray(),listOf(page)).isEmpty())
+    assertTrue(SourceCitations.prepare(request,trace.snapshot(),listOf(page.copy(requestBlocked=true))).isEmpty())
+    val blocked=RunTrace().apply{page(page.copy(requestBlocked=true))}
+    assertFalse(blocked.snapshot().toString().contains(note))
+    assertEquals(listOf(note),SourceCitations.prepare(request,trace.snapshot(),listOf(page)))
+    assertTrue(SourceCitations.prepare(request,trace.snapshot(),listOf(page)).isEmpty())
+  }
+
+  @Test fun citationBudgetDoesNotCutEvidenceOrMarkOtherContexts(){
+    val page=PublicPage("网页","Acme",listOf(PublicHit("Changelog",note,body="Version")))
+    val trace=RunTrace().apply{page(page)}
+    val value="原".repeat((32768-note.length-1)/3)+"\n"+note
+    val context=JSONObject().put("observations",true).put("document",value)
+    val request=JSONObject().put("context",context)
+    assertTrue(SourceCitations.prepare(request,trace.snapshot(),listOf(page)).isEmpty())
+    assertEquals(value,context.getString("document"))
+    assertFalse(request.has("instructions"))
+    context.put("observations",false).put("document",note)
+    assertTrue(SourceCitations.prepare(request,trace.snapshot(),listOf(page)).isEmpty())
+  }
+
+  @Test fun examplesStayLiteralAndStreamsDoNotExposeInternalIds(){
+    val examples="\u0060[[S1]]\u0060\n~~~\n[[S1]]\n~~~\n    [[S1]]\n[doc](https://acme.dev/[[S1]])"
+    assertEquals(examples+"\n查阅<$note>。",SourceCitations.resolve(examples+"\n查阅[[S1]]。",listOf(note)))
+    assertEquals("Array [1]",SourceCitations.resolve("Array [1]",listOf(note)))
+    for(part in listOf("[[","[[S","[[S1","[[S1]","[[S1]]")){
+      assertEquals("A B",SourceCitations.resolve("A[[S2]] B"+part,emptyList(),preview=true))
+    }
+    assertEquals("[[S1]]",SourceCitations.resolve("[[S1]]",emptyList()))
+  }
+
   @Test fun citationOrderFollowsProseAndOnlyNativeReadsCanUpgradeTheEvidence(){
     val trace=RunTrace()
     trace.page(PublicPage("网页","Acme",listOf(PublicHit("Download",app),PublicHit("Changelog",note,"initial"))))

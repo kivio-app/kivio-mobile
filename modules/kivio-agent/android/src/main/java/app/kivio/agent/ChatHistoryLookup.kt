@@ -21,7 +21,10 @@ internal object ChatHistoryLookup {
   // No native snapshots, files or app-private storage outside this DB.
   private const val SCOPE=""" FROM chats c LEFT JOIN chat_filing f ON f.chat=c.id
     WHERE c.provider=? AND c.bot=? AND coalesce(f.folder,'')=? AND c.id<>?
-      AND c.pending=0 AND coalesce(f.archived,0)=0
+      AND c.pending=0 AND coalesce(f.archived,0)=0 AND coalesce(f.detached,0)=0
+      AND EXISTS (SELECT 1 FROM chats owner LEFT JOIN chat_filing home ON home.chat=owner.id
+        WHERE owner.id=? AND owner.provider=? AND owner.bot=? AND coalesce(home.folder,'')=?
+          AND coalesce(home.detached,0)=0)
       AND NOT EXISTS (SELECT 1 FROM copied_desktop d WHERE d.kind='chat' AND d.local_id=c.id)"""
   private const val RECENT="SELECT c.id,c.updated"+SCOPE+" ORDER BY c.updated DESC,c.rowid DESC LIMIT $MAX_CHATS"
   private const val CONTENT="SELECT c.title,c.turns"+SCOPE+" AND c.id=? AND c.updated=? AND length(CAST(c.turns AS BLOB))<=640000"
@@ -43,7 +46,7 @@ internal object ChatHistoryLookup {
   fun lookup(db:SQLiteDatabase,provider:String,bot:String,folder:String,current:String,
              prompt:String,query:String,english:Boolean,reference:String):String? {
     if(provider.isBlank() || current.isBlank() || !accepts(prompt,query,reference))return null
-    val scope=arrayOf(provider,bot,folder,current)
+    val scope=arrayOf(provider,bot,folder,current,current,provider,bot,folder)
     return db.rawQuery(RECENT,scope).use{cursor->
       render(query,english,sequence{
         while(cursor.moveToNext()){

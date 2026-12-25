@@ -53,6 +53,20 @@ export function releaseTab(centers: number[], current: number, x: number, veloci
   return detent(centers, current, x)
 }
 
+/** Hold selection uses the finger's actual position, including in RTL.
+ * Never project a fling onto an item when the release is outside the rail. */
+export function heldSegment(
+  bounds: readonly {x:number; y:number; width:number; height:number}[],
+  count: number, x: number, y: number, unmeasured = -1,
+) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return unmeasured
+  for (let i = 0; i < count; i++) {
+    const r = bounds[i]
+    if (r && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) return i
+  }
+  return -1
+}
+
 export function sheetTravel(height: number, viewport: number) {
   // Clear the shadow as well as the body. During the first layout keep the
   // whole sheet outside the visible area, even for a full-height editor.

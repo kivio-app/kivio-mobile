@@ -55,6 +55,12 @@ internal class HostedSearchReply @JvmOverloads constructor(private val page:Publ
         .put("observations",true).put("document",evidence)
       val request=JSONObject(input.toString()).put("context",context).put("public_evidence",true)
         .put("text_only",true).put("chat_only",false)
+      // This request deliberately replaces the incoming context. Retain
+      // the evidence policy without copying any previous observation text.
+      if(publicPage.source=="网页" && publicPage.hasReadableContent)
+        request.put("instructions",input.optString("instructions")+"\n"+t(
+          "已读正文按需选段。省略号和段落末尾不能说明原网页被截断或已通读全文。只回答用户所问，只有缺少必要事实时才简述缺口。",
+          "Page text consists of selected passages. Gaps and passage endings do not show that the page was truncated or read in full. Answer only what was asked and mention gaps only when a requested fact is missing."))
       send(request).also{ChatMode.validate(it)}
     }
   }
@@ -62,6 +68,9 @@ internal class HostedSearchReply @JvmOverloads constructor(private val page:Publ
   private fun resolve(current:()->Boolean,injected:Boolean,summarize:()->JSONObject):JSONObject {
     fun active()=!Thread.currentThread().isInterrupted && current()
     if(!active())return stopped()
+    // No summary call or snapshot for an unmet source constraint. A title,
+    // unrelated article or unselected paragraph cannot stand in for it.
+    page.sourceGap(english)?.let{return partial(it)}
     val catalog=if(page.hits.any{it.currentVersion!=null || it.listedVersion!=null})CatalogEvidence.from(page) else null
     if(page.publicationSet || catalog!=null && (catalog.channel==CatalogEvidence.Channel.MACOS ||
         ReleaseEvidence.needsVersion(goal) && !ReleaseEvidence.wantsChanges(goal))){

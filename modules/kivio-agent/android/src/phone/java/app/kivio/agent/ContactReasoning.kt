@@ -132,7 +132,7 @@ internal object ContactReasoning {
     }
     page.title?.let{state.put("header",ScreenPrivacy.scrub(it)).put("headerFromOcr",page.imageTitle)}
     session.selectedRow?.let{state.put("selected",row(it)).put("pickedByUser",session.userPick!=null)}
-    if(page.contacts.isNotEmpty())session.previous?.invoke(page.contacts)?.let{i->
+    if(!page.unreadableContacts)session.rememberedRow(page.contacts)?.let{i->
       if(i in page.contacts.indices)state.put("rememberedRow",i+1)
     }
     state.put("inspect",JSONArray(session.available(page).map{id->

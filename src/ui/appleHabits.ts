@@ -8,7 +8,7 @@ import { recipeIdentity, recipeMatches } from './skillRecipes'
 // infer a task from the question, the answer, a file name or a tool target.
 function completed(turn: AppleTurn) {
   const codes = turn.procedure
-  if (turn.imported || turn.privateResult || turn.shortcut || turn.localRuns || turn.habitExcluded ||
+  if (turn.imported || turn.privateResult || turn.shortcut || turn.project || turn.localRuns || turn.habitExcluded ||
       !Array.isArray(codes) || !codes.length || codes.some((c) => typeof c !== 'string' || c.includes('|')) ||
       !Array.isArray(turn.reply?.actions) || !Array.isArray(turn.applied) ||
       (turn.activity != null && !Array.isArray(turn.activity))) return

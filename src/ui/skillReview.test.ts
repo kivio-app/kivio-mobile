@@ -41,12 +41,19 @@ test('card changes are scoped, serializable and cannot change transcript data', 
     '{"chartIndex":1}',
     '{"chartIndex":10,"chartTable":false}',
     '{"chartIndex":-1,"chartTable":true}',
+    '{"chartBase":1}',
+    '{"chartIndex":1,"chartTable":true,"chartBase":10}',
+    '{"chartIndex":1,"chartTable":true,"chartBase":0.5}',
     '{"toolDetails":[72]}',
     '[]',
     'bad',
   ])
     assert.equal(displayChange('replyView', v), undefined)
   assert.deepEqual(displayChange('replyView', '{"chartIndex":9,"chartTable":true}'), { chartIndex: 9, chartTable: true })
+  for (const chartBase of [-1, 0, 9]) {
+    const value = { chartIndex: 1, chartTable: true, chartBase }
+    assert.deepEqual(displayChange('replyView', JSON.stringify(value)), value)
+  }
   assert.deepEqual(displayChange('mark', '[3,1,3]'), { marked: [1, 3] })
   assert.deepEqual(displayChange('mark', '[]'), { marked: [] })
   assert.equal(displayChange('mark', '[10]'), undefined)

@@ -122,7 +122,7 @@ internal class ScheduledRead(private val context:Context,val claim:ScheduleClaim
         token=NativeAgent.prepareScheduledDecision()
         checkReady(host)
         val request=JSONObject().put("provider",chat).put("system",policy).put("input",input)
-        JSONObject(NativeAgent.decide(token,request.toString())).getString("content")
+        JSONObject(PhoneInference.decide(token,request.toString())).getString("content")
       }
       if(!stillBound())return review("profile")
       check(answer.isNotBlank())

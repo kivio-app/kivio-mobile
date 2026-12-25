@@ -14,8 +14,10 @@ import {
   awaitingDirectory,
   decideComputer,
   dispatchComputer,
+  dispatchOutcome,
   mayHandoff,
   refreshDestinations,
+  remoteBotTarget,
   visibleDestinations,
   resolveOpening,
   resolveWorkspace,
@@ -65,6 +67,27 @@ function workstation(key = 'win'): Host {
     projects: [{ id: 'a', name: 'Kivio' }],
   }
 }
+test('a pending Bot decision stays on its original remote host and run', () => {
+  const host = workstation()
+  const request = {
+    name: 'chat' as const, hostId: host.key, conversationId: 'id',
+    messageId: 'message', interactionId: 'question', runId: 'active-run',
+  }
+  const target = remoteBotTarget(request)!
+  assert.ok('hostId' in target)
+  assert.deepEqual(resolveTarget(host, target), { ...request, fromEvent: true })
+})
+
+test('Bots routes use a paired directory entry or connection flow and never create a phone role', () => {
+  const host = workstation()
+  const target = remoteBotTarget({ name: 'bot', hostId: host.key, id: 'on-host' })!
+  assert.ok('hostId' in target)
+  assert.deepEqual(target, { hostId: host.key, phoneBotId: 'on-host' })
+  assert.equal(resolveTarget(host, target), undefined)
+  assert.deepEqual(remoteBotTarget({ name: 'link' }), { phonePair: 'link' })
+  assert.deepEqual(remoteBotTarget({ name: 'pair', scanNow: true }), { phonePair: 'scan' })
+})
+
 const goal: ComputerGoal = {
   tool: 'computer',
   entity: 'project',
@@ -72,6 +95,75 @@ const goal: ComputerGoal = {
   delivery: 'terminal',
   prompt: '刚才在做的 Kivio，在电脑那边给我开个终端，保持原目录。',
 }
+
+test('a phone handoff expires at every preparation boundary, including a stale picker selection', async () => {
+  for (const boundary of ['picker', 'agents', 'create', 'open', 'write', 'receipt']) {
+    const h = workstation()
+    let current = boundary !== 'picker'
+    const calls: string[] = []
+    function step(name: string) {
+      calls.push(name)
+      if (name === boundary) current = false
+    }
+    const api: Parameters<typeof dispatchComputer>[0] = {
+      snapshot: () => ({ ready: true, hosts: [h], account: null }),
+      agents: async () => {
+        step('agents')
+        return [{ id: 'builtin', name: 'Kivio', models: [] }]
+      },
+      create: async () => {
+        step('create')
+        return 'new'
+      },
+      botChat: async () => assert.fail('unexpected route'),
+      open: async (_, id) => {
+        step('open')
+        h.chats[id] = {
+          id, title: 'chat', messages: [], hasMore: false, subagents: [], revision: 1, updatedAt: 1,
+        }
+      },
+      send: async (...args) => {
+        step('write')
+        const handoff = args[7]!
+        handoff.beforeWrite()
+        step('receipt')
+        handoff.received(true)
+      },
+    }
+    const destination = decideComputer([h], { ...goal, delivery: 'request' })!.matches[0]
+    const result = dispatchComputer(api, destination, 'test', () => current)
+    const steps = ['picker', 'agents', 'create', 'open', 'write', 'receipt']
+    if (boundary === 'receipt') assert.equal((await result).conversationId, 'new')
+    else await assert.rejects(result, /SOURCE_CHANGED/)
+    assert.deepEqual(calls, steps.slice(1, steps.indexOf(boundary) + 1))
+  }
+})
+
+test('a resolved send without a matched receipt never confirms the phone handoff', async () => {
+  const h = workstation()
+  const destination = decideComputer([h], { ...goal, delivery: 'request' })!.matches[0]
+  let calls = 0
+  const api: Parameters<typeof dispatchComputer>[0] = {
+    snapshot: () => ({ ready: true, hosts: [h], account: null }),
+    agents: async () => [{ id: 'builtin', name: 'Kivio', models: [] }],
+    create: async () => 'new',
+    botChat: async () => assert.fail('unexpected route'),
+    open: async (_, id) => {
+      h.chats[id] = { id, title: 'chat', messages: [], hasMore: false, subagents: [], revision: 1, updatedAt: 1 }
+    },
+    send: async () => { calls++ },
+  }
+  await assert.rejects(dispatchComputer(api, destination, 'test'), /UNKNOWN/)
+  assert.equal(calls, 1)
+  await assert.rejects(dispatchComputer({ ...api, agents: async () => [] }, destination, 'test'), /NO_AGENT/)
+  assert.equal(calls, 1)
+  for (const failure of ['SOURCE_CHANGED', 'DESTINATION_CHANGED', 'NOT_READY', 'NO_AGENT', 'REJECTED']) {
+    assert.equal(dispatchOutcome(Error(failure)), 'changed')
+  }
+  assert.equal(dispatchOutcome(Error('EXECUTION_FAILED')), 'failed')
+  assert.equal(dispatchOutcome(Error('UNKNOWN')), 'unknown')
+  assert.equal(dispatchOutcome(Error('timeout')), 'unknown')
+})
 
 test('direct PC tools use the same verified project conversation and no text or commands', () => {
   for (const delivery of ['terminal', 'files', 'diff'] as const) {

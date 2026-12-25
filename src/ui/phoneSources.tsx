@@ -6,20 +6,30 @@ import { corners } from './corners'
 import { useKit, type Translate } from './kit'
 import { MotionPress as Pressable } from './pressMotion'
 import { usePrompt } from './prompts'
-import type { PhoneCitation } from './phoneCitations'
+import { directCitation, type PhoneCitation } from './phoneCitations'
 
-// Inline links, footnotes and expanded source rows share the same confirmation.
+// Plain Markdown and old activity entries still require confirmation. Only a
+// native citation can open its checked original URL directly on a user tap.
 export function useOpenReplyLink() {
   const { t, notice } = useKit()
   const ask = usePrompt()
-  return useCallback((url: string) =>
+  return useCallback((source: string | PhoneCitation) => {
+    const url = typeof source === 'string' ? source : source.url
+    const open = () => Linking.openURL(url).catch(() => notice(t('无法打开链接', 'Cannot open link')))
+    if (typeof source !== 'string' && directCitation(source)) {
+      void open()
+      return
+    }
     ask(t('在浏览器打开？', 'Open in browser?'), url, [
       { text: t('取消', 'Cancel'), style: 'cancel' },
-      {
-        text: t('打开', 'Open'),
-        onPress: () => Linking.openURL(url).catch(() => notice(t('无法打开链接', 'Cannot open link'))),
-      },
-    ]), [ask, t, notice])
+      { text: t('打开', 'Open'), onPress: open },
+    ])
+  }, [ask, t, notice])
+}
+
+export function citationLabel(source: PhoneCitation, t: Translate) {
+  return [t('来源', 'Source') + ' ' + source.id, source.host, source.title !== source.host && source.title]
+    .filter(Boolean).join(' · ')
 }
 
 function sourceKind(kind: PhoneCitation['kind'], t: Translate) {
@@ -70,11 +80,11 @@ export function PhoneSources({ sources, showSingle = false }: {
           <View key={source.id} style={[styles.row, { borderTopColor: c.border }]}>
             <Pressable
               accessibilityRole="link"
-              accessibilityLabel={`${source.id}. ${hasTitle ? title + ' · ' : ''}${source.host} · ${label}`}
-              onPress={() => open(source.url)}
+              accessibilityLabel={citationLabel(source, t) + ' · ' + label}
+              onPress={() => open(source)}
               style={({ pressed }) => [styles.link, { opacity: pressed ? 0.6 : 1 }]}
             >
-              <Text style={[styles.number, { color: c.accent }]}>[{source.id}]</Text>
+              <Text style={[styles.number, { color: c.accent }]}>{source.id}</Text>
               <View style={styles.detail}>
                 {hasTitle && <Text numberOfLines={2} style={[styles.title, { color: c.text }]}>{title}</Text>}
                 <View style={styles.meta}>

@@ -201,7 +201,7 @@ export function TaskStage({
     : paused
       ? data.protectedPage ? t('已隐藏预览', 'Preview hidden') : t('副屏已暂停', 'Display paused')
       : data.display === 'done'
-        ? t('任务完成', 'Task complete')
+        ? t('手机操作已结束', 'Phone actions finished')
         : !data.ready
           ? t('正在创建副屏', 'Starting display')
           : data.display === 'planning'

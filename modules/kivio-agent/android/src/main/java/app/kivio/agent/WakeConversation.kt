@@ -2,6 +2,29 @@ package app.kivio.agent
 
 import org.json.JSONObject
 
+/** Evidence that this invocation resolved a single, explicitly named launcher.
+ * Kept with the short-lived UI ticket, never serialized into a chat or skill.
+ * This only permits asking for focus. ToolApproval still decides at dispatch. */
+internal class WakeAppLaunch private constructor(
+  private val command:JSONObject,val packageId:String,val title:String
+){
+  fun matches(action:JSONObject)=command===action && action.optString("kind")=="visibleApp" &&
+    action.optString("value")==packageId && !action.optBoolean("manual") && !action.optBoolean("sent")
+  fun receipt(english:Boolean)=if(english)"Asked Android to open $title." else "已请求系统打开 $title"
+
+  companion object {
+    fun bind(plan:GoalPlan,prompt:String,action:JSONObject?):WakeAppLaunch?{
+      val step=plan.steps.singleOrNull()?:return null
+      if(action==null || step.target.isBlank() || !prompt.contains(step.target,true) || plan.continues ||
+        plan.tail!=null || step.surface !in setOf("","visible","auto") ||
+        step!=GoalStep("open",step.target,surface=step.surface))return null
+      val id=action.optString("value")
+      if(!id.matches(Regex("""[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+""")))return null
+      return WakeAppLaunch(action,id,step.target).takeIf{it.matches(action)}
+    }
+  }
+}
+
 /** One independent invocation owns one conversation. Android can reuse the
  * session and its views even after hide. Only live work or a live decision
  * may claim a new window. Opening the microphone never creates a DB row. */

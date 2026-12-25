@@ -4,7 +4,7 @@ import type { AppleProfile } from '../system'
 import { assignmentValue, roleGroups } from './modelRoles'
 import { modelScope } from './appleTurn'
 import { assistantPolicy } from './appleAssistant'
-import { appleGroups, appleModels, appleModelRows, applePlanningRoute, groupSelection, separatePlanner } from './appleModelLibrary'
+import { appleGroups, appleModels, appleModelRows, applePlanner, applePlanningRoute, appleReviewProfile, appleTextRoute, groupSelection, separatePlanner } from './appleModelLibrary'
 
 const a = {
   id: 'one',
@@ -84,6 +84,57 @@ const plain = {
   manualSkill: false, spoken: false, hasContext: false,
 }
 
+const luna = 'OpenAI/GPT-6-Luna:latest'
+const v2: AppleProfile = {
+  ...profile, planningMode: 'v2', revision: 'current', decisionId: '', decision: '',
+  light: luna, lightBase: 'https://light.invalid', lightOff: 'no',
+}
+
+test('iOS v2 follows the enabled lightweight account for text only, without changing stored roles', () => {
+  const saved = appleModels(v2, [{ ...a, endpoint: a.base, models: [luna],
+    entries: [{ id: 'a2', model: luna, levels: '' }] }], 'Apple')
+  assert.equal(saved.legacyApple, false)
+  for (const role of ['chat', 'light', 'decision'] as const)
+    assert.deepEqual(roleGroups(saved, role, 'luna')[0].models.map(item => item.id), ['a2'])
+  assert.equal(saved.assignments.decision, '')
+  assert.equal(applePlanner(v2)?.role, 'light')
+  assert.equal(separatePlanner(v2), true)
+  assert.equal(applePlanningRoute(v2, plain), 'planner')
+  assert.equal(applePlanningRoute({ ...v2, decision: luna }, plain), 'planner')
+  assert.equal(applePlanningRoute({ ...v2, decisionId: 'b1', decision: 'mini' }, plain), 'planner')
+  assert.equal(applePlanner({ ...v2, decisionId: 'b1', decision: 'mini' })?.id, 'b1')
+  assert.equal(applePlanningRoute({ ...v2, decisionId: 'a1', decision: 'main' }, plain), 'shared')
+  for (const patch of [
+    { lightOff: 'yes' as const }, { lightId: 'off' }, { lightId: '' }, { lightId: 'a1' },
+    { lightBase: '' }, { light: '' }, { enabled: 'no' as const }, { support: 'unavailable' as const },
+    { planningMode: undefined }, { decisionId: undefined }, { model: '' },
+  ]) assert.equal(applePlanningRoute({ ...v2, ...patch }, plain), 'chat')
+})
+
+test('iOS v2 only classifies standalone plain text with an explicitly chosen Luna account', () => {
+  for (const shared of [false, true]) {
+    const selected = { ...v2, model: luna, decisionId: shared ? 'a1' : 'b1', decision: luna }
+    assert.equal(applePlanningRoute(selected, plain), 'classifier')
+    assert.equal(appleTextRoute(selected), shared ? 'shared' : 'planner')
+    assert.equal(applePlanningRoute(selected, { ...plain, spoken: true }), shared ? 'shared' : 'planner')
+    assert.equal(applePlanningRoute(selected, { ...plain, hasContext: true }), shared ? 'shared' : 'chat')
+    for (const field of ['attachment', 'revision', 'manualSkill'] as const)
+      assert.equal(applePlanningRoute(selected, { ...plain, [field]: true }), 'chat')
+    assert.equal(applePlanningRoute({ ...selected, enabled: 'no' }, plain), 'chat')
+    assert.equal(applePlanningRoute({ ...selected, lightOff: 'yes', decisionId: '' }, plain), 'chat')
+  }
+})
+
+test('offline, local checks and older bridges cannot send private skill reviews to another planner', () => {
+  const local = { support: 'rust', enabled: 'no' }
+  assert.deepEqual(appleReviewProfile({ ...v2, enabled: 'no' }), local)
+  assert.deepEqual(appleReviewProfile(v2, false), local)
+  assert.deepEqual(appleReviewProfile(profile), local)
+  assert.equal(appleReviewProfile(v2), v2)
+  const pinned = { ...v2, decisionId: 'b1', decision: luna }
+  assert.equal(appleReviewProfile(pinned), pinned)
+})
+
 test('iOS independently resolves the selected profile and honors an explicit off even if the old label survives', () => {
   assert.equal(applePlanningRoute(profile, plain), 'planner')
   assert.equal(applePlanningRoute({ ...profile, decisionId: 'a1' }, plain), 'shared')
@@ -104,13 +155,15 @@ test('iOS special inputs stay on the chat route, including plans with a document
   }
 })
 
-test('iOS rechecks classifier eligibility after a correction and keeps dictated text off the choice endpoint', () => {
+test('older iOS bridges never receive a planner text prompt through an implicit choice endpoint', () => {
   const selected = { ...profile, decision: 'OpenAI/gpt-6-luna:latest' }
   assert.equal(applePlanningRoute(selected, plain), 'classifier')
+  assert.equal(appleTextRoute(selected), 'chat')
+  assert.equal(applePlanningRoute({ ...selected, decisionId: undefined }, plain), 'chat')
   for (const field of ['spoken', 'hasContext'] as const) {
     const input = { ...plain, [field]: true }
     assert.equal(applePlanningRoute(selected, input), 'chat')
-    assert.equal(applePlanningRoute(profile, input), 'planner')
+    assert.equal(applePlanningRoute(profile, input), field === 'hasContext' ? 'chat' : 'planner')
   }
 })
 

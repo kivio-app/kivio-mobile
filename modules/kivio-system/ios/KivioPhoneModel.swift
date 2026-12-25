@@ -104,11 +104,10 @@ actor KivioPhoneModel {
     guard let library = try load(), !text.isEmpty, text.utf16.count <= 12000,
           !text.utf8.contains(0), system.utf8.count <= 8192 else { throw Issue.invalid }
     let target = try library.selected(decision ? .decision : .chat, expected: expected)
-    let effort = target.main ? expected["effort"] ?? "" : ""
+    let effort = target.main && target.operation == "text" ? expected["effort"] ?? "" : ""
     guard effort.isEmpty || (effort.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$"#, options: .regularExpression) != nil &&
           !["persistent", "default"].contains(effort.lowercased())) else { throw Issue.invalid }
-    let operation = decision && Library.decisionsOnly(target.model) ? "choice" : "text"
-    return try await request(target.connection, operation: operation, model: target.model, system: system, text: text,
+    return try await request(target.connection, operation: target.operation, model: target.model, system: system, text: text,
                              effort: effort, nested: expected["nested"] == "yes")
   }
 
@@ -142,11 +141,9 @@ actor KivioPhoneModel {
           active == nil || active == starter else { throw Issue.invalid }
     if expected["enabled"] == "yes" {
       guard let library = try load() else { throw Issue.missing }
-      var target = try library.selected(.decision, expected: expected)
-      // Editing instructions needs generated text and follows the chat role.
-      if Library.decisionsOnly(target.model) {
-        target = try library.selected(.chat, expected: expected)
-      }
+      // User-authored skill instructions belong to the chat account. Never
+      // forward them to an inferred lightweight planner or the classifier.
+      let target = try library.selected(.chat, expected: expected)
       return try await request(target.connection, operation: "skills", model: target.model, system: "", text: text)
     }
     return try await request(nil, operation: "skills", model: "", system: "", text: text)

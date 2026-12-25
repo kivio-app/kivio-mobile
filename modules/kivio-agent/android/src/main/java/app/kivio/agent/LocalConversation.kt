@@ -7,7 +7,7 @@ import org.json.JSONObject
 internal object LocalConversation {
   // A real steering event has structured metadata from PhoneHost. Never
   // infer one by splitting arbitrary text at a localized UI label.
-  class Update private constructor(val previous:String,val latest:String) {
+  class Update private constructor(val previous:String,val latest:String,val parts:List<String>) {
     companion object {
       fun from(turn:JSONObject):Update? {
         val original=turn.opt("originalPrompt") as? String?:return null
@@ -15,11 +15,13 @@ internal object LocalConversation {
         val merged=turn.opt("prompt") as? String?:return null
         if(original.isBlank() || merged.length !in 1..8000 || lines.length()==0)return null
         var prior=original.trim()
+        val parts=mutableListOf(prior)
         for(i in 0 until lines.length()){
           val text=(lines.opt(i) as? String)?.trim()?.takeIf{it.isNotEmpty()}?:return null
           if(prior.length+text.length>merged.length)return null
+          parts.add(text)
           val next=guidedPrompt(prior,text)
-          if(i==lines.length()-1)return if(next==merged)Update(prior,text) else null
+          if(i==lines.length()-1)return if(next==merged)Update(prior,text,parts.toList()) else null
           if(!merged.startsWith(next))return null
           prior=next
         }

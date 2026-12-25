@@ -32,11 +32,9 @@ internal object PostEvidence {
     return relative.find(raw,offset)?.takeIf{it.value==fields[index]}?:
       compactAge.find(raw,offset)?.takeIf{it.value==fields[index]}
   }
-  // Keep the actual UI label on the receipt. Only the current observation
-  // may add a calendar-day hint. Elapsed hours cross zone transitions.
-  fun localPostDate(posted:String,now:ZonedDateTime):String?{
-    if(posted=="今天")return now.toLocalDate().toString()
-    if(posted=="昨天" || posted.equals("yesterday",true))return now.toLocalDate().minusDays(1).toString()
+  // Age labels truncate smaller units. Compare the entire interval, never
+  // a made-up minute or the age of a previously observed card.
+  fun relativeAgeBounds(posted:String):LongRange?{
     val age=ageField(posted)?:return null
     val amount=age.groupValues[1].toLongOrNull()?:return null
     val unit=age.groupValues[2].lowercase()
@@ -47,11 +45,19 @@ internal object PostEvidence {
       else->return null
     }
     if(amount*seconds>30*86400L)return null
-    val youngest=now.minusSeconds(amount*seconds).toLocalDate()
-    val oldest=now.minusSeconds((amount+1)*seconds).toLocalDate()
+    return amount*seconds until (amount+1)*seconds
+  }
+  // Keep the actual UI label on the receipt. Only the current observation
+  // may add a calendar-day hint. Elapsed hours cross zone transitions.
+  fun localPostDate(posted:String,now:ZonedDateTime):String?{
+    if(posted=="今天")return now.toLocalDate().toString()
+    if(posted=="昨天" || posted.equals("yesterday",true))return now.toLocalDate().minusDays(1).toString()
+    val age=relativeAgeBounds(posted)?:return null
+    val youngest=now.minusSeconds(age.first).toLocalDate()
+    val oldest=now.minusSeconds(age.last+1).toLocalDate()
     return youngest.toString().takeIf{youngest==oldest}
   }
-  private val numericDate=Regex("""(?<![\d.])(?:(20\d{2}|\d{2}(?=\s*年))\s*[-年/]\s*)?(\d{1,2})\s*[-月/]\s*(\d{1,2})日?(?!\d|\.\d)""")
+  private val numericDate=Regex("""(?<![\d.])(?:(20\d{2}|\d{2}(?=\s*年))\s*[-年/]\s*)?(\d{1,2})\s*[-月/]\s*(\d{1,2})(?:\s*日)?(?!\d|\.\d)""")
   private val monthDate=Regex("""\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:(?:,\s*|\s+)(20\d{2}))?\b""",RegexOption.IGNORE_CASE)
   private val labels=Regex("""\b(?:browser|team|official|app|changelog|notes|updates?|releases?|news)\b|官方|浏览器|更新日志|更新内容""",RegexOption.IGNORE_CASE)
   private val incomplete=Regex("""(?:未|没|无法|不能|只[有看得拿找]|仅[有看得拿找]).{0,12}(?:正文|帖子内容|原文|链接|标题|实际更新内容)|\b(?:only (?:links|titles|snippets)|(?:couldn['’]t|unable to|can['’]t|could not) (?:read|access|verify|find) (?:the )?(?:post|content|updates?))\b""",RegexOption.IGNORE_CASE)
@@ -123,10 +129,17 @@ internal object PostEvidence {
   // Empty means there was no timestamp. Null means a visible timestamp
   // rules out this post. A stale card must never become an undated one.
   private fun stamp(raw:String,today:LocalDate):String? {
-    val numeric=numericDate.find(raw)
-    val monthName=monthDate.find(raw)
+    // A date in the body may refer to an event or an older rule. Only a
+    // separate header/footer field can date a publication. A positioned
+    // detail view resolves its own header and footer before calling us.
+    val dates=if(numericDate.containsMatchIn(raw) || monthDate.containsMatchIn(raw))
+      raw.split('·','•').mapNotNull(::timeField).filter{ageField(it)==null}
+    else emptyList()
     val age=ageIn(raw)
-    val first=listOfNotNull(numeric,monthName,age).minByOrNull{it.range.first}?:return ""
+    if(dates.size>1 || dates.isNotEmpty() && age!=null)return null
+    val field=dates.firstOrNull().orEmpty()
+    val numeric=numericDate.matchEntire(field)
+    val first=numeric?:monthDate.matchEntire(field)?:age?:return ""
     if(first===age){
       val amount=first.groupValues[1].toLongOrNull()?:return first.value
       val unit=first.groupValues[2].lowercase()
@@ -246,31 +259,39 @@ internal object PostEvidence {
   /** A timestamp or author in a different card must never certify this
    * one. A flat page with no tree can prove a date only within one line. */
   fun evidence(page:ObservedPage,goal:String,visual:String="")=sources(page,goal,visual).mapValues{it.value.posted}
-  fun sources(page:ObservedPage,goal:String,visual:String=""):Map<String,Source> {
+  fun sources(page:ObservedPage,goal:String,visual:String="",survey:Boolean=false):Map<String,Source> {
     if(page.blocked || page.hasDraft || page.searchFeedback!=SearchFeedback.UNKNOWN)return emptyMap()
     val controls=page.nodes.filter{it.kind=="search" || it.kind=="tap" && (!it.inCollection ||
       it.role in setOf("Button","ImageButton","Tab"))}
     val exclude=(page.headings+controls.flatMap{it.label.split(" · ")+it.label+it.context}).map{it.trim().lowercase()}.toSet()
     // On some platforms a feed card is a single clickable view. Only
     // original visible lines count, never the combined button caption.
+    val cards=page.nodes.filter{it.inCollection && it.kind=="tap" && it !in controls}
+    // A parent may carry the only ad marker. Its hidden words can veto a
+    // child as evidence, but cannot supply a missing author, topic or date.
+    val excluded=(page.rows+cards.map{it.label.split(" · ")}).filter{row->
+      unrelated.containsMatchIn(row.joinToString(" · "))
+    }.flatten().toSet()
     val rows=page.rows.filter{row->row.all{it in page.text}} +
-      page.nodes.filter{it.inCollection && it.kind=="tap" && it !in controls}
-        .map{it.label.split(" · ").filter{word->word in page.text}}
+      cards.map{it.label.split(" · ").filter{word->word in page.text}}
     val extra=if(visual.isBlank() || ScreenPrivacy.shouldHideImage(page))emptyList()
       else visual.lineSequence().take(96).toList()
     val dated=PublicWeb.latest(goal)
     val today=if(PublicWeb.requiresCurrent(goal))LocalDate.now() else null
     val topic=PublicWeb.Topic(goal)
     val out=linkedMapOf<String,Source>()
-    out.putAll(detail(page,goal,topic,today))
+    out.putAll(detail(page,goal,topic,today).filterKeys{it !in excluded})
     val suspect=page.text.any{unrelated.containsMatchIn(it)}
     for(line in (page.text+extra).distinct()){
-      if(line.trim().lowercase() in exclude || !prose(line,goal))continue
+      if(line in excluded || line.trim().lowercase() in exclude || !prose(line,goal))continue
       val cards=rows.filter{line in it}
       if(cards.isEmpty() && suspect)continue
       val contexts=cards.map{it.joinToString(" · ")}.ifEmpty{listOf(line)}
       if(contexts.any{unrelated.containsMatchIn(it)})continue
-      val relevant=contexts.filter{topic.matches(it)}
+      // A first-person experience can name the subject without repeating
+      // its category. Only a survey with a separate relevance review may
+      // consider such a candidate. Exact post/date lookups remain strict.
+      val relevant=contexts.filter{topic.matches(it) || survey && topic.mentions(line)}
       if(relevant.isEmpty())continue
       // Explicit latest-post searches need a timestamp. For a version
       // question, preserve an undated quotation but exclude known old posts.

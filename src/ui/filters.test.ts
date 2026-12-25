@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Host } from '../core/types'
+import { deviceIdentityKey, matchesDeviceFilter } from '../core/devices'
 import { rows, threadPreview } from './catalog'
 import { directoryFeed } from './feed'
 import {
@@ -361,6 +362,19 @@ test('the shared directory projection follows snapshot identity and drops revoke
   const revoked = directoryFeed([{ ...a, status: 'revoked' }])
   assert.equal(revoked.bots.length, 0)
   assert.equal(revoked.pending[0].device, true)
+})
+
+test('a Bots computer selection survives a route change without mixing identically named computers', () => {
+  const first = { ...computer('A'), hostKeyId: 'first' }
+  const second = { ...computer('B'), label: first.label, hostKeyId: 'second' }
+  const selected = deviceIdentityKey(first)
+  const renewed = { ...first, key: 'new-route' }
+  const hosts = [second, renewed]
+  const matching = hosts.filter(host => matchesDeviceFilter(host, selected))
+  assert.deepEqual(matching, [renewed])
+  assert.deepEqual(directoryFeed(matching).bots.map(row => row.host.key), ['new-route'])
+  assert.equal(directoryFeed(hosts).bots.length, 2)
+  assert.equal(matchesDeviceFilter({ ...renewed, status: 'mismatch' }, selected), false)
 })
 
 test('daily time accepts full width and numeric keypad input without rounding invalid values', () => {

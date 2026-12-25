@@ -33,12 +33,18 @@ internal class ProviderSettings(private val dir: File) {
     return chatProfile(vault(),id)?.let(::activeProvider)
   }
 
-  /** The selector catalogue is separate from chat, voice and scheduler providers. */
-  fun selector(id:String):JSONObject?{
-    if(id.isEmpty() || id==OFFLINE)return decision(id)
-    val item=vault().getJSONObject("profiles").optJSONObject(id)?:return null
-    return item.takeIf{ModelUse.of(it.getString("model")) in setOf(ModelUse.CHAT,ModelUse.DECISION)}
-      ?.let(::activeProvider)
+  fun selector(id:String)=decision(id)
+
+  /** An unset planner inherits the enabled light role, then chat. Never
+   * apply a remote fallback to an on-device conversation. */
+  fun planner(decisionId:String,lightId:String,localAvailable:()->Boolean):JSONObject {
+    val chat=read()
+    if(chat.getString("id")==OFFLINE)return chat
+    if(decisionId.isNotEmpty() && (decisionId!=OFFLINE || localAvailable()))
+      selector(decisionId)?.let{return it}
+    if(lightId.isNotEmpty() && lightId!="off" && lightId!=chat.optString("id"))
+      light(lightId)?.let{return briefProvider(it)}
+    return chat
   }
 
   /** Empty follows chat. A missing explicit binding must never spend on a different service. */
@@ -46,23 +52,31 @@ internal class ProviderSettings(private val dir: File) {
     if(id=="off" || id==OFFLINE)return null
     val profile=selector(id) ?: return null
     val model=profile.optString("model")
-    if(profile.optString("id")==OFFLINE || profile.optString("key").isBlank())return null
-    return profile.takeIf { ModelUse.canChat(model) || ModelUse.name(model)==DecisionRoute.MODEL }
+    if(profile.optString("id")==OFFLINE || profile.optString("key").isBlank() && !profile.has(ChatGptCatalog.ACCOUNT))return null
+    return profile.takeIf { ModelUse.canChat(model) }
   }
 
   fun speechSources()=registry(vault())
 
+  // Image billing is an independent opt-in. Never fall back to chat or
+  // another service when a binding disappears or its key changes.
+  fun image(id:String):JSONObject?=if(id.isBlank())null else
+    vault().getJSONObject("profiles").optJSONObject(id)?.takeIf{it.optString("id")==id && ArtPlan.eligible(it)}
+
+  fun imageModels()=ArtPlan.catalog(vault().getJSONObject("profiles"))
+
   /** Public catalog. Only the native request layer ever sees credentials. */
   fun services()=publicRegistry(speechSources())
 
-  fun profiles(onlySelectors:Boolean=false): JSONArray {
+  fun profiles(): JSONArray {
     val items = vault().getJSONObject("profiles")
-    val list = JSONArray().also{if(!onlySelectors)it.put(offlineProfile())}
+    val list = JSONArray().put(offlineProfile())
     for (id in items.keys()) {
       val p = items.getJSONObject(id)
-      if(ModelUse.of(p.getString("model"))!=(if(onlySelectors) ModelUse.DECISION else ModelUse.CHAT))continue
+      if(!ModelUse.canChat(p.getString("model")))continue
       list.put(JSONObject().put("id",id).put("model",p.getString("model")).put("endpoint",p.getString("endpoint"))
-        .put("name",p.optString("name")).put("service",p.optString("service",id)))
+        .put("name",p.optString("name")).put("service",p.optString("service",id))
+        .put(ChatGptCatalog.ACCOUNT,p.opt(ChatGptCatalog.ACCOUNT)))
     }
     return list
   }
@@ -82,12 +96,34 @@ internal class ProviderSettings(private val dir: File) {
     write(data.put("active",id))
   }
 
-  fun group(id:String) = registeredGroup(vault(),id)
+  fun group(id:String) = registeredGroup(vault(),id).filterNot{it.has(ChatGptCatalog.ACCOUNT)}
+
+  fun addChatGpt(account:String,label:String,model:ChatGptCatalog.Model):String {
+    val data=vault()
+    val next=ChatGptCatalog.profile(account,label,model)
+    val id=next.getString("id")
+    val profiles=data.getJSONObject("profiles")
+    profiles.optJSONObject(id)?.let{old->
+      require(ChatGptCatalog.valid(next,old))
+      old.optString("effort").takeIf{it in Efforts.resolve(next).values}?.let{next.put("effort",it)}
+    }
+    profiles.put(id,next)
+    write(data.put("active",id))
+    return id
+  }
+
+  fun pruneChatGpt(account:String,keep:Set<String>):Set<String>{
+    val data=vault()
+    val removed=removeUnavailableChatGpt(data,account,keep)
+    if(removed.isNotEmpty())write(data)
+    return removed
+  }
 
   fun change(editing:String?, config: ServiceConfig?):ServiceChange {
     val data=vault()
     val profiles=data.getJSONObject("profiles")
     val previous=editing?.let { registeredGroup(data,it) }.orEmpty()
+    require(previous.none{it.has(ChatGptCatalog.ACCOUNT)})
     val service=updateModels(data,editing,config)
     val change=changedProfiles(service,previous,profiles)
     write(data)
@@ -118,10 +154,26 @@ internal class ProviderSettings(private val dir: File) {
 
 internal const val completionPath = "/chat/completions"
 
+internal fun removeUnavailableChatGpt(data:JSONObject,account:String,keep:Set<String>):Set<String>{
+  val profiles=data.getJSONObject("profiles")
+  val stale=profiles.keys().asSequence().filter{id->
+    val p=profiles.getJSONObject(id)
+    p.opt(ChatGptCatalog.ACCOUNT)==account && p.optString("model") !in keep
+  }.toSet()
+  for(id in stale)profiles.remove(id)
+  if(data.optString("active") in stale)data.put("active",OFFLINE)
+  return stale
+}
+
 internal fun completionEndpoint(raw: String): String? {
   val url = runCatching { URI(raw.trim().trimEnd('/')) }.getOrNull() ?: return null
   if (url.scheme != "https" || url.host == null || url.userInfo != null ||
     url.rawQuery != null || url.rawFragment != null || url.port > 65535 || url.port == 0) return null
+  // Store the service root in the same form regardless of which official
+  // API URL the user pasted. The request layer chooses the actual method.
+  if (url.host.equals("api.openai.com",true) && url.port in setOf(-1,443) &&
+      url.rawPath in setOf("/v1","/v1/responses","/v1/decisions","/v1"+completionPath))
+    return "https://api.openai.com/v1"+completionPath
   val base = url.toASCIIString()
   return if (base.endsWith(completionPath)) base else base + completionPath
 }
@@ -151,7 +203,10 @@ private fun chatProfile(data:JSONObject,id:String):JSONObject? =
 internal fun registry(data:JSONObject):List<SpeechSource> {
   val profiles=data.getJSONObject("profiles")
   val combined=JSONObject()
-  for(id in profiles.keys())combined.put(id,profiles.getJSONObject(id))
+  for(id in profiles.keys()){
+    val profile=profiles.getJSONObject(id)
+    if(!profile.has(ChatGptCatalog.ACCOUNT))combined.put(id,profile)
+  }
   data.optJSONObject("services")?.let {services->
     for(id in services.keys())if(!combined.has(id))combined.put(id,services.getJSONObject(id))
   }

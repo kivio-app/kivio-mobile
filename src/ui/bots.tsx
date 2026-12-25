@@ -1,11 +1,13 @@
 import { corners } from './corners'
+import { ReservePaneSwipe } from './paneGesture'
 import { usePrompt } from './prompts'
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useContext, useDeferredValue, useEffect, useMemo, useRef, useState, type ElementRef } from 'react'
 import {
   ActivityIndicator,
   Animated,
   Easing,
   FlatList,
+  Keyboard,
   Platform,
   RefreshControl,
   ScrollView,
@@ -46,6 +48,11 @@ import { observeEscape } from '../system'
 import { HtmlCardWebView } from './richMedia'
 import { useOptimisticHosts, useStabilizedConnections } from './useLocalStability'
 import { TopSyncBar } from './chatLoading'
+import { useKeyboardOpen } from './keyboardView'
+import { useScreenFocused } from './motionClock'
+import { AnchorPopup } from './phoneMotion'
+import { SlideMenu, useMenuTrigger } from './slideMenu'
+import type { AnchorRect } from './popupPlacement'
 import { BotGlyph } from './glyphs'
 import { pluralEn } from './motion'
 import { stage } from '../stage'
@@ -73,10 +80,12 @@ import {
   useRotation,
   useScalePress,
   useTabReselect,
+  useWindowMetrics,
   type Translate,
 } from './kit'
 import {
   ConnectionStatus,
+  deviceStatus,
   HostAction,
   Loading,
   RunStatus,
@@ -302,6 +311,100 @@ const BotRosterChip = memo(function BotRosterChip({
   )
 })
 
+function BotComputerFilter({ hosts, selected, online, select }: {
+  hosts: readonly Host[]
+  selected?: Host
+  online: number
+  select: (filter: string | null) => void
+}) {
+  const { t, feedback } = useKit()
+  const trigger = useRef<ElementRef<typeof View>>(null)
+  const [opened, setOpen] = useState(false)
+  const [anchor, setAnchor] = useState<AnchorRect>()
+  const { width, height, fontScale, divider } = useWindowMetrics()
+  const keyboard = useKeyboardOpen(opened)
+  const focused = useScreenFocused()
+  // Measure the actual pill in both the embedded and standalone headers.
+  // Wait for the keyboard to leave, then remeasure on rotation or fold changes.
+  useEffect(() => {
+    if (!focused) setOpen(false)
+    if (!opened || !focused || keyboard) {
+      setAnchor(undefined)
+      return
+    }
+    let live = true
+    const node = trigger.current
+    node?.measureInWindow((x, y, w, h) => {
+      if (!live || node !== trigger.current) return
+      if (w > 0 && h > 0) setAnchor({ x, y, width: w, height: h })
+      else setOpen(false)
+    })
+    return () => { live = false }
+  }, [opened, focused, keyboard, width, height, fontScale, divider])
+
+  const label = selected?.label || (hosts.length > 1
+    ? t(`${online} 台在线`, `${online} online`)
+    : hosts[0]?.label || t('电脑', 'Computer'))
+  const title = t('筛选电脑', 'Filter by computer')
+  const slide = useMenuTrigger(() => {
+    feedback('select')
+    Keyboard.dismiss()
+    setOpen(true)
+  })
+  return (
+    <>
+      <FilterPill
+        anchorRef={trigger}
+        slide={slide.handlers}
+        icon={selected ? machine(selected) : Laptop}
+        label={label}
+        accessibilityLabel={title}
+        expanded={opened}
+        active={!!selected}
+        onPress={() => {
+          Keyboard.dismiss()
+          setOpen(!opened)
+        }}
+      />
+      {opened && anchor && (
+        <AnchorPopup
+          anchor={anchor}
+          intent="details"
+          cardWidth={Math.min(400, 302 * Math.max(1, fontScale))}
+          estimatedHeight={(hosts.length + 1) * 62 * Math.max(1, fontScale) + 6}
+          onClose={() => setOpen(false)}
+        >
+          {(close, maxHeight) => (
+            <SlideMenu trigger={slide} maxHeight={maxHeight} label={title} close={close} items={[
+              {
+                key: 'all',
+                icon: Laptop,
+                title: t('全部电脑', 'All computers'),
+                subtitle: t(`${online} / ${hosts.length} 台在线`, `${online} of ${hosts.length} online`),
+                selected: !selected,
+                run: () => select(null),
+              },
+              ...hosts.map(host => {
+                const count = t(`${host.bots.length} 个 Bot`, pluralEn(host.bots.length, 'Bot'))
+                return {
+                  key: 'device:' + host.key,
+                  icon: machine(host),
+                  title: host.label,
+                  subtitle: count,
+                  accessibilityLabel: join(host.label, count, deviceStatus(host, t)),
+                  selected: selected?.key === host.key,
+                  right: <ConnectionStatus host={host} />,
+                  run: () => select(deviceIdentityKey(host)),
+                }
+              }),
+            ]} />
+          )}
+        </AnchorPopup>
+      )}
+    </>
+  )
+}
+
 export function Bots({
   embedded = false,
   onConnect,
@@ -310,9 +413,10 @@ export function Bots({
   onConnect?: () => void
 } = {}) {
   const { hosts: rawHosts, ready } = useDirectory()
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const hosts = useOptimisticHosts(rawHosts)
   const conn = useStabilizedConnections(hosts)
-  const { c, dark, t, feedback } = useKit()
+  const { c, dark, t } = useKit()
   const { busy, show } = useOpenBot()
   const { open, selection, tab } = useFlow()
   const [value, set] = useState<string | null>(null)
@@ -322,7 +426,6 @@ export function Bots({
     }
   })
   const [hostFilter, setHostFilter] = useState<string | null>(null)
-  const [hostSheet, setHostSheet] = useState(false)
   const refresh = useRefresh()
   const deferred = useDeferredValue(value?.trim())
   const query = value === null ? '' : deferred || ''
@@ -394,12 +497,6 @@ export function Bots({
     [urgentItems.data],
   )
 
-  const hostPillLabel = selectedHost
-    ? selectedHost.label
-    : multi
-      ? t(`${onlineCount} 台在线`, `${onlineCount} online`)
-      : hosts[0]?.label || t('电脑', 'Computer')
-
   const handleOpenBot = useCallback(
     (h: Host, b: Bot) => {
       void show(h, b)
@@ -440,6 +537,7 @@ export function Bots({
           {/* Uniform 46pt circular colleague bar with 11% self-tint halo & single-color sky working ring */}
           <ScrollView
             horizontal
+            onTouchStart={reserveSwipe}
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={{
               paddingHorizontal: 20,
@@ -486,7 +584,7 @@ export function Bots({
           )}
         </View>
       ) : undefined,
-    [query, entries, c.border, hosts, dark, busy, handleOpenBot, handleOpenProfile, urgentBot, urgentNeedsYouItem, handleOpenUrgent],
+    [query, entries, c.border, hosts, dark, busy, handleOpenBot, handleOpenProfile, urgentBot, urgentNeedsYouItem, handleOpenUrgent, reserveSwipe],
   )
   const listEmpty = useMemo(
     () => (
@@ -571,11 +669,11 @@ export function Bots({
         right={
           <View style={[styles.row, { gap: 6 }]}>
             {!!hosts.length && (
-              <FilterPill
-                icon={selectedHost ? machine(selectedHost) : Laptop}
-                label={hostPillLabel}
-                active={!!selectedHost}
-                onPress={() => setHostSheet(true)}
+              <BotComputerFilter
+                hosts={hosts}
+                selected={selectedHost}
+                online={onlineCount}
+                select={setHostFilter}
               />
             )}
             <SearchToggle value={value} change={set} />
@@ -596,52 +694,6 @@ export function Bots({
         ListEmptyComponent={listEmpty}
         renderItem={renderBotItem}
       />
-
-      {hostSheet && (
-        <Sheet title={t('筛选电脑', 'Filter by computer')} close={() => setHostSheet(false)}>
-          <Row
-            icon={Laptop}
-            title={t('全部电脑', 'All computers')}
-            subtitle={t(`${onlineCount} / ${hosts.length} 台在线`, `${onlineCount} of ${hosts.length} online`)}
-            selected={!selectedHost}
-            chevron={false}
-            right={!selectedHost && <Check size={18} strokeWidth={1.85} color={c.accent} />}
-            onPress={() => {
-              if (selectedHost) feedback('select')
-              setHostFilter(null)
-              setHostSheet(false)
-            }}
-          />
-          {hosts.map((h) => (
-            <Row
-              key={h.key}
-              icon={machine(h)}
-              iconColor={
-                h.status === 'online'
-                  ? c.success
-                  : h.status === 'connecting' || h.status === 'approval'
-                    ? c.sky
-                    : c.muted
-              }
-              title={h.label}
-              subtitle={t(`${h.bots.length} 个 Bot`, pluralEn(h.bots.length, 'Bot'))}
-              selected={selectedHost?.key === h.key}
-              chevron={false}
-              right={
-                <View style={[styles.row, { gap: 8 }]}>
-                  <ConnectionStatus host={h} />
-                  {selectedHost?.key === h.key && <Check size={18} strokeWidth={1.85} color={c.accent} />}
-                </View>
-              }
-              onPress={() => {
-                if (selectedHost?.key !== h.key) feedback('select')
-                setHostFilter(deviceIdentityKey(h))
-                setHostSheet(false)
-              }}
-            />
-          ))}
-        </Sheet>
-      )}
     </>
   )
 }

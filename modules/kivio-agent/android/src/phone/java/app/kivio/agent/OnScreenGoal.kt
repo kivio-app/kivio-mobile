@@ -7,7 +7,8 @@ import org.json.JSONObject
 /** Structured destinations and their visible evidence are shared. Foreground
  * routing and consent remain separate from the isolated display. */
 internal data class OnScreenGoal(
-  val app:TargetApp, val destination:String, val title:String, val calculation:CalculatorGoal?=null, val objective:String="",val lookup:LookupTarget?=null
+  val app:TargetApp, val destination:String, val title:String, val calculation:CalculatorGoal?=null, val objective:String="",val lookup:LookupTarget?=null,
+  val coverage:String=""
 ){
   val inspect get()=destination=="inspect"
   val caption get()=if(destination=="open")app.title else app.title+" · "+title
@@ -147,7 +148,7 @@ internal data class OnScreenGoal(
             val id=step.value.lowercase()
             if(id=="inspect"){
               if(!allowReader || step.objective.isBlank() || step.lookup?.grounded(prompt)==false)return null
-              return@mapIndexed OnScreenGoal(app,id,"查阅",objective=step.objective,lookup=step.lookup)
+              return@mapIndexed OnScreenGoal(app,id,"查阅",objective=step.objective,lookup=step.lookup,coverage=step.coverage)
             }
             val title=if(id in scroll && step.surface=="visible")scroll[id] else pages[step.target]?.get(id)
             OnScreenGoal(app,id,title?:return null)

@@ -6,8 +6,20 @@ const english: Record<string, [string, string, string, string]> = {
   "research": [
     "Research",
     "Verify public information across sources",
-    "Use only the public results available in this turn. Lead with the conclusion, cite the source and date of each claim, and distinguish confirmed, conflicting and missing evidence. Copy links exactly and prefer primary sources.",
+    "Identify what to verify for each subject. Use the device clock to interpret relative dates and check publication and effective dates. Prefer primary sources. Use snippets to locate documents, then read the relevant sections when originals are requested. Keep useful evidence and try other public terms or independent sources to resolve gaps or conflicts. Lead with the conclusion, cite each claim with its original link and date, and flag differences that affect the answer.",
     "Check the latest release of this project and summarize the main changes with sources."
+  ],
+  "coverage": [
+    "Check across pages",
+    "Find items across sections, pages and scrollable lists",
+    "Determine whether the user wants a specific item, a comparison or a complete list. Keep the requested scope, filters and stopping point. Choose the relevant region and direction from the page layout. After moving, check headings, boundary items or page numbers. Track new items and remove duplicates. If nothing changes, check the region, direction and loading state. Stop when the requested item is found. For a complete list, verify the boundaries of each section and report any gaps.",
+    "Check all pages and sections of this list and show the distinct items in order."
+  ],
+  "image-studio": [
+    "Image generation",
+    "Create images or edit a reference chosen in this chat",
+    "Distinguish image search, analysis and writing prompts from requests to create an image. Preserve the requested composition, proportions and wording. Check the reference group and position. Offer choices if needed. Never attach screen contents automatically. Review the provider, prompt and possible cost before submitting. Verify the images before reporting success and check saving or sharing separately.",
+    "Create two landscape travel posters in different styles with empty space on the right."
   ],
   "compare": [
     "Compare options",
@@ -18,7 +30,7 @@ const english: Record<string, [string, string, string, string]> = {
   "numbers": [
     "Data overview",
     "Compare numbers, trends and shares",
-    "Check units, order, definitions and missing values. Lead with the key finding. Prefer a table for monthly sales, expenses and itemized checks. For one metric, use view table or chart when the user asks for a trend or a plot. Use lines over time and bars for categories. Use Markdown tables for multiple metrics. Only compute shares with a known total. Never invent data.",
+    "Check units, order, definitions and missing values. Lead with the key finding. Prefer a table for monthly sales, expenses and itemized checks. For one metric, use view table or chart when the user asks for a trend or a plot. Use lines over time and bars for categories. Use Markdown tables for multiple metrics. Single-metric cards can compare any two items. Keep the original values in consistent units. Only compute shares with a known total. Never invent data.",
     "Put these figures in date order and show the trend."
   ],
   "document": [

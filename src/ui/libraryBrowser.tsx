@@ -32,16 +32,6 @@ import {
 import { library, mobile, type Host } from '../core'
 import { LocalCode } from '../development/sourceLines'
 import { compareText } from '../core/libraryDiff'
-import type { PhoneBot } from '../../modules/kivio-agent'
-import {
-  desktopBots,
-  needsFollow,
-  bindRole,
-  linkedBot,
-  appendBotMemory,
-  type BotCatalog,
-  type ManageBot,
-} from '../core/libraryBots'
 import { libraryDevice, libraryKinds, type LibraryKind, type Reading } from '../core/libraryRemote'
 import {
   appendMemory,
@@ -84,9 +74,6 @@ const stamp = (n: number) => new Date(n).toLocaleString()
 type Use = {
   connect?: () => void
   attach?: (name: string, body: string) => void
-  bot?: ManageBot
-  bots?: BotCatalog
-  suspended?: boolean
   memory?: string
   writeMemory?: (previous: string, next: string) => Promise<boolean>
 }
@@ -94,49 +81,7 @@ type Request = { key?: string; device?: string; kind?: LibraryKind; setup?: bool
 type Page = 'shelves' | 'library' | 'settings' | 'item' | 'changes' | 'compare' | 'edit' | 'memory' | 'confirm'
 export function useLibrary(actions: Use = {}) {
   const [request, display] = useState<Request>()
-  const books = useSyncExternalStore(library.subscribe, () => library.snapshot().shelves)
-  const sources = React.useMemo(() => desktopBots(books, actions.bots ?? {}), [books, actions.bots])
-  const runner = useRef(actions)
-  runner.current = actions
-  const active = useRef(false)
-  const blocked = !!actions.suspended || !actions.bots
-  const [round, next] = useState(0)
-  useEffect(() => {
-    if (blocked || !runner.current.bot || active.current) return
-    const source = sources.find(needsFollow)
-    if (!source) return
-    let live = true
-    active.current = true
-    let success = false
-    void (async () => {
-      try {
-        // One accepted role at a time. Check the live copy again after disk I/O.
-        for (const row of sources.filter(needsFollow)) {
-          const { book, role, local } = row
-          const body = await library.text(role, 12001)
-          if (!live) break
-          if (body.length > 12000) continue
-          const saved = library.find(book.device)
-          const current = saved && recordOf(saved, role.key)
-          if (!current || current.pending || current.current.blob !== role.blob) continue
-          if (await runner.current.bot?.('follow', bindRole(book.device, role, body, local, true))) {
-            success = true
-            break
-          }
-        }
-      } catch {
-        // The existing Bot remains usable. An unapplied role stays visible for review.
-      } finally {
-        active.current = false
-        if (success || !live) next((i) => i + 1)
-      }
-    })()
-    return () => {
-      live = false
-    }
-  }, [blocked, sources, round])
   return {
-    sources,
     open: (host?: Host, kind?: LibraryKind, setup?: boolean) => {
       Keyboard.dismiss()
       display({ device: host ? libraryDevice(host) : undefined, kind, setup })
@@ -234,8 +179,6 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
   const [filter, choose] = useState<LibraryKind | undefined>(request.kind)
   const [form, configure] = useState<Settings>()
   const settings = form ?? book?.config
-  const [follow, track] = useState(false)
-  const botAtOpen = useRef<PhoneBot | undefined>(undefined)
   const [draft, edit] = useState(request.memory ? actions.memory || '' : '')
   const [report, hint] = useState('')
   const [pending, working] = useState(false)
@@ -243,7 +186,7 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
   const [revision, version] = useState(0)
   const [preview, scanned] = useState<SyncStats>()
   const [operation, ask] = useState<
-    'remove' | 'forget' | 'merge' | 'botMemory' | 'copy' | 'bot' | 'push' | 'restore' | 'apply'
+    'remove' | 'forget' | 'merge' | 'copy' | 'push' | 'restore' | 'apply'
   >('remove')
   const [query, search] = useState('')
   const [found, hits] = useState<Snapshot[]>()
@@ -254,13 +197,12 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
   const rowData = book ? recordOf(book, key) : undefined
   const item = rowData?.current
   const incoming = rowData?.pending
-  const linked = rowData?.archived ? undefined : linkedBot(actions.bots ?? {}, device, item?.botId)
-  const localRole = book?.records.find(
-    (r) => !r.archived && r.current.kind === 'bot' && r.current.botId === item?.botId,
-  )?.current
-  const localMemory = book?.records.find(
-    (r) => !r.archived && r.current.kind === 'memory' && r.current.botId === item?.botId,
-  )?.current
+  const pairedKind = item?.kind === 'bot' ? 'memory' : item?.kind === 'memory' ? 'bot' : undefined
+  const pairedCopy = pairedKind && item?.botId && !rowData?.archived
+    ? book?.records.find(
+        (r) => !r.archived && r.current.kind === pairedKind && r.current.botId === item.botId,
+      )?.current
+    : undefined
   const text = !!item && item.kind !== 'source' && item.kind !== 'media'
   const activeReading = page === 'compare' && compare === 1 && incoming ? incoming : item
   const fragmentId = activeReading?.blob + '-' + part
@@ -356,8 +298,6 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
   const confirm = (what: typeof operation) => {
     opened.current = { blob: item?.blob || '', next: incoming?.blob || '' }
     memoryAtOpen.current = actions.memory || ''
-    botAtOpen.current = linked
-    track(linked?.origin?.follow ?? !!book?.config.auto)
     ask(what)
     go('confirm')
   }
@@ -1068,81 +1008,16 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
           <>
             {text && readyBody && (
               <Group>
-                {!paged && item.kind === 'bot' && actions.bot && (
-                  <>
-                    {linked && !linked.paused && (
-                      <Item
-                        icon={Bot}
-                        title={t('开始对话', 'Chat on this device')}
-                        sub={linked.name}
-                        onPress={() => finish(() => void actions.bot?.('open', linked))}
-                      />
-                    )}
-                    {(!linked || linked.origin?.version !== item.blob) && (
-                      <Item
-                        icon={linked ? RefreshCw : Bot}
-                        title={
-                          linked
-                            ? t('更新本机角色', 'Update phone role')
-                            : t('添加到本机 Bots', 'Add to phone Bots')
-                        }
-                        sub={
-                          linked
-                            ? t('保留手机上的记忆和事项', 'Keep phone memory and tasks')
-                            : t('用手机上的模型，记忆独立保存', 'Uses your phone model with separate memory')
-                        }
-                        onPress={() => confirm('bot')}
-                      />
-                    )}
-                    {linked && linked.origin?.version === item.blob && (
-                      <Item
-                        icon={RefreshCw}
-                        title={t('跟随角色更新', 'Follow role changes')}
-                        sub={t('只更新已接受的角色和名称', 'Only follow accepted roles and names')}
-                        right={toggle(
-                          linked.origin.follow,
-                          () =>
-                            void act(async () => {
-                              if (
-                                !(await actions.bot?.(
-                                  'save',
-                                  bindRole(device, item, readyBody.current, linked, !linked.origin!.follow),
-                                ))
-                              )
-                                throw Error('STALE')
-                            }),
-                        )}
-                      />
-                    )}
-                    {localMemory && !rowData.archived && (
-                      <Item
-                        icon={Brain}
-                        title={t('查看电脑 Bot 记忆', 'Desktop Bot memory')}
-                        onPress={() => open(localMemory)}
-                      />
-                    )}
-                  </>
+                {!paged && pairedCopy && (
+                  <Item
+                    icon={pairedCopy.kind === 'memory' ? Brain : Bot}
+                    title={pairedCopy.kind === 'memory'
+                      ? t('查看电脑 Bot 记忆', 'Desktop Bot memory')
+                      : t('查看对应 Bot', 'View matching Bot')}
+                    sub={pairedCopy.name}
+                    onPress={() => open(pairedCopy)}
+                  />
                 )}
-                {!paged &&
-                  item.kind === 'memory' &&
-                  item.botId &&
-                  actions.bot &&
-                  !rowData.archived &&
-                  (linked ? (
-                    <Item
-                      icon={Brain}
-                      title={t('追加到本机 Bot 记忆', 'Append to phone Bot memory')}
-                      sub={linked.name}
-                      onPress={() => confirm('botMemory')}
-                    />
-                  ) : localRole ? (
-                    <Item
-                      icon={Bot}
-                      title={t('查看对应 Bot', 'View matching Bot')}
-                      sub={localRole.name}
-                      onPress={() => open(localRole)}
-                    />
-                  ) : null)}
                 {!paged && item.kind === 'memory' && actions.writeMemory && !item.botId && (
                   <Item
                     icon={Brain}
@@ -1295,16 +1170,15 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
     )
   }
   function confirmation() {
-    const botMemory = operation === 'botMemory'
-    const oldMemory = botMemory ? botAtOpen.current?.memory || '' : memoryAtOpen.current
-    const merging = operation === 'merge' || botMemory
+    const oldMemory = memoryAtOpen.current
+    const merging = operation === 'merge'
     const merged = appendMemory(oldMemory, readyBody?.current || '')
     const info = {
       forget: [
         t('清除此电脑的本机资料？', 'Remove local library?'),
         t(
-          '包括未导出的手机修改和待确认的版本。电脑原件和你复制到 Bots、手机记忆的内容会保留。',
-          'Unsaved edits and pending versions will be removed. Desktop originals, activated Bots and phone memory are kept.',
+          '未导出的手机修改和待确认的版本也会移除。电脑原件和手机记忆会保留。',
+          'Local edits and pending versions will be removed. Desktop originals and phone memory are kept.',
         ),
       ],
       remove: [
@@ -1325,22 +1199,6 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
           'Existing text stays. Future phone chats can share this memory with your model.',
         ),
       ],
-      botMemory: [
-        t('追加到', 'Append to ') + (botAtOpen.current?.name || 'Bot') + t(' 的手机记忆？', ' on this device?'),
-        t(
-          '只增加新行。这些内容仅用于与该 Bot 的对话。',
-          'Adds new lines only to this Bot’s phone conversations.',
-        ),
-      ],
-      bot: [
-        botAtOpen.current
-          ? t('更新手机上的角色？', 'Update the role on this device?')
-          : t('添加到本机 Bots？', 'Add to phone Bots?'),
-        t(
-          '仅使用下方角色和名称。记忆、账号和操作权限独立保存。',
-          'Only the role and name are copied. Memory, accounts and permissions stay separate.',
-        ),
-      ],
       copy: [
         t('向电脑发送新笔记？', 'Send a new note?'),
         t('在电脑笔记里新建一份，原笔记不变。', 'Creates a separate note on the computer.'),
@@ -1359,8 +1217,7 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
     }[operation]
     const danger = operation === 'remove' || operation === 'forget'
     const identical = merging && merged === oldMemory
-    const tooLong =
-      (merging && merged.length > 12000) || (operation === 'bot' && (readyBody?.current.length ?? 0) > 12000)
+    const tooLong = merging && merged.length > 12000
     return (
       <View style={{ gap: 14 }}>
         <Text style={heading}>{info[0]}</Text>
@@ -1369,17 +1226,6 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
           <Text selectable numberOfLines={12} style={field}>
             {merging ? merged.slice(oldMemory.length).trim() : readyBody?.current}
           </Text>
-        )}
-        {operation === 'bot' && !rowData?.archived && (
-          <Group>
-            <Item
-              icon={RefreshCw}
-              title={t('跟随角色更新', 'Follow role changes')}
-              sub={t('在手机上改写角色后暂停跟随', 'Editing the role here pauses updates')}
-              right={toggle(follow, () => track(!follow))}
-              onPress={() => track(!follow)}
-            />
-          </Group>
         )}
         {identical && <Text style={note}>{t('没有可追加的新内容', 'Nothing new to add')}</Text>}
         {tooLong && (
@@ -1421,22 +1267,6 @@ function LibraryBrowser({ request, actions, close }: { request: Request; actions
                 case 'merge':
                   if (!(await actions.writeMemory?.(memoryAtOpen.current, merged))) throw Error('STALE')
                   break
-                case 'botMemory':
-                  if (
-                    !botAtOpen.current ||
-                    !(await actions.bot?.(
-                      'save',
-                      appendBotMemory(device, item, readyBody.current, botAtOpen.current),
-                    ))
-                  )
-                    throw Error('STALE')
-                  break
-                case 'bot': {
-                  const patch = bindRole(device, item, readyBody.current, botAtOpen.current, follow)
-                  if (rowData?.archived) delete patch.origin
-                  if (!(await actions.bot?.('save', patch))) throw Error('STALE')
-                  break
-                }
                 case 'copy':
                   if (!h || !online) throw Error('OFFLINE')
                   await mobile.copyNote(h.key, item.name + ' · ' + t('手机副本', 'Mobile'), readyBody.current)

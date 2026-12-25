@@ -15,6 +15,7 @@ import {
 import { requireNativeViewManager } from 'expo-modules-core'
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg'
 import { PortableDock } from './portableDock'
+import { ReservePaneSwipe } from './paneGesture'
 import { phone } from '../../modules/kivio-agent'
 import { useKit } from './kit'
 import { navDrag, navWidth, dockOrderFor, dockLabel, type PhonePage } from './phoneSelection'
@@ -63,6 +64,7 @@ type Hold = {
 // handles shape, velocity, selected label and icon movement on every frame.
 export function NavPill({ active, open, expand, select, hidden, left, compose, computerChat = false }: DockProps) {
   const tabs = computerChat ? remoteTabs : normalTabs
+  const reserveSwipe = React.useContext(ReservePaneSwipe)
   const { c, feedback, reduceMotion, t, zh } = useKit()
   const { width } = useWindowDimensions()
   const [available, measure] = useState(Math.min(width, 760) - 24)
@@ -182,6 +184,7 @@ export function NavPill({ active, open, expand, select, hidden, left, compose, c
   }
   function events(i: number) {
     return {
+      onTouchStart: reserveSwipe,
       onStartShouldSetResponder: () => true,
       onResponderGrant: (e: GestureResponderEvent) => {
         clear()

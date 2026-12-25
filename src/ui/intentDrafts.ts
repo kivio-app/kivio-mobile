@@ -5,8 +5,13 @@ import { parseQuickUrl, type QuickAction } from './quickAccess'
 
 type Project = Extract<Page, { name: 'new' }>
 type Receiver = Pick<Host, 'key' | 'environmentId' | 'hostKeyId' | 'status' | 'writable'>
-type Delivery = { id: number; text: string; at: number; deviceOnly: boolean; scope?: string }
-const ttl = 5 * 60_000
+type Discard = 'cancelled' | 'changed' | 'expired'
+export type DraftDispatch = Pick<Project, 'hostId' | 'projectId' | 'setId'> & {
+  kind: 'sending'; scope: string; conversationId: string; messageId: string
+}
+export type DraftListener = (event: { kind: Discard | 'loaded' } | DraftDispatch) => void
+type Delivery = { id: number; text: string; at: number; deviceOnly: boolean; scope?: string; report?: DraftListener }
+export const draftLifetime = 5 * 60_000
 
 export function reuseShortcutDraft(current: Page | undefined, next: Page) {
   return (
@@ -23,32 +28,127 @@ export function shortcutScope(host: Receiver, page: Pick<Project, 'projectId' | 
   return JSON.stringify([host.key, host.environmentId, host.hostKeyId, page.projectId, page.setId])
 }
 
+// A late failure must not copy draft text or uploads to a replacement host.
+export function draftAfterFailure(host: Host, target: Omit<DraftDispatch, 'kind'>) {
+  if (host.status === 'mismatch' || host.status === 'revoked' || host.key !== target.hostId ||
+      shortcutScope(host, target) !== target.scope) return 'changed'
+  const { conversationId, messageId } = target
+  const recorded = host.deliveries.some(d => d.command === 'chat_send_message' &&
+    d.conversationId === conversationId && d.messageId === messageId) ||
+    host.chats[conversationId]?.messages.some(m => m.id === messageId && m.role === 'user')
+  return recorded ? 'observe' : 'restore'
+}
+
+// The editor alone holds the exact text that was filled or explicitly merged.
+// A different message (including an existing, unmerged draft) cannot earn a receipt.
+function reviewDraft(value: Delivery, report: DraftListener, now: () => number) {
+  let expected: string | undefined
+  let done = false
+  function discard(kind: Discard = 'cancelled') {
+    if (done) return
+    done = true
+    expected = undefined
+    report({ kind })
+  }
+  function live() {
+    const elapsed = now() - value.at
+    if (elapsed < 0 || elapsed >= draftLifetime) discard('expired')
+    return !done
+  }
+  return {
+    id: value.id,
+    scope: value.scope!,
+    discard,
+    loaded(text: string) {
+      if (!live() || expected !== undefined) return
+      if (text !== value.text && !text.endsWith('\n\n' + value.text)) return discard('changed')
+      expected = text
+      report({ kind: 'loaded' })
+    },
+    sending(text: string, target: Omit<DraftDispatch, 'kind'>) {
+      if (!live()) return
+      if (expected === undefined) return discard()
+      if (target.scope !== value.scope || text !== expected) return discard('changed')
+      done = true
+      expected = undefined
+      report({ ...target, kind: 'sending' })
+    },
+  }
+}
+export type DraftReview = ReturnType<typeof reviewDraft>
+
+// A conflict banner owns an offer, not the user's existing draft. Only
+// filling the composer or explicitly appending can transfer that ownership.
+export function draftReviewSlot() {
+  let offered: DraftReview | undefined
+  let loaded: DraftReview | undefined
+  const discard = (reason: Discard = 'cancelled') => {
+    offered?.discard(reason)
+    loaded?.discard(reason)
+    offered = loaded = undefined
+  }
+  return {
+    discard,
+    current: () => loaded,
+    reconcile(ticket: number | undefined, scope: string, available: boolean) {
+      const prior = offered ?? loaded
+      if (prior && (prior.id !== ticket || prior.scope !== scope || !available)) discard('changed')
+    },
+    offer(review?: DraftReview) {
+      discard('changed')
+      offered = review
+    },
+    load(review: DraftReview | undefined, text: string) {
+      if (!review || offered !== review) return
+      offered = undefined
+      loaded = review
+      review.loaded(text)
+    },
+    // Detach before navigation unmounts this composer. A failed local
+    // preflight leaves no journal entry for a receipt watcher to observe.
+    dispatch(review: DraftReview | undefined, text: string, target: Omit<DraftDispatch, 'kind'>) {
+      if (!review || loaded !== review) return
+      loaded = undefined
+      return (outcome: 'unrecorded' | 'observe') => {
+        if (outcome === 'unrecorded') review.discard()
+        else review.sending(text, target)
+      }
+    },
+  }
+}
+
 // A public URL never enters this function. Native Shortcuts supply the text
 // in-process, and navigation receives only an expiring, single-use number.
 export function createIntentDrafts(now: () => number = Date.now) {
   let ticket = 0
   let pending: Delivery | undefined
   let expiry: ReturnType<typeof setTimeout> | undefined
-  function clear() {
+  function clear(reason: Discard | null = 'cancelled') {
+    const report = pending?.report
     pending = undefined
     clearTimeout(expiry)
     expiry = undefined
+    if (reason) report?.({ kind: reason })
   }
   function live(id: number) {
     if (!pending || pending.id !== id) return
     const age = now() - pending.at
-    if (age < 0 || age >= ttl) {
-      clear()
+    if (age < 0 || age >= draftLifetime) {
+      clear('expired')
       return
     }
     return pending
   }
   return {
     clear,
-    open(raw: unknown): { quick: QuickAction; draftTicket?: number } | undefined {
+    cancel(id: number) {
+      if (live(id)?.report) clear()
+    },
+    open(raw: unknown, report?: DraftListener): { quick: QuickAction; draftTicket?: number } | undefined {
       if (!raw || typeof raw !== 'object') return
       const { action, draft } = raw as { action: unknown; draft?: unknown }
       if (typeof action !== 'string') return
+      if (report && (action !== 'new' || draft === undefined)) return
       // The authenticated phone intent uses the existing draft route, but its
       // ticket cannot bind to a remembered computer, even if it is writable.
       const deviceOnly = action === 'device'
@@ -68,8 +168,8 @@ export function createIntentDrafts(now: () => number = Date.now) {
       )
         return
       clear()
-      pending = { id: ++ticket, at: now(), text: draft.trim(), deviceOnly }
-      expiry = setTimeout(clear, ttl)
+      pending = { id: ++ticket, at: now(), text: draft.trim(), deviceOnly, report }
+      expiry = setTimeout(() => clear('expired'), draftLifetime)
       return { quick, draftTicket: ticket }
     },
     pending(id: number) {
@@ -78,7 +178,7 @@ export function createIntentDrafts(now: () => number = Date.now) {
     },
     takeForDevice(id: number) {
       const value = live(id)
-      if (!value || value.scope) return
+      if (!value || value.scope || value.report) return
       clear()
       return value.text
     },
@@ -97,13 +197,17 @@ export function createIntentDrafts(now: () => number = Date.now) {
       value.scope = shortcutScope(host, page)
       return true
     },
-    take(id: number, host: Receiver, page: Pick<Project, 'projectId' | 'setId'>) {
+    take(id: number, host: Receiver, page: Pick<Project, 'projectId' | 'setId'>, track?: (review: DraftReview) => void) {
       const value = live(id)
       if (!value || value.deviceOnly) return
-      clear()
-      return host.status === 'online' && host.writable && value.scope === shortcutScope(host, page)
-        ? value.text
-        : undefined
+      if (host.status !== 'online' || !host.writable || value.scope !== shortcutScope(host, page) ||
+          (value.report && !track)) {
+        clear('changed')
+        return
+      }
+      clear(null)
+      if (value.report) track?.(reviewDraft(value, value.report, now))
+      return value.text
     },
   }
 }

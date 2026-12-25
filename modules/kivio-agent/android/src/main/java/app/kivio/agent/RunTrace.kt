@@ -10,6 +10,14 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
   private val scope=if(scoped)java.util.UUID.randomUUID().toString() else null
   private var sequence=0
   private var retries=0
+  // A verified reader can remind the owner of the requested delivery.
+  // Do not persist the hint or treat it as an image-service authorization.
+  class VerifiedRead(val image:Boolean,val brief:String)
+  @Volatile var reading:VerifiedRead?=null
+    private set
+  fun verifiedRead(image:Boolean,brief:String=""){
+    reading=VerifiedRead(image,if(image)brief else "")
+  }
   @Synchronized fun screen(read:WakeRead,success:Boolean){
     read.sources.forEach{add(it.key)}
     if(!success)add("screen_read","failed")
@@ -33,6 +41,7 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
     changed?.invoke()
   }
   @Synchronized fun retry(reason:String){
+    AgentTiming.RETRY.mark()
     add("retry",reason=reason,attempt=2+retries++)
   }
   // Opening a profile and then tapping its message action is one check.
@@ -128,7 +137,7 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
     val issue=PublicLookup.Failure.from(page)
       if(page.answerSupported)events.last().put("answerSupported",true)
     if(issue!=null)events.last().put("issue",issue.name)
-    val links=page.hits.sortedByDescending{it.body.isNotBlank()}.asSequence()
+    val links=(if(page.sourceGap(false)==null)page.hits else emptyList()).sortedByDescending{it.body.isNotBlank()}.asSequence()
       .mapNotNull{SourceCitations.link(page.source,it)}.distinctBy{it.optString("url")}.take(4).toList()
     if(links.isNotEmpty())events.last().put("links",JSONArray(links))
     if(links.isNotEmpty() || attempted.isNotEmpty() || engines.isNotEmpty() || issue!=null)changed?.invoke()

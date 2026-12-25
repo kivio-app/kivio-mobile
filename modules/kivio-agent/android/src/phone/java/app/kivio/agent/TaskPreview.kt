@@ -127,11 +127,13 @@ internal class TaskPreview(
     picture?.setImageDrawable(null)
     backdrop?.animate()?.cancel()
     gestures?.clear()
+    feedback?.clear()
   }
 
   fun collapse(){
     if(closing || hiding)return
     hiding=true
+    feedback?.clear()
     // Detach touch ownership immediately. Keep the last authorized frame in
     // place for the hide animation, then clear it in release().
     task.unwatch(this)
@@ -189,6 +191,7 @@ internal class TaskPreview(
   private var loadingMark:DisplayMark?=null
   private var backdrop:LinearLayout?=null
   private var gestures:DisplayGesture?=null
+  private var feedback:PreviewFeedback?=null
   private fun heading(task:BackgroundService):String=with(ui){
     when {
       task.isComplete->t("任务完成","Task complete")
@@ -200,8 +203,25 @@ internal class TaskPreview(
       else->stageTitle(task.displayPhase,false)
     }
   }
-  fun agentGesture(bounds:Rect,kind:String) {
-    if(current && !manual && picture?.drawable!=null)gestures?.control(bounds,kind)
+  private fun refreshFeedback():Boolean{
+    val frame=!manual && current && picture?.drawable!=null
+    val hint=if(frame)task.visibleHint() else null
+    feedback?.refresh(hint,frame)
+    // Older offline actions can still have a valid input receipt without a caption.
+    return frame && !task.isPaused && !task.isComplete && !task.protectedPage && !task.needsAccess &&
+      !task.choosingContact && !task.messaging && !task.handoff && hint?.canMark!=false
+  }
+  fun agentFocus(bounds:Rect?){
+    if(!current || manual)return
+    if(bounds!=null)gestures?.clear()
+    if(refreshFeedback())feedback?.focus(bounds)
+  }
+  fun agentGesture(bounds:Rect?,kind:String) {
+    if(!current || manual)return
+    val received=if(refreshFeedback())bounds else null
+    feedback?.dispatched(received,kind)
+    if(received==null)gestures?.clear()
+    else gestures?.control(received,kind)
   }
   private var takeControl:TextView?=null
   private var pauseControl:TextView?=null
@@ -238,6 +258,7 @@ internal class TaskPreview(
       steps?.update(task,heading(task),manual)
       loadingMark?.motion?.state(task.displayPhase,task.isPaused,task.stepCount)
       loadingLabel?.text=waitNote(task)
+      if(!refreshFeedback() && !manual)gestures?.clear()
     }else render()
   }
   fun gestureMiss(){
@@ -286,6 +307,7 @@ internal class TaskPreview(
   }
   private var loadingLabel:TextView?=null
   private fun waitNote(task:BackgroundService):String=with(ui){
+    if(!manual)task.visibleHint()?.let{return@with it.label(context.englishUi())}
     when(task.displayPhase){
       DisplayPhase.CREATING -> t("正在隔离触控与键盘","Isolating touch and keyboard")
       DisplayPhase.PLANNING -> t("正在安排应用顺序","Planning app order")
@@ -303,12 +325,15 @@ internal class TaskPreview(
       view.animate().cancel()
       view.visibility=View.INVISIBLE
       gestures?.clear()
+      feedback?.clear()
+      loadingLabel?.text=waitNote(task)
       waiting?.animate()?.cancel()
       waiting?.apply{alpha=1f;scaleX=1f;scaleY=1f;visibility=View.VISIBLE}
       return
     }
     val first=view.visibility!=View.VISIBLE || view.drawable==null
     view.setImageBitmap(image)
+    refreshFeedback()
     if(!first)return
     view.visibility=View.VISIBLE
     val reveal=android.animation.ValueAnimator.areAnimatorsEnabled() && view.isLaidOut
@@ -331,6 +356,9 @@ internal class TaskPreview(
     if(!current || task.isComplete)return collapse()
     picture=null
     loadingMark=null
+    feedback?.clear()
+    feedback=null
+    gestures?.clear()
     gestures=null
     backdrop=null
     steps?.release()
@@ -403,6 +431,10 @@ internal class TaskPreview(
         preview.addView(this,FrameLayout.LayoutParams(task.spec.frameWidth(px(h)),px(h),Gravity.CENTER))
         if(manual)interactive(this,task)
       }
+      if(!manual)feedback=PreviewFeedback(this,task.spec).apply{
+        elevation=px(5).toFloat()
+        preview.addView(this,FrameLayout.LayoutParams(task.spec.frameWidth(px(h)),px(h),Gravity.CENTER))
+      }
       gestures=DisplayGesture(context,blue,task.spec).apply{
         elevation=px(7).toFloat()
         preview.addView(this,FrameLayout.LayoutParams(task.spec.frameWidth(px(h)),px(h),Gravity.CENTER))
@@ -414,12 +446,14 @@ internal class TaskPreview(
         val cap=px(fit.height-(if(paused && !manual)220 else 156))
         val frame=picture
         val inkLayer=gestures
+        val notes=feedback
         resizeFrame={requested->
           val target=minOf(requested,(cap-preview.top).coerceAtLeast(px(124)))
           if(frame!=null && frame===picture && frame.layoutParams.height!=target){
             preview.layoutParams=preview.layoutParams.apply{height=target+px(inset)}
             frame.layoutParams=frame.layoutParams.apply{height=target;width=task.spec.frameWidth(target)}
             inkLayer?.let{it.layoutParams=it.layoutParams.apply{height=target;width=task.spec.frameWidth(target)}}
+            notes?.let{it.layoutParams=it.layoutParams.apply{height=target;width=task.spec.frameWidth(target)}}
           }
         }
         preview.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_->

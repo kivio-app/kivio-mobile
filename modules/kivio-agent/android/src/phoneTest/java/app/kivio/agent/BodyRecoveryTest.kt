@@ -81,6 +81,124 @@ class BodyRecoveryTest {
     assertEquals(other.url,result.hits.single().url)
   }
 
+  @Test fun afterAReadFailsTheModelCanChooseAnotherOriginalBeforeAnyExtraction(){
+    val route=SearchRoute.global()
+    route.remember(listOf(notes,other))
+    route.fromExa(listOf(notes))
+    val reader=object:Reader(){
+      override fun review(input:String):String{
+        val packet=JSONObject(input)
+        return when(reads.size){
+          0->"""{"read":[1]}"""
+          1->{
+            val failed=packet.getJSONArray("sources").getJSONObject(0)
+            assertEquals("DOCUMENT_TIMEOUT",failed.getString("lastReadIssue"))
+            assertTrue(failed.getBoolean("canExtract"))
+            """{"read":[2]}"""
+          }
+          else->"""{"use":[2]}"""
+        }
+      }
+      override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>):PublicPage{
+        if(reads.isNotEmpty())return super.readResults(query,hits)
+        reads+=hits.single().url
+        return page().copy(unavailable=PublicLookup.Failure.DOCUMENT_TIMEOUT.description)
+      }
+      override fun extract(query:PublicLookup.Query,url:String):PublicPage=error("Unrequested extraction")
+    }
+    val budget=ModelResearch.Budget(listOf(q))
+    val answer=ModelResearch(q,reader,budget,{true},route){_,_->}.run(page(notes,other))
+    assertEquals(listOf(notes.url,other.url),reader.reads)
+    assertTrue(answer.verified && route.canExtract(notes.url))
+    assertEquals(AgentContext.MAX_REPLANS-2,budget.remaining())
+  }
+
+  @Test fun aMixedReadStillOffersExtractionForTheFailedSourceAlone(){
+    val route=SearchRoute.global()
+    route.remember(listOf(notes,other))
+    route.fromExa(listOf(notes))
+    var turn=0
+    val reader=object:Reader(){
+      override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>):PublicPage{
+        reads+=hits.map{it.url}
+        return page(other.copy(body="A visible article"),notes)
+          .copy(readIssues=mapOf(notes.url to PublicLookup.Failure.DOCUMENT_TIMEOUT))
+      }
+      override fun extract(query:PublicLookup.Query,url:String):PublicPage{
+        assertEquals(notes.url,url)
+        assertTrue(route.claimExtract(url))
+        return page(notes.copy(body="Source text from index",extracted=true))
+      }
+      override fun review(input:String):String{
+        val rows=JSONObject(input).getJSONArray("sources")
+        return when(++turn){
+          1->"""{"read":[1,2]}"""
+          2->{
+            assertTrue(rows.getJSONObject(0).has("body"))
+            assertFalse(rows.getJSONObject(0).optBoolean("canExtract"))
+            val failed=rows.getJSONObject(1)
+            assertEquals(2,failed.getInt("id"))
+            assertEquals("DOCUMENT_TIMEOUT",failed.getString("lastReadIssue"))
+            val statuses=JSONObject(input).getJSONArray("attempts").getJSONObject(1).getJSONArray("results")
+            assertEquals("PASSAGE",statuses.getJSONObject(0).getString("outcome"))
+            assertEquals(2,statuses.getJSONObject(1).getInt("id"))
+            assertEquals("DOCUMENT_TIMEOUT",statuses.getJSONObject(1).getString("outcome"))
+            assertFalse(failed.getBoolean("canRead"))
+            assertTrue(failed.getBoolean("canExtract"))
+            """{"extract":2}"""
+          }
+          else->{
+            val recovered=rows.getJSONObject(0)
+            assertEquals(2,recovered.getInt("id"))
+            assertTrue(recovered.getBoolean("extracted"))
+            assertFalse(recovered.has("lastReadIssue") || recovered.has("canExtract"))
+            """{"use":[1,2]}"""
+          }
+        }
+      }
+    }
+    val budget=ModelResearch.Budget(listOf(q))
+    val answer=ModelResearch(q,reader,budget,{true},route){_,_->}.run(page(other,notes))
+    assertEquals(listOf(other.url,notes.url),reader.reads)
+    assertEquals(AgentContext.MAX_REPLANS-2,budget.remaining())
+    assertTrue(answer.verified && answer.selectedByModel)
+    assertEquals(listOf("A visible article","Source text from index"),answer.hits.map{it.body})
+    assertTrue(answer.hits.last().extracted)
+    assertTrue(answer.readIssues.isEmpty())
+    assertFalse("DOCUMENT_TIMEOUT" in answer.forAnswer().render(5000))
+  }
+
+  @Test fun finalReviewNamesTheMissingSourceWithoutOfferingItAsReadEvidence(){
+    for(chosen in listOf(1,2)){
+      val budget=ModelResearch.Budget(listOf(q))
+      repeat(AgentContext.MAX_REPLANS-1){assertTrue(budget.Objective(q).claim())}
+      val reader=object:Reader(){
+        override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>)=
+          page(other.copy(body="A visible paragraph",sourceTruncated=true),notes)
+            .copy(readIssues=mapOf(notes.url to PublicLookup.Failure.DOCUMENT_RESTRICTED))
+        override fun review(input:String):String{
+          val packet=JSONObject(input)
+          if(!packet.optBoolean("selectionOnly"))return """{"read":[1,2]}"""
+          assertEquals(q.text,packet.getString("originalQuery"))
+          assertEquals(1,packet.getJSONArray("sources").length())
+          val row=packet.getJSONArray("sources").getJSONObject(0)
+          assertTrue(row.getBoolean("sourceTruncated"))
+          assertEquals("/blog",row.getString("path"))
+          val failed=packet.getJSONArray("failed").getJSONObject(0)
+          assertEquals(2,failed.getInt("id"))
+          assertEquals("docs.mira.dev",failed.getString("host"))
+          assertEquals("DOCUMENT_RESTRICTED",failed.getString("issue"))
+          assertFalse(input.contains(notes.snippet))
+          return """{"use":[$chosen]}"""
+        }
+      }
+      val answer=ModelResearch(q,reader,budget,{true}){_,_->}.run(page(other,notes))
+      assertEquals(chosen==1,answer.verified)
+      assertTrue(answer.readIssues.isEmpty())
+      assertFalse("DOCUMENT_RESTRICTED" in answer.forAnswer().render(3000))
+    }
+  }
+
   @Test fun backupIsBoundToTheOriginalSiteAndTheExactReceiptsOfThisGoal(){
     val scoped=q.copy(text="site:mira.dev report",objective="Read the report")
     val outside=other.copy(url="https://mira.dev.other.dev/changelog")

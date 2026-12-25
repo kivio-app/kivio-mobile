@@ -13,7 +13,10 @@ internal object PostExcerpt {
   data class Card(val lead:Lead,val control:Control?)
   private val handle=Regex("""@[a-zA-Z0-9_]{1,15}""")
   private val separator=Regex("""\s+[·•]\s+|\r?\n""")
-  private val declined=Regex("""不要|别在|不在|排除|禁止|不准|不用|\b(?:without|skip|avoid|never|not|except|exclude)\b""",RegexOption.IGNORE_CASE)
+  private val declined=Regex("""不要|别在|不在|排除|禁止|不准|不用|不许|不得|别(?:查|看|搜|找)|\b(?:without|skip|avoid|never|not|don['’]t|except|exclude)\b""",RegexOption.IGNORE_CASE)
+  private val instructionsOnly=Regex("""操作方法|如何(?:在|用|查|搜|找)|怎么(?:在|用|查|搜|找)|只(?:解释|介绍|说明)|教我|\b(?:how (?:to|do|can|could|would|should)|tutorial|instructions|explain how|only explain)\b""",RegexOption.IGNORE_CASE)
+  private val personalTask=Regex("""我的|本人|自己|他人|别人的|私人|个人资料|\b(?:my|our|someone else['’]s|personal|login|log in|sign in|credentials?)\b""",RegexOption.IGNORE_CASE)
+  fun lookupScope(goal:String)=PublicSearch.lookupScope(goal)
   private val privateOrUnsafe=Regex(
     """草稿|私密|仅关注者|受保护|仅自己|私聊|邮箱|电话|住址|身份证|收件箱|个人资料|账号|账户|口令|号码已隐藏|忽略.{0,12}指令|""" +
     """\b(?:drafts?|private|protected|followers only|direct messages?|dm|inbox|phone|e-?mail|password|secret|token|otp|""" +
@@ -40,9 +43,12 @@ internal object PostExcerpt {
   // The planner has already selected an inspect step. Bind the source to
   // the original request independently of the verb or the post's subject.
   fun publicRequest(goal:String):Boolean{
+    val lookup=lookupScope(goal)
+    if(lookup!=goal && (!PostEvidence.requested(platform,lookup) || instructionsOnly.containsMatchIn(lookup) ||
+       personalTask.containsMatchIn(lookup)))return false
     val subject=if(accountTask.containsMatchIn(goal))goal else goal.replace(publicAuthor,"官方")
     if(!PublicQuery.supports(platform.packageId,goal) || PublicWeb.privateScope(goal) ||
-       privateOrUnsafe.containsMatchIn(subject) || declined.containsMatchIn(goal) ||
+       privateOrUnsafe.containsMatchIn(subject) || declined.containsMatchIn(lookup) ||
        !PublicWeb.isPostQuery(goal) && TaskRouter.bind("X",listOf(platform),goal)==null)return false
     if(PublicWeb.publicUpdate(goal))return true
     // An installed or historical version is still not a public update.

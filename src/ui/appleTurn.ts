@@ -14,6 +14,7 @@ export function appleSpeechOrigin(
   return mark?.route === route && editor === question && question.trim() ? mark.kind : undefined
 }
 export type AppleTurn = {
+  project?: import('./appleProjectReceipt').ProjectReceipt
   localRuns?: Record<string,{id:string; state:'running'|'unknown'}>
   shortcut?: import('./appleShortcut').ShortcutReceipt
   id: number
@@ -35,6 +36,7 @@ export type AppleTurn = {
   servings?:number
   chartIndex?:number
   chartTable?:boolean
+  chartBase?:number
   toolsExpanded?:boolean
   toolDetails?:number[]
   procedure?:string[]
@@ -53,7 +55,7 @@ export function appleRequest(turn: AppleTurn) {
 export function privateAppleTurn(turn: AppleTurn) {
   const privateAction = (v: AppleAction) =>
     !v || !['event', 'reminder', 'map', 'project'].includes(v.kind)
-  return !!turn.privateResult || turn.attachment != null || !!turn.shortcut || !!Object.keys(turn.localRuns ?? {}).length ||
+  return !!turn.privateResult || turn.attachment != null || !!turn.shortcut || !!turn.project || !!Object.keys(turn.localRuns ?? {}).length ||
     !Array.isArray(turn.reply?.actions) || !Array.isArray(turn.applied) ||
     turn.reply.actions.some(privateAction) || turn.applied.some(privateAction)
 }
@@ -64,14 +66,14 @@ function earlierContext(history: readonly AppleTurn[], last: AppleTurn, request:
   const ordinary = (row: AppleTurn) => row.scope === last.scope && !row.imported && !privateAppleTurn(row) &&
     !row.reply.actions.length && !row.applied.length && !row.activity?.length && !row.procedure?.length &&
     typeof row.question === 'string' && typeof row.reply.text === 'string'
-  if (history[history.length - 1] !== last || !ordinary(last)) return []
+  if (history[history.length - 1] !== last || !ordinary(last)) return
   const recent: AppleTurn[] = []
   for (let i = history.length - 2; i >= 0 && recent.length < 12; i--) {
     const row = history[i]
     if (!ordinary(row)) break
     recent.unshift(row)
   }
-  if (!recent.length) return []
+  if (!recent.length) return
   const descriptions = recent.map((row) => appleRequest(row) + '\n' + row.reply.text)
   const match = relatedExchange(request, descriptions)
   // Include the response immediately after a match, which may update it
@@ -82,11 +84,12 @@ function earlierContext(history: readonly AppleTurn[], last: AppleTurn, request:
     relatedExchange(request, [descriptions[match - 1]]) === 0
   const start = previousMatch ? match - 1 : match
   const chosen = match < 0 ? recent.slice(-1) : recent.slice(start, start + 2)
-  return chosen.map((row) => {
+  const rows = chosen.map((row) => {
     const question = memoryExcerpt(appleRequest(row), 240, request)
     const answer = memoryExcerpt(row.reply.text, 360, request)
     return { request: question, answer, ...(question !== appleRequest(row) || answer !== row.reply.text ? { excerpt: true } : {}) }
   })
+  return { rows, matched: match >= 0 }
 }
 
 export function modelScope(profile: AppleProfile) {
@@ -129,17 +132,23 @@ export function prepareAppleTurn(
       saved: last.applied,
     }
     const limit = Math.min(12000, request.length + 4200)
-    const earlier = earlierContext(history, last, request)
+    const selected = earlierContext(history, last, request)
+    const earlier = selected?.rows ?? []
     const context = JSON.stringify({ previous, request })
     if (earlier.length) {
       const extended = JSON.stringify({ earlier, previous, request })
-      if (extended.length <= limit) return { input: extended, mode: 'plan' }
+      if (extended.length <= limit)
+        return { input: extended, mode: 'plan', ...(earlier.some(pair => pair.excerpt) ? { excerpt: true } : {}) }
     }
-    if (context.length <= limit) return { input: context, mode: 'plan' }
+    // Keep the matched exchange and its adjacent correction together. An
+    // unrelated fallback pair must never displace an intact previous turn.
+    const intact = context.length <= limit
+    if (intact && !selected?.matched) return { input: context, mode: 'plan' }
     // Never clip an action or its receipt.
     const envelope = JSON.stringify({ previous: { ...previous, request: '', answer: '', excerpt: true }, request })
     const recent = earlier.length && JSON.stringify({ earlier }).length < (limit - envelope.length) / 2
       ? { earlier } : {}
+    if (intact && !('earlier' in recent)) return { input: context, mode: 'plan' }
     const encode = (prior: string, answer: string) =>
       JSON.stringify({ ...recent, previous: { ...previous, request: prior, answer, excerpt: true }, request })
     const questionSize = bytes(previous.request), answerSize = bytes(previous.answer)
@@ -154,6 +163,7 @@ export function prepareAppleTurn(
       )
       if (excerpt.length <= limit) return { input: excerpt, mode: 'plan', excerpt: true }
     }
+    if (intact) return { input: context, mode: 'plan' }
   }
   return { input, mode: 'plan' }
 }

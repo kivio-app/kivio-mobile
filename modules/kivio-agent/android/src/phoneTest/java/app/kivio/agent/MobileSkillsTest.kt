@@ -7,6 +7,21 @@ import org.junit.Test
 
 class MobileSkillsTest {
   private fun fresh()=MobileSkills.empty()
+  @Test fun removedProjectsCannotAdoptPersonalSkillsEvenByExplicitId(){
+    val source=fresh().put("scope","personal").put("revision",23)
+    source.getJSONArray("custom").put(JSONObject().put("id","personal-rule"))
+    source.getJSONArray("patterns").put(JSONObject().put("key","inspect"))
+    source.getJSONArray("disabled").put("numbers").put("personal-disabled")
+    val detached=MobileSkills.detached(source)
+    assertNull(MobileSkills.find(detached,"personal-rule"))
+    assertNull(MobileSkills.find(detached,"numbers"))
+    assertNotNull(MobileSkills.find(detached,ArtPlan.SKILL))
+    assertEquals(0,detached.getJSONArray("patterns").length())
+    assertFalse(detached.getBoolean("remember") || detached.getBoolean("auto"))
+    assertEquals(MobileSkills.DETACHED,detached.getString("scope"))
+    assertFalse(detached.toString().contains("personal"))
+    assertEquals(1,source.getJSONArray("custom").length())
+  }
   private val route=listOf("files.downloads","files.inspect","search")
   @Test fun parallelRecoveryUpgradesOnlyTheOriginalCompletedPublicProcedure(){
     val plan=listOf("search","inspect",":compare")

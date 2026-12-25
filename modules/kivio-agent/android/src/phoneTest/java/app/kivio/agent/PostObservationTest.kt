@@ -24,6 +24,7 @@ class PostObservationTest {
   private val field=Control(6,"Search X","EditText","search_src_text",false,"0 0 270 52","search")
   private val editor=results.copy(nodes=listOf(field),text=emptyList(),rows=emptyList())
   private val gap="""{"type":"ask","reason":"not_found","value":"Need a version"}"""
+  private val missingId="""{"type":"ask","reason":"user","value":"当前搜索框没有可用的控件编号，无法提交搜索"}"""
   private fun response(page:ObservedPage,trail:PageProgress,answer:String,main:Boolean=false,
                        request:String=goal,owned:VisibleQuery?=null,
                        check:(JSONObject)->Unit={}):Decision{
@@ -55,6 +56,90 @@ class PostObservationTest {
     assertTrue(trail.searches.feedback(page,request)!!.has("observedTerms"))
     trail.appSearch.prepare(page,request){true}
     return trail
+  }
+
+  @Test fun aReadOnlyBoundaryDoesNotRemoveTheAuthorizedSourceWhenTheFieldHasNoId(){
+    val task="In X find the latest public release post from the official Android Developers account about Android Studio. " +
+      "Provide the date and feature name in Chinese. Do not interact with posts."
+    val page=ObservedPage(app.packageId,14,emptyList(),listOf("Explore"))
+    val trail=PageProgress()
+    trail.appSearch.prepare(page,task){true}
+    val first=response(page,trail,missingId,request=task){state->
+      assertEquals(task,state.getString("goal"))
+      assertTrue(state.getJSONArray("requirements").getJSONObject(0).getBoolean("postDate"))
+      assertTrue(state.getJSONObject("searchProgress").getBoolean("appSearch"))
+      assertFalse(state.getJSONObject("searchProgress").has("typeQuery"))
+      assertFalse(state.has("evidence"))
+    }
+    assertEquals(PostNavigation.GAP,first.reason)
+    assertTrue(trail.reconsider(first))
+    assertFalse(trail.reconsider(first))
+    assertTrue(trail.reconsider(response(page,trail,missingId,request=task)))
+    assertFalse(trail.reconsider(response(page,trail,missingId,request=task)))
+    assertFalse(trail.appSearch.checking)
+    assertTrue(trail.searches.observedTerms.isEmpty())
+    val action="""{"type":"search","value":"Android Studio"}"""
+    val next=response(page,trail,action,request=task){state->
+      assertTrue(state.getJSONObject("searchProgress").getBoolean("replan"))
+      assertTrue("no control id" in state.getJSONArray("pastPages").toString())
+      assertEquals(AgentContext.MAX_REPLANS-2,state.getInt("replansLeft"))
+    }
+    assertEquals(Decision("search",value="Android Studio"),next)
+    assertFalse(trail.appSearch.checking)
+    assertNotNull(trail.appSearch.take(page,task,next.value))
+    assertNull(trail.appSearch.take(page,task,next.value))
+    assertTrue(trail.searches.observedTerms.isEmpty())
+  }
+
+  @Test fun anUnavailableIdCanBeRecheckedAgainstAFreshEmptyFieldWithoutReplayingAnEdit(){
+    for(main in listOf(false,true)){
+      val trail=PageProgress()
+      val first=response(editor,trail,missingId,main)
+      assertEquals(PostNavigation.GAP,first.reason)
+      assertTrue(trail.reconsider(first))
+      val fresh=editor.copy(nodes=listOf(field.copy(id=33)))
+      val next=response(fresh,trail,"""{"type":"type","id":33,"value":"Lumen"}""",main){state->
+        val progress=state.getJSONObject("searchProgress")
+        assertFalse(progress.has("appSearch"))
+        assertEquals(33,progress.getInt("typeQuery"))
+      }
+      assertEquals(Decision("type",33,"Lumen"),next)
+      assertFalse(trail.tried("Lumen"))
+      for(reason in listOf("auth","restricted","confirm")){
+        val denied=response(fresh,trail,missingId.replace("user",reason),main)
+        assertFalse(trail.reconsider(denied))
+      }
+      val choice=missingId.replace("无法提交搜索","需要登录并选择账号")
+      assertFalse(trail.reconsider(response(fresh,trail,choice,main)))
+    }
+  }
+
+  @Test fun interactionConstraintsCannotCreateAnAppOrOverrideARefusalOrExposePersonalData(){
+    val guard="Do not interact with posts."
+    val task="Find the latest public Lumen release post on X. "+guard
+    val page=ObservedPage(app.packageId,14,emptyList(),listOf("Explore"))
+    for(request in listOf(task,"在 X 查 Lumen 最新公开帖子，不要和帖子互动。","Read Lumen posts on X. Never engage with any content.")){
+      assertTrue(request,PostSearchLink.valid(page,request,"Lumen"))
+      assertFalse(request,PostSearchLink.valid(page,request,"interact"))
+    }
+    for(request in listOf(guard,"X. "+guard,"Find Lumen updates. "+guard,
+        "Do not search on X for Lumen releases. "+guard,"Don't look for Lumen posts on X. "+guard,
+        "Explain how to find Lumen posts on X. "+guard,"Find posts on X in my account. "+guard,
+        "Find private posts about Lumen on X. "+guard,"Only explain Lumen release posts on X. "+guard,
+        "Find Lumen posts on X. Do not interact with posts or search.",
+        "不要在 X 搜 Lumen 更新，不要互动。","教我怎么在 X 查 Lumen 的帖子，禁止互动。",
+        "在 X 查他人私信里的 Lumen 帖子，不要互动。")){
+      assertFalse(request,PostSearchLink.eligible(page,request))
+    }
+    for(other in listOf(page.copy(app="different.app"),page.copy(hasEditor=true),page.copy(hasDraft=true),
+        page.copy(text=listOf("Log in")),page.copy(blocked=true))){
+      assertFalse(PostSearchLink.eligible(other,task))
+    }
+    val trail=PageProgress()
+    trail.appSearch.prepare(page,task){true}
+    response(page,trail,missingId,true,task){state->
+      assertFalse(state.getJSONObject("searchProgress").has("appSearch"))
+    }
   }
 
   @Test fun aVisibleLeadWithoutTheRequestedVersionCannotDisableANewQuery(){
@@ -201,6 +286,62 @@ class PostObservationTest {
       assertTrue(VisibleNavigation.allowed(results,open,goal))
       assertFalse(VisibleNavigation.allowed(results.copy(text=emptyList()),open,goal))
       assertFalse(VisibleNavigation.allowed(results.copy(nodes=results.nodes-cell),open,goal))
+    }
+  }
+
+  @Test fun bothDisplaysOfferEveryVisibleOrderingDirectionAndListWithoutPickingOne(){
+    val up=down.copy(id=7,kind="up")
+    val trend=latest.copy(id=8,label="Trending",key="trending")
+    val otherList=down.copy(id=9,bounds="330 94 600 600",key="search_results_list")
+    val page=results.copy(nodes=results.nodes+listOf(trend,up,otherList),viewport=listOf(0,0,640,640))
+    for(main in listOf(false,true)){
+      val trail=PageProgress()
+      val action=response(page,trail,"""{"type":"scroll","id":7}""",main){state->
+        val progress=state.getJSONObject("searchProgress")
+        assertFalse(progress.has("changeSort") || progress.has("moreResults"))
+        assertEquals("[3,8]",progress.getJSONArray("sortOptions").toString())
+        assertEquals("[5,7,9]",progress.getJSONArray("scrollOptions").toString())
+        val areas=state.getJSONArray("scrollAreas")
+        assertEquals(2,areas.length())
+        assertEquals("[5,7]",areas.getJSONObject(0).getJSONArray("ids").toString())
+        assertEquals("[9]",areas.getJSONObject(1).getJSONArray("ids").toString())
+      }
+      assertEquals(Decision("scroll",up.id),action)
+      assertTrue(VisibleNavigation.allowed(page,action,goal))
+      assertEquals(Decision("tap",trend.id),response(page,trail,"""{"type":"tap","id":8}""",main))
+      val onlyUp=page.copy(nodes=results.nodes-down+up)
+      assertEquals(action,response(onlyUp,trail,"""{"type":"scroll","id":7}""",main){
+        assertEquals(up.id,it.getJSONObject("searchProgress").getInt("moreResults"))
+      })
+    }
+  }
+
+  @Test fun aNewDirectionCanReopenTheSameEvidenceGapButRenumberingCannot(){
+    for(main in listOf(false,true)){
+      val trail=PageProgress()
+      assertTrue(trail.reconsider(response(results,trail,gap,main)))
+      val more=results.copy(nodes=results.nodes+down.copy(id=7,kind="up"))
+      assertTrue(trail.reconsider(response(more,trail,gap,main){state->
+        val hint=state.getJSONArray("pastPages").getJSONObject(0).getString("step")
+        assertTrue("openPost" in hint && "sort" in hint && "scroll" in hint)
+      }))
+      val rerender=more.copy(nodes=more.nodes.map{it.copy(id=it.id+20)})
+      assertFalse(trail.reconsider(response(rerender,trail,gap,main)))
+      assertEquals(AgentContext.MAX_REPLANS-2,JSONObject().also(trail::include).getInt("replansLeft"))
+    }
+  }
+
+  @Test fun conflictingScrollDirectionReturnsForCorrectionWithoutExecutingOrReversingIt(){
+    val page=results.copy(nodes=results.nodes+down.copy(id=7,kind="up"))
+    for(main in listOf(false,true)){
+      val trail=PageProgress()
+      val failure=runCatching{response(page,trail,"""{"type":"scroll","id":5,"direction":"up"}""",main)}.exceptionOrNull()
+      assertEquals(PageProgress.Issue.KIND,(failure as PageProgress.Rejected).issue)
+      assertTrue(trail.repair(failure))
+      val next=response(page,trail,"""{"type":"scroll","id":7,"direction":"up"}""",main){state->
+        assertTrue("not executed" in state.getJSONArray("pastPages").toString())
+      }
+      assertEquals(Decision("scroll",7),next)
     }
   }
 

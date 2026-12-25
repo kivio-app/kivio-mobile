@@ -485,6 +485,21 @@ internal class ContactTransfer(draft:MessageRequest, private val phonetic:(Strin
   private var forceChoice=false
   private var offeredIndices=listOf<Int>()
   var previous:((List<Contact>)->Int?)?=null
+  // A historical match is scoped to an app and an exact name + remark.
+  // Live evidence can veto it, including a qualifier on this request.
+  // null means no prior choice, -1 means do not trust the old identity.
+  fun rememberedRow(rows:List<Contact>):Int? {
+    if(updatedByUser || rows.isEmpty())return null
+    val index=previous?.invoke(rows)?:return null
+    val current=rows.getOrNull(index)?:return -1
+    if(current.visual || current.recent || current.source==null || current.description.isBlank() ||
+        draft.detail.isNotBlank() && current.description!=draft.detail)return -1
+    val name=ContactIdentity.displayKey(current.name)
+    val detail=ContactIdentity.displayKey(current.description)
+    if(rows.indices.any{i->i!=index && (rows[i].source==current.source ||
+      ContactIdentity.displayKey(rows[i].name)==name && ContactIdentity.displayKey(rows[i].description)==detail)})return -1
+    return index
+  }
   var ambiguous=false
     private set
   val userPick get()=selected?.takeIf{choice!=null}
@@ -633,8 +648,8 @@ internal class ContactTransfer(draft:MessageRequest, private val phonetic:(Strin
   // History may rank a result. If it conflicts with today's row (or was
   // disabled after suggesting the app), neither reader can assume consent.
   private fun memoryConsistent(entry:Contact):Boolean{
-    val prior=previous?.invoke(listOf(entry)) ?: return !draft.fromMemory
-    return prior==0 && issued && field!=null && entry.source!=null && entry.description.isNotBlank()
+    val prior=rememberedRow(listOf(entry)) ?: return !draft.fromMemory
+    return prior==0 && issued && field!=null
   }
 
   /** Only an explicit replacement starts a new lookup. An alternate spelling

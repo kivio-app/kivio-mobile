@@ -36,6 +36,16 @@ internal object PlanSequence {
       require(label.isNotBlank() && value.isNotBlank())
     }
     private var used=false
+    // A final app launch lives outside the display's step list. Recheck the
+    // complete set of user edits before offering it or handing it to Android.
+    fun afterEdits(edits:List<String>,permits:(String,List<String>)->Boolean):Pending?{
+      if(used)return null
+      if(kind=="visibleApp" && edits.isNotEmpty() && !permits(value,edits)){
+        consume()
+        return null
+      }
+      return this
+    }
     fun available(last:Any?,provider:String,bot:String,model:String,policy:String,now:Long)=
       !used && turn===last && provider==profile && bot==actor && model==selector &&
         policy==approval && now-at in 0L until SetupTicket.TTL

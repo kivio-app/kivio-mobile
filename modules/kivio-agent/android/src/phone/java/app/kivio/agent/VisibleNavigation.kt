@@ -1,10 +1,13 @@
 package app.kivio.agent
 
+internal val Control.horizontalScroll get()=kind=="left" || kind=="right"
+internal val Control.scrollDirection get()=horizontalScroll || kind=="up" || kind=="down"
+
 /** Keep the original accessible name and resource ID at every check. An
  * exception for a read-only list or search is never an exception for an
  * arbitrary button with the same resource ID. */
 internal fun Control.navigationSafe(app:String):Boolean=when(kind){
-  "up","down"->VisibleScroll.safe(app,role,key,label)
+  "up","down","left","right"->VisibleScroll.safe(app,role,key,label)
   else->NavigationGoal.safe(label+" "+key) ||
     VisibleNavigation.profileSearch(app,
       if(kind=="tap" && label==imeSearch && VisibleNavigation.searchAction(imeSearch))"search" else kind,
@@ -20,7 +23,11 @@ internal object VisibleNavigation {
   private const val X="com.twitter.android"
   private val files=setOf("com.android.documentsui","com.google.android.documentsui")
   private val roots=listOf("下载","最近","图片","音频","视频","文档")
-  private val tabs=roots+listOf("首页","收藏","搜索","返回","菜单","日程","今天","相册","时钟","秒表","闹钟","计时器","历史记录","帮助")
+  private val tabs=roots+listOf("首页","收藏","搜索","返回","菜单","设置","更多选项","日程","今天","相册","时钟","秒表","闹钟","计时器","历史记录","帮助")
+  // Only ordinary named navigation, never result rows, messages or search submission.
+  private val simpleTabs=tabs.filterNot{it=="搜索" || it=="返回"}.flatMap(NavigationGoal::names)
+    .map{it.lowercase()}.toSet()
+  fun simpleTitle(title:String)=title.lowercase() in simpleTabs
   private val roles=setOf("Button","ImageButton","Tab","TextView","View","FrameLayout","LinearLayout")
   private val sections=setOf("最新动态","近期动态","最近动态","最新消息","收件箱","消息","消息中心","通知","动态","私信",
     "最新","趋势","探索","发现","聊天","推荐","推荐内容","为你推荐","热门","通知中心","提醒","对话","搜索结果",
@@ -104,14 +111,19 @@ internal object VisibleNavigation {
     !node.selected && caption(node,app) in results
   private fun navigationRole(app:String,node:Control)=node.role in roles ||
     app==X && node.role=="ImageView" && caption(node,app) in searchTitles
-  // A depth-first traversal visits timeline rows before their container.
-  // Keep a late search bar or vertical list even on a very busy timeline.
+  // A depth-first traversal can visit a hundred rows before their container.
+  // Keep the search bar and navigation controls ahead of ordinary list rows.
   // The model's smaller on-device window should see the same routes first.
   fun priority(app:String,node:Control):Int=when{
-    app!=X->0
     node.kind=="search" || node.imeSearch.isNotEmpty()->4
+    app!=X->when{
+      node.scrollDirection && node.navigationSafe(app)->2
+      node.kind=="tap" && !node.inCollection && (node.selected || node.clockTab ||
+        node.fileZone.isNotEmpty() || caption(node,app)!=null)->3
+      else->0
+    }
     PostResultPage.priority(node)->3
-    node.kind=="down" || node.kind=="up"->2
+    node.scrollDirection->2
     node.kind!="tap" || node.inCollection || !navigationRole(app,node)->0
     else->when(caption(node,app)){
       in searchTitles->3
@@ -119,7 +131,7 @@ internal object VisibleNavigation {
       else->0
     }
   }
-  fun ordered(app:String,nodes:List<Control>)=if(app==X && nodes.size>22)
+  fun ordered(app:String,nodes:List<Control>)=if(nodes.size>18)
     nodes.sortedByDescending{priority(app,it)} else nodes
   fun unavailableSubmit(page:ObservedPage,node:Control,query:VisibleQuery?)=
     node.kind=="tap" && page.nodes.any{
@@ -160,14 +172,16 @@ internal object VisibleNavigation {
     return readScroll(page,node)
   }
   fun readScroll(page:ObservedPage,node:Control):Int? {
-    if(node.kind !in setOf("up","down") || page.hasEditor || !node.navigationSafe(page.app) ||
+    if(!node.scrollDirection || page.hasEditor || !node.navigationSafe(page.app) ||
+       node.horizontalScroll && !horizontalRead(page) ||
        !PostNavigation.readable(page) || page.searchFeedback==SearchFeedback.LOADING)return null
     val similar=page.nodes.filter{it.kind==node.kind && it.role==node.role && it.key==node.key}
     if(node !in similar || similar.count{it.bounds==node.bounds}!=1)return null
     val box=if(similar.size>1)node.bounds else ""
     val fields=page.nodes.filter{it.kind=="search" || it.selected}.map{it.key to (it.context.ifEmpty{it.label})}.toSet()
-    val anchors=page.text.map(PublicQuery::key).filterNot{it.isBlank() || ResultProgress.counter.matches(it)}.toSet()
-    return listOf(page.app,page.window,page.selectedTabs,fields,node.kind,node.role,node.key,box,anchors).hashCode()
+    val anchors=ScrollRegion.anchors(page,node)
+    return listOf(page.app,page.window,page.selectedTabs,fields,node.kind,node.role,node.key,box,anchors,
+      ScrollRegion.offset(page,node)).hashCode()
   }
   @JvmOverloads fun routeState(page:ObservedPage,step:Decision,request:String,query:VisibleQuery?,
                                scroll:Int?=readScroll(page,step)):Int{
@@ -190,10 +204,15 @@ internal object VisibleNavigation {
     return entries.any{entry->labels.all{value->NavigationGoal.names(entry).any{it.equals(value,true)}}}
   }
 
+  fun horizontalRead(page:ObservedPage)=!page.blocked && !page.hasDraft && !page.hasEditor &&
+    !page.idleReply && page.mathInput.isEmpty() && page.mathResult.isEmpty() &&
+    page.nodes.none{it.kind=="search" || it.imeSearch.isNotBlank()} && PostNavigation.readable(page)
+
   fun permits(page:ObservedPage,control:Control,request:String,query:VisibleQuery?=null):Boolean {
     if(page.blocked || !control.navigationSafe(page.app))return false
     return when(control.kind){
       "up","down"->true
+      "left","right"->query==null && horizontalRead(page)
       "search"-> !page.hasDraft && !page.hasEditor && !control.inCollection &&
         request.isNotBlank() && page.nodes.singleOrNull{it.kind=="search"}==control &&
         (control.context.isEmpty() || query==null && PostResultPage.activate(page,control,request) ||
@@ -254,7 +273,7 @@ internal object VisibleNavigation {
     val node=offered(page,original,request,query)?:return false
     return when(d.type){
       "tap" -> node.kind=="tap"
-      "scroll" -> node.kind=="up" || node.kind=="down"
+      "scroll" -> node.scrollDirection
       "type" -> node.kind=="search" && PublicQuery.allowed(page.app,request,d.value) &&
         (original.context.isEmpty() || query?.fresh(d.value)==true)
       else->false
@@ -357,7 +376,7 @@ internal enum class VisibleScroll {
   UP,DOWN,PAGE_UP,PAGE_DOWN,LEFT,RIGHT,PAGE_LEFT,PAGE_RIGHT,FORWARD,BACKWARD;
 
   companion object {
-    private val adjustable=Regex("seekbar|slider|picker|spinner|ratingbar|switch|checkbox|toggle|radio",RegexOption.IGNORE_CASE)
+    private val adjustable=Regex("seekbar|slider|picker|spinner|ratingbar|switch|checkbox|toggle|radio|edittext|autocomplete|progressbar",RegexOption.IGNORE_CASE)
     private val lists=setOf("RecyclerView","ListView","ExpandableListView","GridView","ScrollView","NestedScrollView","WebView")
     private val feeds=setOf("timeline","timeline_list","profile_timeline","posts","posts_list","posts_timeline",
       "post_list","profile_posts","profile_posts_list","profile_posts_timeline","search_results","search_results_list")
@@ -370,19 +389,34 @@ internal enum class VisibleScroll {
         label.trim().lowercase() in feedNames && (role in lists || role=="View" || role=="ViewGroup")
     }
 
+    // Directions describe the area to reveal. Only the legacy logical
+    // actions depend on reading order. Native LEFT/RIGHT are physical.
     fun choose(direction:String,role:String,key:String,actions:Set<VisibleScroll>,app:String="",
-               label:String="",verticalCollection:Boolean=false,horizontalCollection:Boolean=false):VisibleScroll? {
-      if(direction!="up" && direction!="down" || !safe(app,role,key,label))return null
-      val down=direction=="down"
-      val exact=if(down)DOWN else UP
-      val page=if(down)PAGE_DOWN else PAGE_UP
+               label:String="",verticalCollection:Boolean=false,horizontalCollection:Boolean=false,
+               rtl:Boolean=false):VisibleScroll? {
+      if(actions.isEmpty() || !safe(app,role,key,label))return null
+      val (exact,page)=when(direction){
+        "down"->DOWN to PAGE_DOWN
+        "up"->UP to PAGE_UP
+        "left"->LEFT to PAGE_LEFT
+        "right"->RIGHT to PAGE_RIGHT
+        else->return null
+      }
       if(exact in actions)return exact
       if(page in actions)return page
-      // An explicit opposite direction can mean we reached a boundary.
+      // Another directional action can mean a boundary or the wrong axis.
+      if(actions.any{it!=FORWARD && it!=BACKWARD} || verticalCollection && horizontalCollection)return null
+      val sideways=role=="HorizontalScrollView" || role=="ViewPager"
+      val horizontal=exact==LEFT || exact==RIGHT
+      if(horizontal){
+        if(verticalCollection || role=="ScrollView" || role=="NestedScrollView")return null
+        if(!sideways && !horizontalCollection)return null
+      }else if(sideways || horizontalCollection)return null
       val feed=(role=="View" || role=="ViewGroup") &&
         (verticalCollection || app=="com.twitter.android" && key in feeds)
-      if(horizontalCollection || actions.any{it!=FORWARD && it!=BACKWARD} || role !in lists && !feed)return null
-      return (if(down)FORWARD else BACKWARD).takeIf{it in actions}
+      if(!horizontal && role !in lists && !feed && !(role=="ViewPager2" && verticalCollection))return null
+      val forward=if(horizontal)(exact==RIGHT)!=rtl else exact==DOWN
+      return (if(forward)FORWARD else BACKWARD).takeIf{it in actions}
     }
   }
 }

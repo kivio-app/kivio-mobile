@@ -1,6 +1,8 @@
 import { corners } from './corners'
-import { referenceText, type ReplyReferences } from './phoneCitedReply'
-import { useOpenReplyLink } from './phoneSources'
+import { ReservePaneSwipe } from './paneGesture'
+import { citationCell, citationDigits, copyCitedTable, referenceText, type ReplyReferences } from './phoneCitedReply'
+import { replyParagraphs } from './replyParagraphs'
+import { citationLabel, useOpenReplyLink } from './phoneSources'
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Image, ScrollView, StyleSheet, Text, View, useWindowDimensions, type TextProps } from 'react-native'
 import * as Clipboard from 'expo-clipboard'
@@ -90,7 +92,7 @@ const replyStyles = StyleSheet.create({
   inlineCode: { fontSize: 13.5, lineHeight: 20 },
   tableInlineCode: { fontSize: 12.5, lineHeight: 18 },
   link: { textDecorationLine: 'underline' },
-  footnote: { fontSize: 12.5, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  footnote: { fontSize: 16, fontWeight: '600', fontVariant: ['tabular-nums'] },
   fileLabel: { fontWeight: '500' },
   listRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 8 },
   checkboxWrap: { paddingTop: 4 },
@@ -297,12 +299,12 @@ const FormattedSpan = memo(function FormattedSpan({
     <Text
       key={index}
       accessibilityRole="link"
-      accessibilityLabel={t('来源', 'Source') + ' ' + source.id + ' · ' + source.host + ' · ' + source.title}
+      accessibilityLabel={citationLabel(source, t)}
       onLongPress={actions?.onLongPress}
-      onPress={() => open(source.url)}
+      onPress={() => open(source)}
       style={[replyStyles.footnote, { color: c.accent }]}
     >
-      {'\u2009[' + source.id + ']\u2009'}
+      {'\u202f' + citationDigits(source.id) + '\u2009'}
     </Text>
   ))
   const openFile = useCallback(
@@ -658,9 +660,11 @@ function lineStartsListOrImg(line: string): boolean {
   return false
 }
 
-function splitListSegments(raw: string): TextSegment[] {
+function splitListSegments(raw: string, phoneReply: boolean): TextSegment[] {
   if (!raw.includes('\n')) {
     if (!lineStartsListOrImg(raw)) {
+      const groups = phoneReply && replyParagraphs(raw)
+      if (groups) return groups.map(text => ({ kind: 'paragraph', text }))
       return [{ kind: 'paragraph', text: raw }]
     }
   }
@@ -898,14 +902,16 @@ const StandaloneMarkdownImage = memo(function StandaloneMarkdownImage({ image }:
 const RichBlock = memo(function RichBlock({
   text,
   quote,
+  phoneReply = false,
   showCursor,
 }: {
   text: string
   quote?: boolean
+  phoneReply?: boolean
   showCursor?: boolean
 }) {
   const { c } = useKit()
-  const segments = useMemo(() => splitListSegments(text), [text])
+  const segments = useMemo(() => splitListSegments(text, phoneReply), [text, phoneReply])
   if (segments.length === 1 && segments[0]!.kind === 'paragraph') {
     return <RichSpan text={segments[0]!.text} quote={quote} showCursor={showCursor} />
   }
@@ -974,6 +980,7 @@ function MetricTabs({
   select: (column: number) => void
 }) {
   const { c, feedback, t } = useKit()
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const strip = useRef<React.ComponentRef<typeof ScrollView>>(null)
   const width = useRef(0)
   const positions = useRef(new Map<number, { x: number; width: number }>())
@@ -986,6 +993,7 @@ function MetricTabs({
   return (
     <ScrollView
       horizontal
+      onTouchStart={reserveSwipe}
       directionalLockEnabled
       nestedScrollEnabled
       showsHorizontalScrollIndicator={false}
@@ -1050,6 +1058,8 @@ const Table = memo(function Table({
   active?: boolean
 } & Projection) {
   const { c, dark, feedback, notice, t } = useKit()
+  const reserveSwipe = useContext(ReservePaneSwipe)
+  const references = useContext(References)
   const { fontScale } = useWindowDimensions()
   const { detailWidth } = useLayoutMetrics()
   const [copied, setCopied] = useState(false)
@@ -1060,7 +1070,13 @@ const Table = memo(function Table({
   }, [copied])
   // Keep metric chart conversion dormant while the table is still streaming so
   // numeric tables never flicker chart controls on/off mid-sentence.
-  const metrics = useMemo(() => (active ? EMPTY_METRICS : tableMetrics(rows)), [rows, active])
+  const [dataRows, layoutRows] = useMemo(() => {
+    if (!references || !rawBody.includes(references.marker)) return [rows, rows]
+    const project = (view: 'data' | 'measure') =>
+      rows.map(row => row.map(cell => citationCell(cell, references, view)))
+    return [project('data'), project('measure')]
+  }, [rows, rawBody, references])
+  const metrics = useMemo(() => (active ? EMPTY_METRICS : tableMetrics(dataRows)), [dataRows, active])
   const alignments = useMemo(() => tableAlignments(rawBody), [rawBody])
   const initial = tableId ? tables?.picks?.[tableId] : undefined
   const [picked, setPick] = useState<TableChoice | undefined>(initial)
@@ -1084,7 +1100,7 @@ const Table = memo(function Table({
     if (!picked || (series && picked[1] < series.items.length)) tables.save(tableId, picked)
     else setPick(undefined)
   }, [picked, series, tableId, tables])
-  const { compact, columns } = useMemo(() => tableLayout(rows, fontScale, metrics), [rows, fontScale, metrics])
+  const { compact, columns } = useMemo(() => tableLayout(layoutRows, fontScale, metrics), [layoutRows, fontScale, metrics])
   const stickyWidthsRef = useRef<{ cols: number; widths: number[] }>({ cols: 0, widths: [] })
   const stabilizedWidths = useMemo(() => {
     const raw = columns.map((col) => col.width)
@@ -1111,7 +1127,7 @@ const Table = memo(function Table({
   const overflow = area > 0 ? totalWidth > area - 2 : false
   const bodyRowCount = Math.max(0, rows.length - 1)
   const copyTable = useCallback(() => {
-    const text = rawBody.trim()
+    const text = copyCitedTable(rawBody, references, tableId).trim()
     if (!text) return
     Clipboard.setStringAsync(text)
       .then(() => {
@@ -1120,7 +1136,7 @@ const Table = memo(function Table({
         notice(t('已复制表格', 'Table copied'))
       })
       .catch(() => notice(t('复制失败', 'Could not copy')))
-  }, [rawBody, feedback, notice, t])
+  }, [rawBody, references, tableId, feedback, notice, t])
   if (series && picked) {
     const tabs =
       metrics.size > 1 && new Set(Array.from(metrics.values(), (data) => data.title)).size === metrics.size
@@ -1186,6 +1202,7 @@ const Table = memo(function Table({
       </View>
       <ScrollView
         horizontal
+        onTouchStart={reserveSwipe}
         nestedScrollEnabled
         directionalLockEnabled
         showsHorizontalScrollIndicator={overflow}
@@ -1231,15 +1248,35 @@ const Table = memo(function Table({
                   if (isHeader && metric) {
                     const ordered = metric.type === 'line'
                     const Chart = ordered ? ChartNoAxesCombined : ChartNoAxesColumn
+                    const label = (ordered ? t('查看走势', 'Show trend for ') : t('对比', 'Compare ')) + metric.title
+                    const showMetric = () => {
+                      feedback('select')
+                      select([j, chartFocus(metric)])
+                    }
+                    // Keep citation taps separate from the chart action.
+                    if (references && text.includes(references.marker)) {
+                      return (
+                        <View key={j} style={[cell, { flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center' }]}>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={label}
+                            onPress={showMetric}
+                            style={({ pressed }) => ({ paddingRight: 5, minHeight: 40, justifyContent: 'center', opacity: pressed ? 0.6 : 1 })}
+                          >
+                            <Chart size={compact ? 13 : 14.5} color={c.accent} />
+                          </Pressable>
+                          <View style={{ flexShrink: 1 }}>
+                            <RichSpan text={text} compact align={colAlign} weight="600" />
+                          </View>
+                        </View>
+                      )
+                    }
                     return (
                       <Pressable
                         key={j}
                         accessibilityRole="button"
-                        accessibilityLabel={(ordered ? t('查看走势', 'Show trend for ') : t('对比', 'Compare ')) + metric.title}
-                        onPress={() => {
-                          feedback('select')
-                          select([j, chartFocus(metric)])
-                        }}
+                        accessibilityLabel={label}
+                        onPress={showMetric}
                         style={({ pressed }) => [
                           cell,
                           {
@@ -1403,7 +1440,7 @@ const MathPart = memo(function MathPart({
   )
 })
 
-const ErrorDetailsDisclosure = memo(function ErrorDetailsDisclosure({ body }: { body: string }) {
+const DetailsDisclosure = memo(function DetailsDisclosure({ body, card = false }: { body: string; card?: boolean }) {
   const { c, t, feedback, notice } = useKit()
   const [open, setOpen] = useState(false)
   const trimmed = body.trim()
@@ -1412,10 +1449,10 @@ const ErrorDetailsDisclosure = memo(function ErrorDetailsDisclosure({ body }: { 
     Clipboard.setStringAsync(trimmed)
       .then(() => {
         feedback('confirm')
-        notice(t('已复制错误详情', 'Error details copied'))
+        notice(card ? t('已复制原始数据', 'Data copied') : t('已复制错误详情', 'Error details copied'))
       })
       .catch(() => notice(t('复制失败', 'Could not copy')))
-  }, [trimmed, feedback, notice, t])
+  }, [trimmed, feedback, notice, t, card])
   return (
     <View style={{ gap: 6 }}>
       <Pressable
@@ -1443,7 +1480,7 @@ const ErrorDetailsDisclosure = memo(function ErrorDetailsDisclosure({ body }: { 
       >
         <AlertCircle size={13} strokeWidth={1.85} color={c.muted} />
         <Txt kind="meta" style={{ fontSize: 12.5, fontWeight: '500', color: c.secondary }}>
-          {t('查看错误详情', 'Error details')}
+          {card ? t('查看未能显示的卡片数据', 'View unrendered card data') : t('查看错误详情', 'Error details')}
         </Txt>
         <ChevronRight
           size={12.5}
@@ -1467,7 +1504,7 @@ const ErrorDetailsDisclosure = memo(function ErrorDetailsDisclosure({ body }: { 
         >
           <View style={[styles.row, { justifyContent: 'space-between', gap: 8 }]}>
             <Txt kind="meta" style={{ fontSize: 11.5, color: c.muted }}>
-              {t('诊断信息', 'Diagnostics')}
+              {card ? t('原始数据', 'Original data') : t('诊断信息', 'Diagnostics')}
             </Txt>
             <IconButton icon={Copy} size={13.5} compact color={c.muted} label={t('复制', 'Copy')} onPress={copy} />
           </View>
@@ -1481,6 +1518,7 @@ const ErrorDetailsDisclosure = memo(function ErrorDetailsDisclosure({ body }: { 
 })
 
 const CodePart = memo(function CodePart({ block, active = false }: { block: Block; active?: boolean }) {
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const { c, dark, t, feedback, notice } = useKit()
   const [copied, setCopied] = useState(false)
   const [wrapped, setWrapped] = useState(false)
@@ -1615,6 +1653,7 @@ const CodePart = memo(function CodePart({ block, active = false }: { block: Bloc
         ) : (
           <ScrollView
             horizontal
+            onTouchStart={reserveSwipe}
             nestedScrollEnabled
             directionalLockEnabled
             showsHorizontalScrollIndicator={false}
@@ -1659,11 +1698,13 @@ const TablePart = memo(function TablePart({
 
 const Part = memo(function Part({
   block,tableId,tables,
+  phoneReply = false,
   first = false,
   active = false,
   showCursor = false,
 }: {
   block: Block
+  phoneReply?: boolean
   first?: boolean
   active?: boolean
   showCursor?: boolean
@@ -1682,7 +1723,9 @@ const Part = memo(function Part({
   if (block.kind === 'table') return <TablePart block={block} tableId={tableId} tables={tables} active={active} showCursor={showCursor} />
   if (block.kind === 'math') return <MathPart body={block.body} active={active} showCursor={showCursor} />
   if (block.kind === 'code') {
-    if (isErrorDetailsFence(block.language)) return <ErrorDetailsDisclosure body={block.body} />
+    if (isErrorDetailsFence(block.language)) return <DetailsDisclosure body={block.body} />
+    if (phoneReply && block.language?.toLowerCase() === 'kivio' && /^\s*\{/.test(block.body))
+      return <DetailsDisclosure body={block.body} card />
     return <CodePart block={block} active={active} />
   }
   const renderedBody = active ? sanitizeStreamingInlineMarkdown(block.body) : block.body
@@ -1697,7 +1740,7 @@ const Part = memo(function Part({
       />
     )
   }
-  return <RichBlock text={renderedBody} showCursor={showCursor} />
+  return <RichBlock text={renderedBody} phoneReply={phoneReply} showCursor={showCursor} />
 })
 
 export const Reply = memo(function Reply({ body, streaming = false, tables, textActions, references }: {
@@ -1718,6 +1761,7 @@ export const Reply = memo(function Reply({ body, streaming = false, tables, text
             <Part
               key={block.start}
               block={block}
+              phoneReply={!!tables}
               tables={block.kind==='table'?tables:undefined}
               tableId={block.kind==='table'&&tables&&tableCount<8?tables.part+tableCount++:undefined}
               first={index === 0}

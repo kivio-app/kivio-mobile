@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPhoneSession, readDraft, writeDraft } from './phoneDrafts'
+import { createArtSelection } from './phoneArtState'
 import { extractQuotablePassages } from './followUpQueue'
 import { replyActions, readReplyLayout } from './replyStats'
 import {
@@ -109,6 +110,16 @@ test('existing text, attachments and pending composer content block both actions
     for (const existing of [{ input: ' ' }, { input: 'draft' }, { input: '', attachment: { text: 'file' } }])
       assert.deepEqual(messageDraft(action, 'x', block(false, false, existing, false)), { error: 'draft' })
   }
+})
+
+test('task review cannot fill an empty read-only composer or an image-only draft', () => {
+  const references = createArtSelection(() => {})
+  const block = (readonly = false) => messageDraftBlock(readonly, false, undefined, !!references.snapshot())
+  assert.equal(block(true), 'readonly')
+  references.replace({ scope: 'a', staged: true, image: { id: 'image', uri: 'file:///photo.png', width: 32, height: 32 } })
+  assert.equal(block(), 'draft')
+  references.replace()
+  assert.equal(block(), undefined)
 })
 
 test('a draft arriving before dismissal is protected and remains scoped to its own chat', () => {

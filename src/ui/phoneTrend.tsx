@@ -3,6 +3,7 @@ import { StyleSheet, Text, View, useWindowDimensions } from 'react-native'
 import { ChevronLeft, ChevronRight } from 'lucide-react-native'
 import Svg, { Circle, Path } from 'react-native-svg'
 import { trendCells, trendRange } from './chartLayout'
+import { ReservePaneSwipe } from './paneGesture'
 import { useKit } from './kit'
 import { chartValue, type Values } from './phoneVisual'
 import { MotionPress as Pressable } from './pressMotion'
@@ -14,6 +15,7 @@ export function PhoneTrend({ chart, index, select, available }: {
   available: number
 }) {
   const { c, t } = useKit()
+  const reserveSwipe = React.useContext(ReservePaneSwipe)
   const { fontScale } = useWindowDimensions()
   const [width, setWidth] = useState(0)
   const { low, high, points, zero } = trendRange(chart.items)
@@ -79,7 +81,7 @@ export function PhoneTrend({ chart, index, select, available }: {
               ))}
             </Svg>
           )}
-          <View style={StyleSheet.absoluteFill}>
+          <View style={StyleSheet.absoluteFill} onTouchStart={reserveSwipe}>
             {chart.items.map((item, i) => (
               <Pressable key={i} accessibilityRole="button" accessibilityState={{ selected: i === index }}
                 accessibilityLabel={item.label + ' ' + chartValue(item.value, chart.unit)}

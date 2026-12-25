@@ -44,6 +44,18 @@ class ContactReceiptTest {
     run.receipt.accept(Read.AFTER,sample)
   }
 
+  @Test fun stoppingADraftOrAnUnverifiedSendPreservesTheActualOutcome(){
+    for(text in listOf("取消","别发了","不要发送","取消发送","Don't send."))assertTrue(cancelsTask(text))
+    for(text in listOf("改为明晚","他没说别发了","别发错人","不要发送附件"))assertFalse(cancelsTask(text))
+    val draft=ContactTransfer(MessageRequest("小安",text,channel=MessageChannel.QQ,surface="background")){it}
+    assertEquals("已停止 · 未发送",ContactDelivery.outcome(draft,"已停止",false))
+    val attempted=before("background")
+    val outcome=ContactDelivery.outcome(attempted,"已停止",false)
+    assertTrue(outcome.contains("未核实") && !outcome.contains("未发送"))
+    assertEquals("unverified",ContactDelivery.status(attempted))
+    assertNotEquals(Job.SEND,attempted.next(ready).job)
+  }
+
   @Test fun eachSurfaceReadsBeforeClickThenWaitsForTwoMatchingNewBubbles(){
     for(surface in listOf("visible","background")){
       val run=before(surface)

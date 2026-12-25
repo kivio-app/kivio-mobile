@@ -7,19 +7,34 @@ import org.json.JSONObject
  * opened. A model's summary cannot itself prove a separate operation in that app. */
 internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_000_000L}) {
   data class Item(val app:TargetApp, val objective:String, val opening:Boolean=false, val calculation:CalculatorGoal?=null,
-                  val destination:OnScreenGoal?=null,val lookup:LookupTarget?=null){
-    val postBody=!opening && calculation==null && destination==null && lookup==null &&
-      PostEvidence.requested(app,objective)
+                  val destination:OnScreenGoal?=null,val lookup:LookupTarget?=null,val coverage:String="",
+                  val request:String=objective,val scope:String?=null){
+    private val reading=!opening && calculation==null && destination==null && lookup==null
+    val survey=reading && coverage=="survey" && PublicQuery.supports(app.packageId,objective) &&
+      !PublicWeb.privateScope(objective)
+    val postBody=reading && (survey || PostEvidence.requested(app,objective))
     val postVersion=postBody && ReleaseEvidence.needsVersion(objective)
+    fun brief():String{
+      val text=ScreenPrivacy.scrub(objective.trim())
+      if(text.length<=320)return text
+      return text.take(127).dropLastWhile{it.isHighSurrogate()}+"…"+text.takeLast(192).dropWhile{it.isLowSurrogate()}
+    }
   }
   data class Claim @JvmOverloads constructor(val step:Int,val quote:String,val page:Int?=null,val posted:String="",
-      val observation:PageFacts.Observation?=null,val author:String="")
+      val observation:PageFacts.Observation?=null,val author:String="",val retained:Boolean=false,
+      val switches:List<SwitchReading> = emptyList(),val needsText:Boolean=false)
   data class Review(val missing:List<Int>, val pending:TargetApp?, val retry:Boolean)
   private var items=emptyList<Item>()
   private val checked=mutableSetOf<Int>()
   private val cited=mutableSetOf<Pair<TargetApp,String>>()
   private data class PostQuote(val text:String,val unambiguous:Boolean)
   private val postQuotes=mutableMapOf<Int,PostQuote>()
+  private val recheckedDates=mutableSetOf<Int>()
+  private val surveys=mutableMapOf<Int,PostSurvey>()
+  val surveyPending get()=remaining.any{items[it].survey}
+  fun surveyReport(english:Boolean):String?=if(!surveyPending)null else if(english)
+    "There are too few verified independent sources to draw a conclusion."
+    else "目前能核实的独立来源不足，还不能下结论。"
   private val entered=mutableSetOf<TargetApp>()
   private data class Receipt(val source:TaskMemory.Source, val facts:Set<String>, val records:List<String>,
                              val posts:Map<Int,Map<String,PostEvidence.Source>>,val postRecords:List<String>){
@@ -44,7 +59,7 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     return JSONArray().apply{
       items.forEachIndexed{i,g->
         put(JSONObject().put("app",g.app.title.take(80))
-          .put("goal",g.objective.trim().take(320))
+          .put("goal",g.brief())
           .put("state",when(i){in checked->"done";active->"active";else->"pending"}))
       }
     }
@@ -85,7 +100,7 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
         add(if (verified != null) t("已核对 $verified", "Verified $verified")
             else t("核对结果", "Verify result"), done)
       } else {
-        add(if (entry.opening) open else entry.objective.trim().ifBlank { name }, done)
+          add(if (entry.opening) open else entry.brief().ifBlank { name }, done)
       }
     }
     return result
@@ -98,6 +113,14 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
 
   private val calculations=mutableMapOf<Int,String>()
   private val pages=mutableMapOf<Int,String>()
+  // Keep the user's matched names across a transient redraw. Only a completed
+  // read owns values. Neither names nor values enter the reusable page history.
+  private val switchNames=mutableMapOf<Int,Set<String>>()
+  private val questions=mutableMapOf<Int,SwitchReading.Question>()
+  private val switchAnswers=mutableMapOf<Int,List<Pair<String,Boolean>>>()
+  // A mixed task may need to render the other verified steps locally too.
+  private val excerpts=mutableMapOf<Int,String>()
+  val hasSwitchAnswer get()=switchAnswers.isNotEmpty()
   private val deferred=mutableSetOf<Int>()
   private fun pendingIndex(app:TargetApp)=remaining.firstOrNull{items[it].app==app}
   private fun ordinaryRead(app:TargetApp)=pendingIndex(app)?.let{items[it]}?.takeIf{
@@ -239,18 +262,60 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     checked.add(index)
     return true
   }
-  fun guide(app:TargetApp,text:String):Boolean {
+  // A narrower read has no route back to a removed application. Keep the
+  // receipt of a retained, completed read under its new step number. Never
+  // restart a calculation, lookup, post survey or other specialized task.
+  fun restrict(apps:List<TargetApp>):Boolean{
+    val keep=items.indices.filter{items[it].app in apps}
+    if(keep.isEmpty())return false
+    if(keep.size==items.size)return true
+    if(items.any{it.opening || it.calculation!=null || it.destination!=null || it.lookup!=null || it.postBody})return false
+    fun <T> MutableMap<Int,T>.renumber(){
+      val retained=keep.map{get(it)}
+      clear()
+      retained.forEachIndexed{i,value->if(value!=null)put(i,value)}
+    }
+    val done=keep.indices.filter{keep[it] in checked}
+    checked.clear()
+    checked.addAll(done)
+    questions.renumber()
+    switchAnswers.renumber()
+    excerpts.renumber()
+    switchNames.renumber()
+    items=keep.map{items[it]}
+    entered.retainAll(apps.toSet())
+    cited.removeAll{it.first !in apps}
+    seen.clear()
+    clearQuestion()
+    previous=emptyList()
+    attempts=0
+    return true
+  }
+
+  fun guide(app:TargetApp,text:String,subject:String=text):Boolean {
     val i=pendingIndex(app) ?: return false
     val old=items[i]
     val goal=guidedPrompt(old.objective,text)
-    val revised=Item(app,goal,lookup=old.lookup)
+    if(subject.isNotBlank())questions[i]=questions.getValue(i).guided(subject)
+    val revised=Item(app,goal,lookup=old.lookup,coverage=old.coverage,request=old.request,scope=old.scope)
     items=items.toMutableList().also{it[i]=revised}
     question=question?.takeIf{it.goal===old && it.reply.isEmpty() && fresh(it.at) && revised===ordinaryRead(app)}
       ?.copy(goal=revised,reply=ScreenPrivacy.scrub(text.trim()).take(1200))
     lastRead=null
     calculations.remove(i)
     pages.remove(i)
+    // Adding a second subject doesn't erase the first if it scrolls away.
+    // Carry just the requested names, and wait for a new observation.
+    switchNames.remove(i)?.let{oldNames->
+      entered.remove(app)
+      val required=questions.getValue(i).retained(oldNames)
+      if(required.isNotEmpty())switchNames[i]=required
+    }
+    switchAnswers.remove(i)
+    excerpts.remove(i)
     postQuotes.remove(i)
+    recheckedDates.remove(i)
+    surveys.remove(i)
     deferred.remove(i)
     previous=emptyList()
     attempts=0
@@ -265,13 +330,22 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
   fun needsLaunch(app:TargetApp):Boolean =
     app !in entered || calculation(app)!=null || destination(app)!=null || seen[app].orEmpty().none{it.records.isNotEmpty()}
   fun resumeReview(){previous=emptyList();attempts=0}
+  fun verifiedAnswer(value:String,english:Boolean):String{
+    if(!hasSwitchAnswer)return value
+    return directResult(english)?:if(english)"Some readings could not be verified." else "部分读数未能核实。"
+  }
   fun directResult(english:Boolean=false):String? {
     if(remaining.isNotEmpty() || items.isEmpty())return null
-    if(items.indices.any{!items[it].opening && it !in calculations && it !in pages})return null
+    if(items.indices.any{!items[it].opening && it !in calculations && it !in pages &&
+        it !in switchAnswers && !(hasSwitchAnswer && it in excerpts)})return null
     return items.mapIndexed{i,item->
       val title=item.app.title
-      val page=pages[i]
+      val page=pages[i]?:excerpts[i].takeIf{hasSwitchAnswer}
       when {
+        i in switchAnswers -> switchAnswers.getValue(i).joinToString("\n"){(name,on)->
+          val value=if(english){if(on)"On" else "Off"}else if(on)"已开启" else "已关闭"
+          (if(items.size>1)"$title · " else "")+"$name · $value"
+        }+page?.let{"\n"+it}.orEmpty()
         item.opening -> if(english)"Opened and checked $title in the background." else "已在副屏打开 "+title+"。"
         page!=null && item.lookup?.locate==true -> page
         page!=null && item.lookup!=null -> if(items.size==1)page else
@@ -283,24 +357,43 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     }.joinToString("\n")
   }
 
-  fun start(goals:List<Item>){
+  @JvmOverloads fun start(goals:List<Item>,update:LocalConversation.Update?=null){
     clear()
     items=goals.toList()
+    val apps=items.map{it.app}.distinct()
+    items.forEachIndexed{i,item->
+      val parts=update?.parts?:listOf(item.request)
+      val request=parts.drop(1).fold(SwitchReading.Question(parts.first())){q,extra->
+        val subject=ReadScope.revise(apps,item.app,extra).subject
+        if(subject.isBlank())q else q.guided(subject)
+      }
+      questions[i]=request.scoped(item.scope?:item.objective.takeIf{items.size>1})
+    }
   }
 
-  fun forgetPages(){clearQuestion();bound.clear();seen.clear();cited.clear();postQuotes.clear();pages.clear();checked.removeAll{!items[it].opening && it !in calculations}}
+  fun forgetPages(){
+    clearQuestion();bound.clear();seen.clear();cited.clear();postQuotes.clear();recheckedDates.clear()
+    surveys.clear();pages.clear();switchNames.clear();switchAnswers.clear();excerpts.clear()
+    checked.removeAll{!items[it].opening && it !in calculations}
+  }
 
   fun clear(){
     clearQuestion()
     items=emptyList()
+    questions.clear()
     bound.clear()
     calculations.clear()
+    switchNames.clear()
+    switchAnswers.clear()
+    excerpts.clear()
     pages.clear()
     deferred.clear()
     entered.clear()
     checked.clear()
     cited.clear()
     postQuotes.clear()
+    recheckedDates.clear()
+    surveys.clear()
     seen.clear()
     previous=emptyList()
     attempts=0
@@ -310,6 +403,7 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
    * as proof that the corresponding page was visited. Keep only already-authorized
    * text, never screenshots, raw window trees, or anything outside this scope. */
   private fun facts(page:ObservedPage, visual:String=""):Set<String>{
+    val switches=page.switches.map{normal(it.label)}.toSet()
     val affordances=page.nodes.filter{it.kind=="search" || (!it.selected && it.kind=="tap")}
       .flatMap{it.label.split(" · ")+it.label}.plus(page.observation?.actions.orEmpty()).map(::normal).toSet()
     val records=PageFacts.records(page)
@@ -318,12 +412,30 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     val extra=if(visual.isBlank() || ScreenPrivacy.shouldHideImage(page)) emptyList()
       else visual.lineSequence().take(96).toList()
     return (PageFacts.state(page)+records+page.text+page.headings+extra+selected).asSequence().map(::normal)
-      .filter{it.isNotBlank() && (it !in affordances || it in entries) && !it.contains("[号码已隐藏]")}.take(196).toSet()
+      .filter{it.isNotBlank() && it !in switches && (it !in affordances || it in entries) && !it.contains("[号码已隐藏]")}.take(196).toSet()
   }
   fun observe(app:TargetApp,page:ObservedPage){
     if(page.blocked || page.app!=app.packageId || items.none{it.app==app})return
     entered.add(app)
     items.forEachIndexed{i,it->if(it.app==app && it.opening)checked.add(i)}
+    noteSwitches(app,page)
+  }
+  private fun noteSwitches(app:TargetApp,page:ObservedPage){
+    if(page.switches.isEmpty())return
+    for(i in remaining){
+      val item=items[i]
+      if(item.app!=app || item.lookup!=null || item.calculation!=null || item.postBody ||
+          item.destination!=null && i !in deferred)continue
+      val names=questions.getValue(i).names(page)
+      if(names.isNotEmpty())switchNames[i]=switchNames[i].orEmpty()+names
+    }
+  }
+  private fun switchClaim(app:TargetApp,index:Int,page:ObservedPage):Claim?{
+    val names=switchNames[index]?:return null
+    if(!canObserve(app,index) || !stableReadScope(app,page,page))return null
+    val rows=SwitchReading.resolve(page,names)
+    return if(rows.isEmpty())null else Claim(index+1,"",switches=rows,
+      needsText=SwitchReading.needsText(questions.getValue(index).text,names))
   }
   // Accessible result cards often have no list semantics (one multiline
   // TextView per item). Offer their own visible labels, never a search field
@@ -360,7 +472,7 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
   fun stableReadControl(app:TargetApp,before:ObservedPage,now:ObservedPage,d:Decision):Boolean{
     if(d.id!=-1 || d.checks.isNotEmpty())return false
     return when(d.type){
-      "ask"->d.reason in setOf("",PageProgress.NOT_FOUND,PageProgress.REVISIT)
+      "ask"->d.reason in setOf("",PageProgress.NOT_FOUND,PageProgress.CONTROL_GAP,PageProgress.REVISIT)
       "look","wait"->d.reason.isEmpty() && d.value.isEmpty()
       else->false
     } && stableReadScope(app,before,now)
@@ -398,6 +510,13 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
 
     fun matches(claim:Claim):Boolean{
       if(claim.step!=step || claim.page!=null)return false
+      if(claim.switches.isNotEmpty()){
+        if(claim!=switchClaim(app,step-1,before) || claim!=switchClaim(app,step-1,now))return false
+        return claim.switches.all{row->
+          before.positions.single{it.text==row.label}==now.positions.single{it.text==row.label}
+        }
+      }
+      if(step-1 in switchNames && (claim.observation!=null || switchClaim(app,step-1,before)?.needsText!=true))return false
       claim.observation?.let{frame->
         return claim==Claim(step,"",observation=frame) && frame==PageFacts.observation(before) &&
           frame==PageFacts.observation(now)
@@ -424,7 +543,7 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
   // Keep other steps and previous pages in the same bounded request.
   fun plannerReferences(app:TargetApp,page:ObservedPage,prior:List<TaskMemory.Source>,sample:ObservedPage?):List<Claim>{
     val offered=references(app,page,prior)
-    if(sample==null || !stableReadScope(app,sample,page))return offered
+    if(sample==null || pendingIndex(app) in switchNames || !stableReadScope(app,sample,page))return offered
     val comparison=ReadComparison(app,sample,page)
     val (local,other)=offered.partition{it.step==comparison.step && it.page==null}
     val frames=local.filter{it.observation!=null && comparison.matches(it)}
@@ -441,6 +560,9 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     if(d.type!="done" || d.reason.isNotEmpty() || d.value.isBlank() || d.checks.isEmpty() ||
        !stableReadScope(app,before,now))return false
     val comparison=ReadComparison(app,before,now)
+    val index=comparison.step-1
+    if(before.switches!=now.switches && !switchNames[index].orEmpty().containsAll(
+        questions.getValue(index).names(now)))return false
     return d.checks.all(comparison::matches)
   }
 
@@ -470,7 +592,7 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     return old.filter{(text,date)->live[text]==date}.mapKeys{normal(it.key)}
   }
   /** A counter or a newly numbered control can change while reading a
-   * publication. Only reconsider a text-only done with one current ref.
+   * publication. Only reconsider a text-only done with verified references.
    * This never authorizes dispatch and never marks the step complete. */
   fun stablePostResult(app:TargetApp,before:ObservedPage,now:ObservedPage,d:Decision):Boolean {
     if(d.type!="done" || d.reason.isNotEmpty() || d.value.isBlank() || app !in entered ||
@@ -478,17 +600,23 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
        before.selectedTabs!=now.selectedTabs || before.hasEditor!=now.hasEditor ||
        before.headings!=now.headings || before.nodes.size!=now.nodes.size ||
        !PostNavigation.readable(before) || !PostNavigation.readable(now))return false
-    val claim=d.checks.singleOrNull()?:return false
     val index=pendingIndex(app)?:return false
     val item=items[index]
-    if(!item.postBody || claim.step!=index+1 || claim.page!=null || claim.observation!=null ||
-       claim.author.isBlank() || claim.posted.isBlank() || claim.quote.isBlank())return false
+    if(!item.postBody)return false
     fun identity(node:Control):Control {
       if(node.kind!="tap" || node.selected || node.imeSearch.isNotEmpty())return node.copy(id=0)
       return node.copy(id=0,label=node.label.replace(digits,"#"),title=node.title.replace(digits,"#"),
         detail=node.detail.replace(digits,"#"))
     }
     if(before.nodes.indices.any{identity(before.nodes[it])!=identity(now.nodes[it])})return false
+    if(item.survey){
+      val live=PostSurvey.samples(index+1,item.objective,before,now)
+      return d.checks.isNotEmpty() && d.checks.all{it.step==index+1 &&
+        (it in live || surveys[index]?.owns(it)==true)}
+    }
+    val claim=d.checks.singleOrNull()?:return false
+    if(claim.step!=index+1 || claim.page!=null || claim.observation!=null ||
+       claim.author.isBlank() || claim.posted.isBlank() || claim.quote.isBlank())return false
     val expected=PostEvidence.Source(claim.posted,claim.author)
     return PostEvidence.sources(before,item.objective)[claim.quote]==expected &&
       PostEvidence.sources(now,item.objective)[claim.quote]==expected
@@ -497,8 +625,9 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     if(page.blocked || current.blocked || page.app!=app.packageId || app !in entered ||
        page.window!=current.window || current.app!=page.app)return
     val words=facts(page).intersect(facts(current))
+    retainSurveys(app,page,current)
     ordinaryRead(app)?.let{lastRead=readPage(it,page,current,words)}
-    val posts=remaining.filter{items[it].app==app && items[it].postBody}.associateWith{i->
+    val posts=remaining.filter{items[it].app==app && items[it].postBody && !items[it].survey}.associateWith{i->
       posts(items[i],page,current)
     }
     if(words.isEmpty() && posts.values.all{it.isEmpty()})return
@@ -523,11 +652,26 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     for(i in remaining) {
       val origin=items[i].app
       if(origin !in entered || items[i].opening || items[i].lookup!=null && bound[i]?.valid(page)!=true)continue
+      if(items[i].survey){
+        if(origin==app && PostSurvey.readable(page)){
+          val live=PostSurvey.samples(i+1,items[i].objective,page)
+          val offers=surveys[i]?.offer(live)?:live
+          out.addAll(offers.filterNot{(origin to normal(it.quote)) in cited}.take(24-out.size))
+        }
+        continue
+      }
       fun add(value:String,n:Int?,allowed:Set<String>,source:PostEvidence.Source?=null){
         if(value.length !in 2..160 || value.none{it.isLetterOrDigit()} || out.size>=24)return
         val text=normal(value)
         if(text !in allowed || (origin to text) in cited || text.contains("[号码已隐藏]"))return
         out.add(Claim(i+1,value,n,source?.posted.orEmpty(),author=source?.author.orEmpty()))
+      }
+      if(i in switchNames){
+        if(origin==app && out.size<24)switchClaim(app,i,page)?.let{claim->
+          out.add(claim)
+          if(claim.needsText)for(value in records(page).take(10))add(value,null,current)
+        }
+        continue
       }
       if(origin==app){
         if(items[i].postBody){
@@ -583,12 +727,154 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     return true
   }
 
+  private fun retainSurveys(app:TargetApp,before:ObservedPage,now:ObservedPage){
+    if(app !in entered || before.app!=app.packageId)return
+    for(i in remaining)if(items[i].survey && items[i].app==app)
+      surveys.getOrPut(i){PostSurvey()}.retain(PostSurvey.samples(i+1,items[i].objective,before,now))
+  }
+
+  // Spend one existing review opportunity if the only citation overlooks
+  // a later same-author candidate. Keep both available to the next turn.
+  // Never choose between them here or compare timestamps across pages.
+  private fun compareDates(app:TargetApp,before:ObservedPage,now:ObservedPage,d:Decision,
+                           prior:List<TaskMemory.Source>):Set<Int>{
+    if(d.type!="done" || d.value.isBlank() || d.reason.isNotEmpty() || attempts>=2 ||
+        before.selectedTabs!=now.selectedTabs)return emptySet()
+    val steps=d.checks.mapNotNull{claim->
+      val i=claim.step-1
+      val item=items.getOrNull(i)?:return@mapNotNull null
+      claim.step.takeIf{i !in recheckedDates && i !in checked && item.app==app && item.postBody &&
+        !item.survey && claim.page==null && !claim.retained && PublicWeb.latest(item.objective)}
+    }.toSet()
+    if(steps.isEmpty() || !PostNavigation.readable(before) || !PostNavigation.readable(now))return emptySet()
+    val available=references(app,before,prior)
+    val newer=PostRecency.newerRefs(available,steps)
+    if(newer.isEmpty())return emptySet()
+    val live=if(before===now)available else references(app,now,prior)
+    return steps.filterTo(mutableSetOf()){step->
+      val selected=d.checks.filter{it.step==step}.distinct().singleOrNull()?:return@filterTo false
+      val i=available.indices.singleOrNull{index->
+        val ref=available[index]
+        ref.step==step && ref.page==null && (ref==selected || selected==Claim(step,ref.quote))
+      }?:return@filterTo false
+      available[i] in live && newer[i+1]?.any{available[it-1] in live}==true
+    }
+  }
+
+  /** Navigation can collect material but only an explicit, reviewed answer
+   * can close a survey. Commit all its references together after inference. */
+  fun acceptDecision(app:TargetApp,before:ObservedPage,now:ObservedPage,d:Decision,
+                     prior:List<TaskMemory.Source> = emptyList(),visual:String="",points:StripReadings?=null){
+    if(app !in entered || before.app!=app.packageId || now.app!=before.app ||
+        before.window!=now.window || before.blocked || now.blocked)return
+    // A new requested control can finish loading during inference. Invalidate
+    // the old reference even when the ordinary navigation nodes did not move.
+    if(now.switches!=before.switches)noteSwitches(app,now)
+    val index=pendingIndex(app)
+    if(index!=null && index in switchNames){
+      val ref=d.checks.singleOrNull{it.switches.isNotEmpty()}?:return
+      val extra=d.checks.filter{it.switches.isEmpty()}
+      if(d.type!="done" || d.value.isBlank() || ref.needsText!=extra.isNotEmpty() ||
+          extra.size>10 || !stableReadScope(app,before,now) || !d.checks.all(ReadComparison(app,before,now)::matches))return
+      if(extra.isNotEmpty()){
+        if(!SwitchReading.covers(questions.getValue(index).text,switchNames.getValue(index),
+            before.text,extra.map{it.quote}))return
+        excerpts[index]=LocalPageRead.excerpt(extra)
+      }
+      switchAnswers[index]=ref.switches.map{it.label to checkNotNull(it.on)}
+      checked.add(index)
+      return
+    }
+    // A loading shell may expose only a name already in the question. It
+    // can support an exact read, but not a new assertion about that name.
+    val request=questions[index]?.takeIf{it.state && ordinaryRead(app)!=null}?.text
+    if(request!=null && items.size==1 && d.type=="done" &&
+       d.checks.any{it.page==null && it.quote.isNotBlank() && it.quote in before.text &&
+         request.contains(it.quote,true) && !d.value.equals(it.quote,true)})return
+    fun priorLines(claim:Claim):List<String>{
+      val source=prior.getOrNull((claim.page?:return emptyList())-1)?:return emptyList()
+      if(source.app!=app || !present(source,claim.quote))return emptyList()
+      val receipt=seen[app]?.lastOrNull{it.source==source}?:return emptyList()
+      return receipt.records.filter{normal(it) in receipt.facts && present(source,it) && it.contains(claim.quote)}
+    }
+    val selected=if(points?.active()==true && d.type=="done" && d.checks.any{it.page!=null})
+      d.copy(checks=d.checks.filter{it.page==null || priorLines(it).isNotEmpty()}) else d
+    // Filtering a stale page reference must never turn a cited answer
+    // into an uncited native answer.
+    if(d.checks.isNotEmpty() && selected.checks.isEmpty())return
+    val series=points?.review(before,now,selected)
+    if(series?.verified==true && d.type=="done" && pendingIndex(app)==series.step-1 &&
+       stableReadScope(app,before,now) && series.goal==items[series.step-1].brief()){
+      if(items.size>1)excerpts[series.step-1]=d.value
+      checked.add(series.step-1)
+    }
+    // Both display loops collect earlier pages separately. A same-app
+    // navigation can preserve a candidate without completing this read.
+    if(d.checks.isNotEmpty()){
+      // A valid citation on the way into a detail is not the answer.
+      // Closing this read here also removes its horizontal actions from
+      // both display loops before the detail can be inspected.
+      val pending=if(d.type=="done" || d.type=="open")null else pendingIndex(app)?.takeIf{
+        items[it].postBody || ordinaryRead(app)!=null
+      }
+      val compare=compareDates(app,before,now,d,prior)
+      for(step in compare)recheckedDates.add(step-1)
+      val strict=series?.takeIf{it.unstructured==null}
+      val uncovered=if(strict!=null || d.type!="done" && d.type!="open")null else pendingIndex(app)?.let{i->
+        val read=ordinaryRead(app)?:return@let null
+        val live by lazy{
+          val common=facts(before,visual).intersect(facts(now,visual))
+          val image=visual.lineSequence().take(96).toList()
+          val lines=records(before)+before.text+image
+          val current=(now.text+records(now)+image).toSet()
+          lines.filter{it.length<=400 && normal(it) in common && it in current}.distinct()
+        }
+        (i+1).takeIf{step->StripReadings.missingEvidence(read.objective,d,step,series?.unstructured){claim->
+          when{
+            claim.quote.isBlank() || claim.retained || claim.observation!=null->emptyList()
+            claim.page!=null->priorLines(claim)
+            else->live.filter{it.contains(claim.quote)}
+          }
+        }}
+      }
+      val claims=d.checks.filterNot{it.step==strict?.step || it.step==uncovered || it.step in compare ||
+        pending!=null && it.step==pending+1}
+      if(claims.isNotEmpty())accept(app,before,now,claims,prior,visual)
+    }
+    if(!surveyPending || !PostSurvey.readable(before) || !PostSurvey.readable(now))return
+    if(d.type=="done" && d.value.isNotBlank() && d.reason!=LocalPageRead.EXCERPT){
+      for(i in remaining){
+        val item=items[i]
+        if(!item.survey || item.app!=app)continue
+        val bank=surveys.getOrPut(i){PostSurvey()}
+        val review=d.surveys[i+1]
+        val chosen=d.checks.filter{it.step==i+1}
+        if(review==null || review.accepted!=chosen || !PostSurvey.independent(chosen) ||
+            PostEvidence.incomplete(d.value)){
+          bank.failed(review?.gap?.takeIf{it.isNotEmpty()}?:"independent_sources")
+          continue
+        }
+        val live=PostSurvey.samples(i+1,item.objective,before,now)
+        if(chosen.any{it !in live && !bank.owns(it) || (app to normal(it.quote)) in cited}){
+          bank.failed("stale")
+          continue
+        }
+        cited.addAll(chosen.map{app to normal(it.quote)})
+        if(items.size>1)excerpts[i]=LocalPageRead.excerpt(chosen)
+        checked.add(i)
+        surveys.remove(i)
+      }
+    }
+    retainSurveys(app,before,now)
+  }
+
   /** A fact must be present on the same authorized app's actual screen. Revalidate
    * current text after model latency. Old pages only support prior observations. */
   fun accept(app:TargetApp, page:ObservedPage, current:ObservedPage, claims:List<Claim>,
              previousPages:List<TaskMemory.Source> = emptyList(), verifiedImageText:String=""){
     if(page.blocked || current.blocked || current.app!=app.packageId ||
        page.app!=current.app || page.window!=current.window || app !in entered)return
+    if(page.switches!=current.switches)noteSwitches(app,current)
     // Passive text can change with an identical action tree. Do not let
     // the first surviving ref mark a step complete over another stale one.
     val changed=page.text!=current.text || page.positions!=current.positions || page.rows!=current.rows ||
@@ -605,7 +891,9 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
       if(claim.step==staleStep)continue
       val index=claim.step-1
       val requirement=items.getOrNull(index)?:continue
-      if(index in checked || requirement.app !in entered || requirement.calculation!=null && index !in deferred)continue
+      if(index in switchNames || claim.switches.isNotEmpty())continue
+      if(requirement.survey || claim.retained || index in checked || requirement.app !in entered ||
+          requirement.calculation!=null && index !in deferred)continue
       if(requirement.lookup!=null && (claim.page!=null || requirement.app!=app || index!=pendingIndex(app) ||
           requirement.lookup.locate || bound[index]?.valid(page)!=true || bound[index]?.valid(current)!=true))continue
       val frame=claim.observation
@@ -614,7 +902,10 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
         // accept an action caption, a prior page or a partial match for it.
         if(claim.page==null && claim.quote.isEmpty() && canObserve(app,index) &&
            page.selectedTabs==current.selectedTabs &&
-           frame==PageFacts.observation(page) && frame==PageFacts.observation(current))checked.add(index)
+           frame==PageFacts.observation(page) && frame==PageFacts.observation(current)){
+          if(items.size>1)excerpts[index]=(frame.values+frame.selected).joinToString(" · ")
+          checked.add(index)
+        }
         continue
       }
       val text=normal(claim.quote)
@@ -640,6 +931,11 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
             (!requirement.postVersion || versions.isNotEmpty() && ReleaseEvidence.versions(source).containsAll(versions))
         }){
         cited.add(requirement.app to text)
+        if(items.size>1){
+          val more=if(claim.page!=null || requirement.postBody || requirement.app!=app)emptyList() else
+            claims.filter{it.step==claim.step && it==Claim(claim.step,it.quote) && normal(it.quote) in common}
+          excerpts[index]=LocalPageRead.excerpt((listOf(claim)+more).distinct().take(10))
+        }
         if(requirement.postBody){
           // A short or historical quote may be valid, but cannot justify a
           // special case in the version review. Keep no additional text.
@@ -660,10 +956,12 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
   fun acceptExcerpt(app:TargetApp,before:ObservedPage,current:ObservedPage,d:Decision):Boolean{
     if(d.reason!=LocalPageRead.EXCERPT || d.type!="done" || !current.stillApplies(before,d) ||
         app !in entered || current.app!=app.packageId || d.checks.size !in 1..10)return false
+    if(current.switches!=before.switches)noteSwitches(app,current)
     val index=pendingIndex(app)?:return false
     val item=items[index]
+    if(index in switchNames || d.checks.any{it.switches.isNotEmpty()})return false
     if(item.lookup!=null && (bound[index]?.valid(before)!=true || bound[index]?.valid(current)!=true))return false
-    if(item.opening || item.calculation!=null || item.destination!=null && index !in deferred)return false
+    if(item.survey || item.opening || item.calculation!=null || item.destination!=null && index !in deferred)return false
     if(d.checks.any{it.observation!=null} || d.checks.distinct().size!=d.checks.size)return false
     if(d.value!=LocalPageRead.excerpt(d.checks) && d.value!=LocalPageRead.excerpt(d.checks,true))return false
     val original=references(app,before,emptyList())
@@ -725,7 +1023,7 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
    * present and the request is a single read. Never score it or save a skill. */
   fun provisionalImage(reply:Decision,sameFrameWithoutReader:Boolean,english:Boolean):String?{
     val goal=items.singleOrNull()?:return null
-    if(!sameFrameWithoutReader || checked.isNotEmpty() || reply.type!="done" || reply.reason!="vision" ||
+    if(!sameFrameWithoutReader || switchNames.isNotEmpty() || checked.isNotEmpty() || reply.type!="done" || reply.reason!="vision" ||
        goal.app !in entered || goal.opening || goal.calculation!=null || goal.destination!=null || goal.postBody ||
        reply.checks.none{it.step==1 && it.page==null && it.quote.isNotBlank()} || reply.value.isBlank())return null
     val title=if(english)"Model reading · not verified on this phone" else "模型读图 · 本机未能核实"
@@ -737,12 +1035,17 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
     items.forEachIndexed{i,it->
       val app=scope.indexOf(it.app)
       if(app>=0 && (focus==null || i==pendingIndex(focus)))put(JSONObject().put("step",i+1).put("app",app+1)
-        .put("goal",ScreenPrivacy.scrub(it.objective).take(320))
+        .put("goal",it.brief())
         .put("checked",i in checked).put("openOnly",it.opening)
         .apply{if(it.postBody){
           put("postBody",true)
+          if(it.survey){
+            put("coverage","survey")
+            surveys[i]?.describe(this)
+          }
           if(it.postVersion)put("postVersion",true)
           if(PublicWeb.latest(it.objective))put("postDate",true)
+          if(i in recheckedDates && i !in checked)put("recheckPostDate",true)
         }}
         .put("resolvedTarget",bound[i]?.takeIf{r->r.verified && i !in checked}?.let{r->
           JSONObject().put("name",ScreenPrivacy.scrub(r.resolved))
@@ -760,12 +1063,13 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
 
     fun claims(data:JSONObject,refs:List<Claim> = emptyList()):List<Claim>{
       val a=data.optJSONArray("checks")?:return emptyList()
-      return List(a.length().coerceAtMost(128)){i->
+      val parsed=List(a.length().coerceAtMost(128)){i->
         val c=a.optJSONObject(i)?:return@List null
         val step=c.opt("step") as? Int?:return@List null
         if(c.has("ref")){
           val ref=c.opt("ref") as? Int?:return@List null
           val offered=refs.getOrNull(ref-1)?:return@List null
+          if(offered.switches.isNotEmpty() && c.length()!=2)return emptyList()
           if(offered.observation!=null && (c.has("page") || c.has("quote")))return@List null
           if(step!=offered.step || c.has("page") && c.opt("page")!=offered.page ||
              c.has("quote") && c.opt("quote")!=offered.quote)return@List null
@@ -775,6 +1079,8 @@ internal class TaskEvidence(private val elapsed:()->Long={System.nanoTime()/1_00
         val page=if(c.has("page"))(c.opt("page") as? Int)?.takeIf{it in 1..4}?:return@List null else null
         if(step<=0 || quote.length !in 2..160)null else Claim(step,quote,page)
       }.filterNotNull()
+      if(parsed.any{it.switches.isNotEmpty()} && (parsed.size!=a.length() || parsed.distinct().size!=parsed.size))return emptyList()
+      return parsed
     }
   }
 }

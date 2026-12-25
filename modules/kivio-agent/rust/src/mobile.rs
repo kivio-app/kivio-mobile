@@ -62,26 +62,65 @@ pub(super) async fn decide(obs: Observation, stop: &Notify) -> Result<Value, &'s
     bounded(obs, stop, 4096, explain).await
 }
 
+#[cfg(not(target_os = "ios"))]
+fn decision_kind(status: Option<u16>, kind: ModelErrorKind) -> &'static str {
+    use ModelErrorKind::*;
+    match (status, kind) {
+        (Some(401 | 403), _) | (_, Auth) => "auth",
+        (Some(429), _) | (_, RateLimited) => "limit",
+        (Some(413), _) | (_, ContextOverflow) => "context",
+        (_, Transport) => "connection",
+        (_, ProviderUnavailable) => "service",
+        (_, Timeout) => "timeout",
+        _ => "request",
+    }
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn android_decisions_preserve_stream_failures_without_http_status() {
+    use ModelErrorKind::*;
+    for (kind, name) in [
+        (Auth, "auth"),
+        (RateLimited, "limit"),
+        (ContextOverflow, "context"),
+        (Timeout, "timeout"),
+        (Transport, "connection"),
+        (ProviderUnavailable, "service"),
+        (InvalidRequest, "request"),
+    ] {
+        assert_eq!(decision_kind(None, kind), name);
+    }
+    assert_eq!(decision_kind(Some(429), InvalidRequest), "limit");
+    assert_eq!(decision_kind(Some(401), InvalidRequest), "auth");
+    assert_eq!(decision_kind(Some(413), InvalidRequest), "context");
+}
+
 // Only the error class and HTTP status are safe for the Android UI. Keep the
 // model's output, provider body, endpoint and credentials out of diagnostics.
 #[cfg(not(target_os = "ios"))]
-pub(super) async fn android_decision(obs: Observation, stop: &Notify) -> Result<Value, &'static str> {
+pub(super) async fn android_decision(
+    obs: Observation,
+    stop: &Notify,
+) -> Result<Value, &'static str> {
+    let chatgpt = obs.provider.chatgpt;
     let mut diagnostic = None;
     let result = bounded(obs, stop, 4096, |err| {
         if let AgentRunError::Failed {
-            cause: AgentFailure::Model { source, .. }, ..
-        } = &err {
-            use ModelErrorKind::*;
-            let kind = match source.kind {
-                Transport => "connection",
-                ProviderUnavailable => "service",
-                Timeout => "timeout",
-                _ => "request",
-            };
-            diagnostic = Some((kind, source.status));
+            cause: AgentFailure::Model { source, .. },
+            ..
+        } = &err
+        {
+            diagnostic = Some((decision_kind(source.status, source.kind), source.status));
         }
-        explain(err)
-    }).await;
+        let (kind, message) = failure_info(err);
+        if chatgpt {
+            chatgpt_plan::message(kind, message)
+        } else {
+            message
+        }
+    })
+    .await;
     match (result, diagnostic) {
         (Err(error), Some((kind, status))) => Ok(json!({
             "error": error, "errorKind": kind, "status": status

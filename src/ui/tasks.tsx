@@ -27,6 +27,7 @@ import { mobile, type Host, type Task } from '../core'
 import { stage } from '../stage'
 import { TopSyncBar } from './chatLoading'
 import { FocusablePressable as Pressable } from './gestures'
+import { ReservePaneSwipe } from './paneGesture'
 import {
   Button,
   Empty,
@@ -456,6 +457,7 @@ function MinuteStops({
   const { c, feedback, reduceMotion } = useKit()
   const { fontScale } = useWindowMetrics()
   const step = Math.ceil(64 * fontScale)
+  const reserveSwipe = useContext(ReservePaneSwipe)
   const row = useRef<React.ElementRef<typeof ScrollView>>(null)
   const offset = Math.max(0, Math.floor(time.minute / 5) - 1) * step
   useEffect(() => {
@@ -464,6 +466,7 @@ function MinuteStops({
   return (
     <ScrollView
       horizontal
+      onTouchStart={reserveSwipe}
       showsHorizontalScrollIndicator={false}
       directionalLockEnabled
       keyboardShouldPersistTaps="handled"

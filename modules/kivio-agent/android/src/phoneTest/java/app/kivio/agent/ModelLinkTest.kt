@@ -49,4 +49,35 @@ class ModelLinkTest {
     assertNull(ModelLink.describe("connection",503,false){ModelLink.SIGN_IN})
     assertEquals("等待模型回复超时",ModelLink.describe("timeout",0,false){ModelLink.UNKNOWN})
   }
+
+  @Test fun transportNamesShareOneObservationBudgetAndHonourPermanentHttpFailures(){
+    for(kind in listOf("connection","network")){
+      fun failure(code:Int)=DecisionError.from(JSONObject().put("errorKind",kind)
+        .put("status",code).put("error","private provider detail")){ModelLink.VALIDATED}
+      val interrupted=failure(0)
+      assertEquals(850L,observationDelay(interrupted,0))
+      assertEquals(1700L,observationDelay(interrupted,1))
+      assertNull(observationDelay(interrupted,2,true))
+      assertTrue(interrupted.message!!.contains("连接"))
+      for(status in listOf(400,401,403,404,413,429,501)){
+        val blocked=failure(status)
+        assertNull(observationDelay(blocked,0,true))
+        assertFalse(blocked.message!!.contains("private provider detail"))
+      }
+    }
+  }
+
+  @Test fun aSubscriptionPreflightFailureCannotReplayACredentialExchange(){
+    val profile=ChatGptCatalog.profile("local-id","fixture",ChatGptCatalog.Model("example","Example"))
+    var accesses=0
+    val inference=ChatGptInference({profile},{accesses++;throw ChatGptAccounts.Failure("network")},{false})
+    val request=JSONObject().put("provider",profile).toString()
+    val reply=JSONObject(inference.dispatch(request){error("No model request should be sent")})
+    assertEquals("network",reply.getString("errorKind"))
+    assertTrue(reply.getBoolean("planAccount"))
+    val failure=DecisionError.from(reply)
+    assertNull(observationDelay(failure,0))
+    assertNull(observationDelay(failure,0,true))
+    assertEquals(1,accesses)
+  }
 }

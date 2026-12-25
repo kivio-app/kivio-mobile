@@ -7,6 +7,21 @@ internal enum class PageDispatch {
   BLOCKED, STALE, ISSUED, UNKNOWN;
 
   val attempted get()=this==ISSUED || this==UNKNOWN
+  // A lost reply spends the attempt but cannot justify a touch marker.
+  val showGesture get()=this==ISSUED
+
+  // A new observation can survive loading headings, not changes in
+  // ownership, selection, editable input or protected content. Store no
+  // text, element ID or coordinates usable as an action.
+  class HorizontalWindow(page:ObservedPage){
+    private val app=page.app
+    private val window=page.window
+    private val viewport=page.viewport
+    private val selection=page.selectedTabs
+    fun sameWindow(now:ObservedPage)=window>=0 && app==now.app && window==now.window &&
+      viewport.size==4 && viewport==now.viewport && selection==now.selectedTabs
+    fun accepts(now:ObservedPage)=sameWindow(now) && VisibleNavigation.horizontalRead(now)
+  }
 
   /** Foreground activity changes can briefly expose no active root. Keep
    * only a check for the already attempted action during that gap. A visible
@@ -23,6 +38,23 @@ internal enum class PageDispatch {
   }
 
   companion object {
+    // Only a local scroll proposal that never reached Android. No permission
+    // to retry an action, reuse a node or expand to a different surface.
+    fun scrollUnavailable(before:ObservedPage,now:ObservedPage,node:Control):PageDispatch{
+      if(node.horizontalScroll){
+        val scope=HorizontalWindow(before)
+        if(!scope.accepts(before) || !scope.accepts(now) || !node.navigationSafe(before.app) ||
+           before.nodes.singleOrNull{it.id==node.id}!=node)return BLOCKED
+        return stale(before,now)
+      }
+      fun safe(page:ObservedPage)=VisibleNavigation.horizontalRead(page) && !ScreenPrivacy.shouldHideImage(page) &&
+        page.text.none(ScreenPrivacy.sensitiveCaption::containsMatchIn) &&
+        page.nodes.none{ScreenPrivacy.sensitiveCaption.containsMatchIn(it.label)}
+      if(!now.sameReadSurface(before) || !safe(before) || !safe(now) || VisibleNavigation.readScroll(before,node)==null)
+        return BLOCKED
+      return stale(before,now)
+    }
+
     fun request(action:()->Boolean):PageDispatch = try {
       if(action())ISSUED else UNKNOWN
     }catch(_:Exception){UNKNOWN}

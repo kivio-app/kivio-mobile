@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Turn, ToolEvent } from '../../modules/kivio-agent'
-import { phoneCitations } from './phoneCitations'
+import { directCitation, phoneCitations } from './phoneCitations'
 
 const notes = 'https://docs.aurora.dev/changelog/native'
 const release = 'https://github.com/aurora/browser/releases/tag/v2.4'
@@ -52,6 +52,7 @@ test('an independent bibliography cannot assign all links to the last claim', ()
   for (const list of [
     '\n\n来源：\n- ' + notes + '\n- ' + release,
     '\n\n**Sources:**\n1. ' + notes + '\n2. ' + release,
+    '\n\n## 参考资料\n- [产品日志](' + notes + ')\n- [版本信息](' + release + ')',
     '\n' + notes + '\n' + release + '\n',
     '\n\n' + notes + '\n\n' + release,
   ]) {
@@ -63,6 +64,30 @@ test('an independent bibliography cannot assign all links to the last claim', ()
   assert.equal(show('Answer.\n\n来源：\n- ' + notes + '\n- 普通文本').body, 'Answer.\n\n来源：\n- [1]\n- 普通文本')
 })
 
+test('between a table and a warning a list becomes one row of anchors with no heading or bullets', () => {
+  const table = '| Publisher | Time |\n|---|---|\n| A | 14:00 |\n| B | 15:00 |'
+  const middle = '\n\n**来源链接：**\n\n- [1](' + release + ')\n- [' + notes + '](' + notes + ')\n- <' + post + '>\n- ' + release
+  const note = '\n\n**需要注意：**\n\n- 保留这条说明'
+  const result = show(table + middle + note)
+  assert.equal(result.body, table + '\n[1][2][3]' + note)
+  assert.deepEqual(result.positions.map(p => p.id), [1, 2, 3])
+  assert.equal(show('第一项<' + release + '>' + middle + note).body, '第一项[1][2][3]' + note)
+  const mixed = show(table + middle + '\n- 数据延迟' + note)
+  assert.match(mixed.body, /来源链接/)
+  assert.ok(mixed.body.includes('数据延迟'))
+})
+
+test('a bold heading after compacted table citations starts a new paragraph exactly once', () => {
+  for (const nl of ['\n', '\r\n']) {
+    const table = ['| A | B |', '|---|---|', '| 1 | 2 |'].join(nl)
+    for (const gap of [nl, nl + nl]) {
+      const result = show([table, '', 'Sources:', '- ' + notes, '- ' + release].join(nl) + gap + '**Details**')
+      assert.equal(result.body, table + nl + '[1][2]' + nl + nl + '**Details**')
+      assert.deepEqual(result.positions.map(point => point.id), [1, 2])
+    }
+  }
+})
+
 test('only generated references are active, even with an identical original number', () => {
   const result = show('List [1] 文本 [23] [4](' + notes + ') end [1]')
   assert.equal(result.body, 'List [1] 文本 [23] [1] end [1]')
@@ -72,13 +97,34 @@ test('only generated references are active, even with an identical original numb
   assert.deepEqual(show('', turn).sources, [])
 })
 
-test('leave image destinations, code, tables, and unrelated Markdown untouched', () => {
+test('only a verified native reference can open immediately', () => {
+  const native = show(release)
+  assert.ok(native.sources.every(directCitation))
+  assert.equal(directCitation({ ...native.sources[0] }), false)
+  assert.equal(directCitation(show(release, legacy).sources[0]), false)
+  assert.deepEqual(show(release, { ...turn, error: 'failed' }).sources, [])
+})
+
+test('inline citation labels disappear without swallowing a sentence, table separator or ordinary link', () => {
+  const body = '第一项（来源：[发布说明](' + notes + ')），第二项 [来源链接](' + release + ')。\n' +
+    '旧版本\n来源：<' + notes + '>\n\n|产品|版本|\n|---|---|\n|A|2.4<' + release + '><' + release + '>|' +
+    '\n|B|3.0 ' + notes + '|'
+  const result = show(body)
+  assert.equal(result.body, '第一项[1]，第二项 [2]。\n旧版本[1]\n\n|产品|版本|\n|---|---|\n|A|2.4[2]|\n|B|3.0 [1]|')
+  assert.deepEqual(result.positions.map(p => p.id), [1, 2, 1, 2, 1])
+  assert.equal(show('说明 **来源：** [' + notes + '](' + notes + ')').body, '说明[1]')
+  assert.equal(show('See [Release](' + release + ')').body, 'See Release[1]')
+  assert.equal(show('版本\n[发布说明](' + release + ')').body, '版本\n发布说明[1]')
+  assert.equal(show('版本 [来源](https://other.dev/)').body, '版本 [来源](https://other.dev/)')
+})
+
+test('leave image destinations, code and unrelated Markdown untouched', () => {
   for (const body of [
     '\x60' + notes + '\x60 and \x60\x60' + release + '\x60\x60',
     '\x60\x60\x60txt\n' + notes + '\n\x60\x60\x60',
     '~~~\n[Release](' + release + ')\n~~~',
     '    ' + notes,
-    '| URL | Version |\n|--|--|\n| ' + notes + ' | 2.4 |',
+    '| URL | Version |\n|--|--|\n| \x60' + notes + '\x60 | 2.4 |',
     '![image](' + notes + ')',
     '[ordinary](https://other.dev/)',
     '[' + notes + '](https://other.dev/)',

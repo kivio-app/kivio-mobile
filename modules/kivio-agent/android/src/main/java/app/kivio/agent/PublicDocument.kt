@@ -10,7 +10,7 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 
 /** A result may identify a public document and a publisher's own release
- * index, never another search, an authenticated endpoint or a redirect.
+ * index, never another search, an authenticated endpoint or a different redirect target.
  * As in ETA's AgentWebTools, snippets and downloaded text stay separate. */
 internal object PublicDocument {
   private val hostPattern=Regex("""(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")
@@ -72,6 +72,17 @@ internal object PublicDocument {
   /** Only stable public paths. Discard analytics before a request or citation.
    * Other query strings can contain signed links, user data or instructions. */
   fun url(raw:String):HttpUrl?=preview(raw)?.takeIf{publicHost(it.host)}
+  // Build the only permitted destination locally. Compare the literal
+  // Location before any URL resolution could hide credentials, dot
+  // segments, a fragment, or a query normally stripped from citations.
+  fun directoryUrl(source:HttpUrl,location:String?):HttpUrl?{
+    val path=source.encodedPath
+    if(location==null || source.query!=null || source.fragment!=null || path.endsWith('/') ||
+        "//" in path || '%' in path || url(source.toString())!=source)return null
+    val destination="$source/"
+    if(location!=destination && location!="$path/")return null
+    return url(destination)?.takeIf{it.toString()==destination}
+  }
   fun preview(raw:String):HttpUrl?{
     if(raw.length !in 10..400 || raw.any{it.isISOControl() || it=='\\'})return null
     val u=raw.toHttpUrlOrNull()?:return null
@@ -255,10 +266,12 @@ internal object PublicDocument {
   /** Like ETA's page links, derive a single candidate from this snapshot.
    * Never guess a path, trust a base element or forward a URL to a provider.
    * Only a visible, explicitly labelled publisher index can be read once. */
-  fun linkedIndex(target:Target,raw:String,query:String):Target?{
+  fun linkedIndex(target:Target,raw:String,query:String,directory:Boolean=false):Target?{
     if(!target.branded || target.notes || target.repository!=null || raw.length !in 20..512000 ||
         '\u0000' in raw || '\uFFFD' in raw)return null
-    val base=url(target.hit.url)?:return null
+    // Resolve relative links against the actual page, retaining the
+    // original indexed address as the only source and extraction receipt.
+    val base=url(if(directory)target.hit.url+"/" else target.hit.url)?:return null
     val domain=base.topPrivateDomain()?:return null
     val doc=Jsoup.parse(raw)
     if(doc.selectFirst("base[href],meta[http-equiv=refresh],#b_results .b_algo,.result__a,#challenge-form,#captcha-form,.g-recaptcha,.h-captcha,.cf-turnstile,form[action*=captcha],input[type=password]")!=null)return null

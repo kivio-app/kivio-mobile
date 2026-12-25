@@ -12,6 +12,8 @@ internal class WakeScreenConsent(private val owner:String) {
   private val latch=CountDownLatch(1)
   @Volatile var once=false
     private set
+  @Volatile var dismissed=false
+    private set
 
   @Synchronized fun ask(offer:Offer,now:Long):Boolean {
     if(owner.isBlank() || closed || active!=null || offer.profile.isBlank() || now>=offer.expires)return false
@@ -28,7 +30,11 @@ internal class WakeScreenConsent(private val owner:String) {
     close()
     return true
   }
-  @Synchronized fun dismiss(turn:String) { if(turn==owner)close() }
+  @Synchronized fun dismiss(turn:String) {
+    if(turn!=owner || closed)return
+    dismissed=true
+    close()
+  }
   @Synchronized fun close(){
     active=null
     closed=true

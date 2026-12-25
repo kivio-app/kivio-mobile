@@ -1,4 +1,5 @@
 import { corners, innerCorner } from './corners'
+import { ReservePaneSwipe } from './paneGesture'
 import * as Clipboard from 'expo-clipboard'
 import { EditKeys, FoldControls, type FoldTools } from './foldControls'
 import { foldPaste, foldStep, type FoldInputPlan, type Selection } from './foldInput'
@@ -6,9 +7,12 @@ import { useTypingViewport } from './keyboardView'
 import { StarterList, useProjectCard, useStarterPrompts } from './projectSuggestions'
 import type { ProjectSeed } from './projectBrief'
 import type { StarterSeed } from './starterPrompts'
+import { starterPresentation } from './starterMotion'
 import { projectWelcome, welcomeLayout } from './adaptive'
 import { chatFrame, editorHeight, mobileEditor } from './chatLayout'
 import { ComposerHint } from './composerHint'
+import { usePhoneShortcutBar } from './phoneShortcutBar'
+import type { ComposerShortcuts } from './phoneComposerShortcuts'
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Animated,
@@ -49,7 +53,7 @@ import { ChatPaper, ChatGreeting, LivingBot } from './chatWelcome'
 import { useKit } from './kit'
 import { Reply } from './reply'
 import { usePacedText } from './usePacedText'
-import { citedReply } from './phoneCitedReply'
+import { citedReply, pacedReplyText } from './phoneCitedReply'
 import { PhoneSources } from './phoneSources'
 import { ReplyBar } from './replyBar'
 import { ActionMenu, type MenuActions, MotionPress as Pressable } from './phoneMotion'
@@ -239,6 +243,7 @@ export function Item({
   selected,
   disabled,
   long,
+  slide,
 }: {
   leading?: React.ReactNode
   icon?: LucideIcon
@@ -252,6 +257,7 @@ export function Item({
   selected?: boolean
   disabled?: boolean
   long?: Action
+  slide?: Pick<React.ComponentProps<typeof Pressable>, 'delayLongPress' | 'onLongPress' | 'onTouchStart' | 'onTouchMove' | 'onTouchEnd' | 'onTouchCancel'>
 }) {
   const plain = React.useContext(FlatRows)
   const c = useColors()
@@ -263,6 +269,7 @@ export function Item({
       disabled={!onPress || disabled}
       onPress={onPress}
       onLongPress={long}
+      {...(disabled ? undefined : slide)}
       style={({ pressed }) => [
         row,
         {
@@ -322,11 +329,51 @@ export function Item({
   )
 }
 
+function StarterFrame({ motion, children }: {
+  motion: ReturnType<typeof starterPresentation>
+  children: React.ReactNode
+}) {
+  const { target, duration } = motion
+  const [progress] = useState(() => new Animated.Value(target))
+  const [height, measure] = useState(0)
+  React.useLayoutEffect(() => {
+    if (!duration) {
+      progress.setValue(target)
+      return
+    }
+    // Keep the current fraction when an IME transition reverses mid-gesture.
+    const animation = Animated.timing(progress, {
+      toValue: target, duration, easing: Easing.out(Easing.cubic),
+      useNativeDriver: false, isInteraction: false,
+    })
+    animation.start()
+    return () => animation.stop()
+  }, [progress, target, duration])
+  return (
+    <Animated.View
+      pointerEvents={motion.pointerEvents}
+      accessibilityElementsHidden={motion.accessibilityElementsHidden}
+      importantForAccessibility={motion.importantForAccessibility}
+      style={{
+        overflow: 'hidden', width: '100%',
+        height: height ? Animated.multiply(progress, height) : target ? undefined : 0,
+        opacity: progress,
+        transform: [{ translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }) }],
+      }}
+    >
+      <View style={{ flexShrink: 0 }} onLayout={e => measure(Math.ceil(e.nativeEvent.layout.height))}>
+        {children}
+      </View>
+    </Animated.View>
+  )
+}
+
 export function Start({
   onSelect,
   keyboard,
   bot, mascot, portrait,
   visible = true,
+  covered = false,
   project,
   starters,
 }: {
@@ -338,14 +385,16 @@ export function Start({
   mascot?: string
   portrait?: string
   visible?: boolean
+  covered?: boolean
 }) {
   const c = useColors()
-  const { t } = useKit()
+  const { t, reduceMotion } = useKit()
   const { fontScale } = useWindowDimensions()
   const [pane, measure] = useState<{ width: number; height: number }>()
   const plan = projectWelcome(pane, fontScale)
-  const projectCard = useProjectCard(keyboard || !visible ? undefined : project?.seed, project?.fill, plan.compact, undefined, project?.resume)
-  const prompts = useStarterPrompts(keyboard || !visible || projectCard ? undefined : starters?.seed)
+  const motion = starterPresentation(keyboard, covered || !visible, reduceMotion)
+  const projectCard = useProjectCard(project?.seed, project?.fill, plan.compact, undefined, project?.resume, motion.paused)
+  const prompts = useStarterPrompts(projectCard ? undefined : starters?.seed, motion.paused)
   const card = projectCard ?? (prompts && starters && (
     <StarterList prompts={prompts} fill={starters.fill} compact={plan.compact} />
   ))
@@ -404,7 +453,12 @@ export function Start({
         nativeEvent: {
           layout: { width, height },
         },
-      }) => measure((old) => (old?.width === width && old?.height === height ? old : { width, height }))}
+      }) => measure(old => {
+        // Prevent a short IME viewport from replacing the entire card layout
+        // midway through collapse. Rotation still takes effect immediately.
+        if (old?.width === width && (old.height === height || (keyboard && !!card))) return old
+        return { width, height }
+      })}
     >
       <ChatPaper />
       <ScrollView
@@ -412,7 +466,7 @@ export function Start({
           flexGrow: 1,
           alignItems: 'center',
           justifyContent: 'center',
-          paddingBottom: keyboard || inline || columns ? 0 : 12,
+          paddingBottom: (keyboard && !card) || inline || columns ? 0 : 12,
         }}
         keyboardShouldPersistTaps="handled"
         bounces={false}
@@ -434,14 +488,16 @@ export function Start({
               {greeting}
               {actions}
             </View>
-            <View style={{ flex: 1 }}>{card}</View>
+            <View style={{ flex: 1 }}><StarterFrame motion={motion}>{card}</StarterFrame></View>
           </View>
         ) : (
           <>
             {greeting}
             {card && (
-              <View style={{ width: '100%', maxWidth: 466, paddingHorizontal: 16, marginTop: inline ? 3 : 13 }}>
-                {card}
+              <View style={{ width: '100%', maxWidth: 466, paddingHorizontal: 16 }}>
+                <StarterFrame motion={motion}>
+                  <View style={{ paddingTop: inline ? 3 : 13 }}>{card}</View>
+                </StarterFrame>
               </View>
             )}
             {actions}
@@ -482,8 +538,11 @@ export function Message({
 }) {
   const c = useColors()
   const { t } = useKit()
-  const { text, reviewing, streaming, hideActions } = phoneReplyContent(turn, inReview, running, live)
-  const pacedText = usePacedText(text, streaming)
+  const { text: replyText, reviewing, streaming, inlineError, hideActions, stage } = phoneReplyContent(turn, inReview, running, live)
+  // The image card supplies its own progress and status. Preserve the more
+  // detailed native explanations for cancellation and failure.
+  const text = turn.art && children && ['review', 'running', 'done'].includes(turn.art.status) ? '' : replyText
+  const pacedText = pacedReplyText(usePacedText(text, streaming), text)
   const entered = useRef(running)
   const presentation = React.useMemo(
     () => present(pacedText, streaming, turn.marked, turn.servings),
@@ -536,9 +595,9 @@ export function Message({
   }, [running, turn.recordId, turn.metrics])
   const result = turn.draft?.text || presentation.plain
   const cited = React.useMemo(
-    () => streaming || !text || turn.error ? undefined
+    () => !text || turn.error ? undefined
       : citedReply(presentation.body, presentation.suffix, citationTurn(turn, live, activity)),
-    [streaming, text, presentation.body, presentation.suffix, turn, live, activity],
+    [text, presentation.body, presentation.suffix, turn, live, activity],
   )
   const replyBody = cited?.body ?? presentation.body
   const replySuffix = cited?.suffix ?? presentation.suffix
@@ -613,7 +672,7 @@ export function Message({
         )}
         {!inReview && (!turn.task || turn.reported || !children || (activity && !!(activity.length || turn.activity?.length))) && (
           <ToolCards
-            key={turn.recordId || turn.task}
+            key={'tools:' + (turn.recordId || turn.task || '')}
             turn={turn}
             activity={activity}
             paused={paused}
@@ -624,15 +683,17 @@ export function Message({
             save={book && (!actions || actions.includes('skill')) ? () => click('skill', '') : undefined}
           />
         )}
-        {!inReview && running && !text && !activity?.length && !live?.activity?.length && (
+        {stage !== undefined && !paused && !activity?.length && (
           <View style={[row, { gap: 10 }]}>
             <LivingBot size={26} working mascot={mascot} portrait={portrait} />
-            <Text style={{ color: c.sub }}>{live?.stage || t('正在思考…', 'Thinking…')}</Text>
+            <Text accessibilityLiveRegion="polite" style={{ color: c.sub, flexShrink: 1 }}>
+              {stage || t('正在思考…', 'Thinking…')}
+            </Text>
           </View>
         )}
-        {turn.error && (
+        {inlineError && (
           <Pressable onPress={() => click('repeat', prompt)}>
-            <Text style={{ color: c.sub, lineHeight: 22 }}>{turn.error}</Text>
+            <Text style={{ color: c.sub, lineHeight: 22 }}>{inlineError}</Text>
             <Text style={{ color: c.blue, paddingTop: 8 }}>{t('重新编辑', 'Edit')}</Text>
           </Pressable>
         )}
@@ -659,8 +720,9 @@ export function Message({
             onServe={(servings) => changeView('replyView', JSON.stringify({ servings }))}
             focus={turn.chartIndex}
             table={turn.chartTable}
-            onPlot={(index, table) =>
-              changeView('replyView', JSON.stringify({ chartIndex: index, chartTable: table }))
+            baseline={turn.chartBase}
+            onPlot={(index, table, base) =>
+              changeView('replyView', JSON.stringify({ chartIndex: index, chartTable: table, chartBase: base }))
             }
             initial={turn.marked}
             onMark={(items) => changeView('mark', JSON.stringify(items))}
@@ -675,8 +737,8 @@ export function Message({
             streaming={streaming}
           />
         )}
-        {cited && <PhoneSources
-          key={turn.recordId || turn.task}
+        {cited && !streaming && <PhoneSources
+          key={'sources:' + (turn.recordId || turn.task || '')}
           sources={cited.sources}
           showSingle={reviewing || turn.completed === false}
         />}
@@ -805,12 +867,14 @@ function DraftStop({ visible, stop }: { visible: boolean; stop: Action }) {
 
 export function Composer({
   fold,
+  shortcuts,
   keyboard,
   inputRef,
   state,
   input,
   set,
   doc,
+  imageAttachment,
   remove,
   edit,
   add,
@@ -830,6 +894,7 @@ export function Composer({
   maxLength = 8000,
 }: {
   fold?: Pick<FoldTools, 'reader' | 'tools'> & { plan: FoldInputPlan; chat?: string }
+  shortcuts?: ComposerShortcuts
   followUp?: 'queue' | 'guide'
   alternate?: Action
   allowDocument?: boolean
@@ -844,6 +909,7 @@ export function Composer({
   input: string
   set: (v: string) => void
   doc?: Document
+  imageAttachment?: React.ReactNode
   remove: Action
   edit: Action
   add: MenuActions
@@ -857,6 +923,7 @@ export function Composer({
   const c = useColors()
   const { width, fontScale } = useWindowDimensions()
   const { usable } = useTypingViewport()
+  const reserveSwipe = React.useContext(ReservePaneSwipe)
   const active = state.active
   const canSend = (!!input.trim() || (allowDocument && !!doc)) && !locked && !recording
   const sendingLater = !!followUp && canSend
@@ -878,9 +945,14 @@ export function Composer({
   const editing = !!fold && (keyboard || focused)
   const isRow = editing && fold.plan.keys === 'row'
   const isInline = editing && fold.plan.keys === 'inline'
-  const area = dock - editor - 16 - (isRow ? 49 : 0)
+  const { bar, move } = usePhoneShortcutBar(
+    focused && !active && !locked && !recording && !followUp ? shortcuts : undefined,
+    input, set, selectRange,
+  )
+  const area = dock - editor - 16 - (isRow ? 49 : 0) - (bar ? 60 : 0)
   function selectRange(start: number, end = start) {
     selection.current = { start, end }
+    move(selection.current)
     inputRef.current?.setSelection(start, end)
   }
   async function paste() {
@@ -989,6 +1061,7 @@ export function Composer({
         />
       )}
       {isRow && !fold.plan.shelf && <EditKeys side="both" {...editKeys} />}
+      {bar}
       <Animated.View
         onLayout={fold ? (e) => measureEditor(Math.ceil(e.nativeEvent.layout.height)) : undefined}
         style={[
@@ -1073,6 +1146,7 @@ export function Composer({
               />
             </View>
           )}
+          {imageAttachment}
           {!!doc && (
             <View
               style={[row, { backgroundColor: c.pill, paddingLeft: 12, borderRadius: innerCorner(corners.card, 5), gap: 8, margin: 5 }]}
@@ -1110,13 +1184,11 @@ export function Composer({
             <View style={{ flex: 1, minWidth: 0, justifyContent: 'center' }}>
               <TextInput
                 ref={inputRef}
-                onSelectionChange={
-                  fold
-                    ? (e) => {
-                        selection.current = e.nativeEvent.selection
-                      }
-                    : undefined
-                }
+                onTouchStart={reserveSwipe}
+                onSelectionChange={(e) => {
+                  selection.current = e.nativeEvent.selection
+                  move(selection.current)
+                }}
                 disableFullscreenUI
                 onFocus={() => updateFocus(true)}
                 onBlur={() => updateFocus(false)}

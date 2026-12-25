@@ -7,8 +7,11 @@ import org.json.JSONObject
  * submission and a visible result page can occur independently. A result
  * page can inform replanning but never authorizes editing or proves a post. */
 internal class PostAttempts {
-  private data class Edit(val window:Int,val value:String,val attempted:Boolean=false)
-  private data class Attempt(val value:String,val submitted:Boolean,val result:Boolean)
+  private data class Edit(val window:Int,val value:String,val goal:String,val attempted:Boolean=false)
+  private data class Attempt(val value:String,val submitted:Boolean,val result:Boolean,val app:String,val goal:String,
+                             val empty:Boolean=false,val leads:Set<Int> = emptySet()){
+    fun matches(app:String,goal:String)=this.app==app && this.goal==goal
+  }
   private var typed:Edit?=null
   private val terms=linkedMapOf<String,Attempt>()
   private var excerpt:String?=null
@@ -22,20 +25,31 @@ internal class PostAttempts {
   // Copy immutable submission/result receipts, never the editor, a draft,
   // page excerpts or future controls. Old callbacks keep their own copy.
   @Synchronized fun receipts()=PostAttempts().also{next->
-    next.terms.putAll(terms)
+    for((key,attempt) in terms)next.terms[key]=attempt.copy(empty=false,leads=emptySet())
     next.submittedCount=submittedCount
   }
 
-  private fun remember(value:String,submitted:Boolean){
+  private fun remember(value:String,submitted:Boolean,app:String,goal:String){
     val key=PublicQuery.key(value)
-    val prior=terms[key]
+    val prior=terms[key]?.takeIf{it.matches(app,goal)}
     if(!submitted && prior!=null){
       terms[key]=prior.copy(result=true)
       return
     }
     terms.remove(key)
     if(terms.size>=6)terms.remove(terms.keys.first())
-    terms[key]=Attempt(value,submitted,!submitted || prior?.result==true)
+    terms[key]=Attempt(value,submitted,!submitted || prior?.result==true,app,goal)
+  }
+
+  private fun verified(app:String,goal:String)=terms.values.filter{
+    it.matches(app,goal) && (it.submitted || it.result) && PublicQuery.allowed(app,goal,it.value)
+  }
+
+  // A submission followed by the matching results is one query. Merely
+  // entering text or tapping a suggestion cannot increase coverage.
+  @Synchronized fun distinctQueries(app:String,goal:String):List<String>{
+    if(!PublicQuery.supports(app,goal))return emptyList()
+    return verified(app,goal).map{it.value}.distinctBy(PublicQuery::attemptKey)
   }
 
   companion object {
@@ -62,11 +76,15 @@ internal class PostAttempts {
        !PublicQuery.supports(page.app,goal))return
     // A feed count may change while both trees still prove the same
     // search. Keep the stricter full text and row check for quotations.
+    var leads=emptySet<Int>()
     if(page.text==before.text && page.rows==before.rows && PostExcerpt.scoped(before,goal)){
       val current=PostExcerpt.cards(page,goal)
       if(current.isNotEmpty()){
         val previous=PostExcerpt.cards(before,goal).map{it.lead}.toSet()
         val stable=current.filter{it.lead in previous}
+        // Compare only for a planning hint. A changing relative time on
+        // the same short excerpt does not make another independent source.
+        leads=stable.map{(it.lead.author.lowercase() to it.lead.text).hashCode()}.toSet()
         leadGoal=goal
         for(card in stable){
           earlier.add(card.lead)
@@ -86,8 +104,13 @@ internal class PostAttempts {
     if(key!=PublicQuery.key(previous))return
     val late=link?.delayed(page,goal,current)?.takeIf{key !in terms && PostExcerpt.scoped(before,goal) &&
       before.searchFeedback==page.searchFeedback}
-    val value=terms[key]?.value?:typed?.value?.takeIf{PublicQuery.key(it)==key}?:late?:requestedTerm(current,page.app,goal)?:return
-    remember(value,false)
+    val value=terms[key]?.takeIf{it.matches(page.app,goal)}?.value?:
+      typed?.takeIf{it.goal==goal && PublicQuery.key(it.value)==key}?.value?:late?:requestedTerm(current,page.app,goal)?:return
+    remember(value,false,page.app,goal)
+    val attempt=terms.getValue(key)
+    val empty=page.searchFeedback==SearchFeedback.EMPTY && before.searchFeedback==SearchFeedback.EMPTY &&
+      page.selectedTabs==before.selectedTabs && PostExcerpt.publicHeaders(before) && PostExcerpt.publicHeaders(page)
+    terms[key]=attempt.copy(empty=empty,leads=(attempt.leads+leads).toList().takeLast(12).toSet())
     if(late!=null)confirmed(late)
   }
 
@@ -95,25 +118,41 @@ internal class PostAttempts {
   // and a submitted search are not evidence that a post was found.
   @Synchronized fun feedback(page:ObservedPage,goal:String):JSONObject? {
     if(!PostNavigation.safe(page) || !PublicQuery.supports(page.app,goal))return null
-    val allowed=terms.values.filter{PublicQuery.allowed(page.app,goal,it.value)}
+    val allowed=verified(page.app,goal)
+    val queries=allowed.map{it.value}.distinctBy(PublicQuery::attemptKey)
     return JSONObject().put("feedback",page.searchFeedback.name).apply{
       fun include(name:String,values:List<String>){if(values.isNotEmpty())put(name,JSONArray(values))}
+      put("distinctQueryCount",queries.size)
+      include("termHints",PublicQuery.termHints(page.app,goal,queries))
       include("observedTerms",allowed.filter{it.result}.map{it.value})
       include("submittedTerms",allowed.filter{it.submitted}.map{it.value})
-      typed?.takeIf{it.window==page.window && PublicQuery.key(it.value) !in terms &&
+      include("emptyTerms",allowed.filter{it.empty}.takeLast(2).map{it.value})
+      // Hashes can inform planning, never approve a source, suppress an
+      // action, or leave this task. A new lead clears the overlap hint.
+      val prior=mutableSetOf<Int>()
+      val same=allowed.distinctBy{PublicQuery.attemptKey(it.value)}.filter{attempt->
+        val repeated=!attempt.empty && attempt.leads.isNotEmpty() && prior.containsAll(attempt.leads)
+        prior.addAll(attempt.leads)
+        repeated
+      }
+      include("sameLeadTerms",same.takeLast(2).map{it.value})
+      typed?.takeIf{it.goal==goal && it.window==page.window && PublicQuery.key(it.value) !in terms &&
         PublicQuery.allowed(page.app,goal,it.value)}?.let{
           put(if(it.attempted)"unconfirmedSearch" else "enteredOnly",it.value)
         }
     }
   }
 
-  @Synchronized fun tried(value:String)=PublicQuery.key(value) in terms ||
-    typed?.let{it.attempted && PublicQuery.key(it.value)==PublicQuery.key(value)}==true
+  @Synchronized fun tried(value:String):Boolean{
+    val key=PublicQuery.attemptKey(value)
+    return terms.values.any{PublicQuery.attemptKey(it.value)==key} ||
+      typed?.let{it.attempted && PublicQuery.attemptKey(it.value)==key}==true
+  }
 
   // A populated editor has not yet submitted a search. Keep its display
   // receipt separate from both the submission and the eventual result.
   @Synchronized fun entered(landing:PostSearchLink.Landing){
-    typed=Edit(landing.window,landing.field.context)
+    typed=Edit(landing.window,landing.field.context,landing.goal)
   }
 
   /** Accept only a matching pair of live app result headers. A link never
@@ -121,7 +160,7 @@ internal class PostAttempts {
   @Synchronized fun observeLink(link:PostSearchLink,page:ObservedPage,goal:String):String? {
     val term=link.observe(page,goal)?:return null
     typed=null
-    remember(term,false)
+    remember(term,false,page.app,goal)
     return term
   }
 
@@ -138,7 +177,7 @@ internal class PostAttempts {
     typed=edit.copy(attempted=true)
   }
   private fun matchingKey(page:ObservedPage,step:Decision,goal:String):Edit? {
-    val edit=typed?.takeIf{!it.attempted && it.window==page.window}?:return null
+    val edit=typed?.takeIf{!it.attempted && it.goal==goal && it.window==page.window}?:return null
     if(step.type!="tap" || !PostNavigation.safe(page) || !PublicQuery.supports(page.app,goal) ||
        !PublicQuery.allowed(page.app,goal,edit.value))return null
     val field=page.nodes.singleOrNull{it.kind=="search"}?.takeUnless{it.inCollection}?:return null
@@ -153,7 +192,7 @@ internal class PostAttempts {
       val field=page.nodes.singleOrNull{it.kind=="search"}?.takeUnless{it.inCollection}?:return null
       if(field.id!=step.id)return null
       typed=step.value.takeIf{PublicQuery.allowed(page.app,goal,it) &&
-        ScreenPrivacy.scrub(it)==it && !ScreenPrivacy.sensitiveCaption.containsMatchIn(it)}?.let{Edit(page.window,it)}
+        ScreenPrivacy.scrub(it)==it && !ScreenPrivacy.sensitiveCaption.containsMatchIn(it)}?.let{Edit(page.window,it,goal)}
       return typed?.value
     }
     val edit=matchingKey(page,step,goal)?:return null
@@ -168,7 +207,7 @@ internal class PostAttempts {
     val query=edit.value
     typed=null
     submittedCount++
-    remember(query,true)
+    remember(query,true,page.app,goal)
     return query
   }
 

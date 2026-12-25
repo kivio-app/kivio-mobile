@@ -70,6 +70,66 @@ class ModelResearchTest {
     assertTrue("Final finding 173" in result.render(4000))
     assertTrue(reader.requests.isEmpty())
   }
+  @Test fun ordinaryReadsFinishShortSentencesInBothDocumentsBeforeAskingForASelection(){
+    assertFalse(q.requireBody)
+    assertTrue(ModelResearch.RULE.toByteArray().size<=4800)
+    val e=Engine{packet->
+      assertTrue(packet.toString().toByteArray().size<=23_850)
+      if(packet.getJSONArray("attempts").length()==1)"""{"read":[1,2]}"""
+      else{
+        val sources=packet.getJSONArray("sources")
+        assertEquals(2,sources.length())
+        for(i in 0..1){
+          val row=sources.getJSONObject(i)
+          val label="研究 "+row.getInt("id")
+          assertTrue(row.getString("body").endsWith(label+" 每单位为 7.125 美元。"))
+          assertTrue(row.getBoolean("canReadMore"))
+          assertFalse(row.getBoolean("sourceTruncated"))
+        }
+        """{"use":[{"id":1,"quote":"研究 1"},{"id":2,"quote":"研究 2"}]}"""
+      }
+    }
+    var reads=0
+    e.read={items->
+      reads++
+      val hits=items.map{source->
+        val start=("。研究 "+source.label.last()).padStart(3200,'文')
+        val html="<main>"+start+" 每单位为 7.125 美元。未展示的其他内容。</main>"
+        checkNotNull(PublicDocument.observe(source,html){error("blocked")}).hit
+      }
+      PublicPage(q.source,q.text,hits)
+    }
+    val result=TaskResearch.reviewAll(listOf(q),listOf(page(hit(1),hit(2))),e,5000,null).single()
+    assertTrue(result.verified)
+    assertEquals(1,reads)
+    assertEquals(2,e.packets.size)
+    val rendered=result.render(1000)
+    for(i in 1..2){
+      assertTrue(hit(i).url in rendered)
+      assertTrue("研究 "+i+" 每单位为 7.125 美元。" in rendered)
+    }
+    assertFalse("未展示" in rendered)
+  }
+
+  @Test fun aFinalSelectionCanKeepAnEarlierSentenceButCannotPromoteASkippedPassage(){
+    val sentence="The opening figure was 23.75 units."
+    val doc=hit(1,"Background. ".repeat(100)+sentence+" Other data. ".repeat(100)).copy(
+      remainingText="Unreviewed material".padEnd(2500,'x')+"Last paragraph.")
+    val e=Engine{packet->when{
+      packet.optBoolean("selectionOnly")->{
+        assertTrue(sentence in packet.getJSONArray("sources").getJSONObject(0).getString("body"))
+        """{"use":[{"id":1,"quote":"23.75 units"}]}"""
+      }
+      packet.getJSONArray("attempts").length()==1->"""{"readMore":{"id":1,"passage":3}}"""
+      else->"{}"
+    }}
+    val result=TaskResearch.reviewAll(listOf(q),listOf(page(doc)),e,5000,null).single()
+    assertTrue(result.verified)
+    assertEquals(listOf("23.75 units"),result.hits.single().passages?.saved)
+    assertTrue(sentence in result.render(500))
+    assertFalse("Unreviewed" in result.hits.single().body)
+    assertTrue(e.requests.isEmpty())
+  }
   @Test fun readingTheEndPreservesEarlierFindingsAndNeverIncludesSkippedMaterial(){
     val source=hit(1,"Intro "+"x".repeat(2500)+" Original date 1972.").copy(
       remainingText="a".repeat(1200)+"Middle event in May."+"b".repeat(1280)+
@@ -254,6 +314,133 @@ class ModelResearchTest {
     val body=partial.forAnswer().render(7000)
     assertTrue("Closing fact." in body && "Unselected preview" !in body)
   }
+  @Test fun ordinaryFailedReadsCanLeadToAModelChosenIndexChange(){
+    val first=page(hit(1,snippet="Preview one"),hit(2,snippet="Preview two"))
+    val route=SearchRoute.global().apply{
+      remember(first.hits)
+      note(q.text,SearchRoute.Engine.PARALLEL)
+    }
+    var step=0
+    val e=Engine{packet->when(++step){
+      1->"""{"read":[1]}"""
+      2->"""{"read":[2]}"""
+      3->"{}"
+      4->{
+        assertTrue(packet.has("feedback") && packet.getBoolean("canSwitchIndex"))
+        assertFalse(packet.getBoolean("requireBody"))
+        val attempts=packet.getJSONArray("attempts")
+        assertEquals(3,attempts.length())
+        for(i in 1..2)assertEquals("DOCUMENT_UNVERIFIED",attempts.getJSONObject(i).getString("issue"))
+        """{"otherIndex":true}"""
+      }
+      else->"""{"use":[3]}"""
+    }}
+    val reads=mutableListOf<String>()
+    e.read={items->
+      reads+=items.single().url
+      page().copy(unavailable=PublicLookup.Failure.DOCUMENT_UNVERIFIED.description)
+    }
+    e.fetch={page(hit(3,"Published observation"))}
+    val budget=ModelResearch.Budget(listOf(q))
+    val answer=ModelResearch(q,e,budget,{true},route){_,_->}.run(first)
+    assertEquals(5,step)
+    assertEquals(first.hits.map{it.url},reads)
+    assertTrue(e.requests.single().otherIndex && !e.requests.single().allowService)
+    assertEquals(AgentContext.MAX_REPLANS-3,budget.remaining())
+    assertTrue(answer.verified && answer.selectedByModel)
+    assertEquals(hit(3).url,answer.hits.single().url)
+  }
+  @Test fun aPreviewSelectionOrInvalidQuoteCanBeCorrectedWithoutOpeningAnOriginal(){
+    val goal="只看摘要，查阅展览时间"
+    val search=PublicSearch.planned(GoalStep("search","网页","exhibition hours",goal),goal)
+    val preview=hit(1,snippet="展览周三下午开放。")
+    for(action in listOf("""{"use":[1]}""","""{"excerpts":[{"id":1,"quote":"周四下午开放"}]}""",
+        """{"excerpts":[{"id":2,"quote":"周三下午开放"}]}""")){
+      var reads=0
+      val e=Engine{packet->
+        if(!packet.has("feedback"))action else{
+          assertTrue("excerpts" in packet.getString("feedback"))
+          assertEquals(goal,packet.getString("goal"))
+          """{"excerpts":[{"id":1,"quote":"周三下午开放"}]}"""
+        }
+      }
+      e.read={reads++;null}
+      val source=PublicPage(search.source,search.text,listOf(preview))
+      val out=TaskResearch.reviewAll(listOf(search),listOf(source),e,5000,null).single()
+      assertTrue(out.answerSupported && !out.verified && !out.hasReadableContent)
+      assertEquals(2,e.packets.size)
+      assertEquals(0,reads)
+      assertTrue(e.requests.isEmpty())
+    }
+  }
+  @Test fun anInvalidExcerptOrOnlyAPreviewIdCanStillSelectTheBodyOnce(){
+    val first=page(hit(1,snippet="Short preview"),hit(2,snippet="Not read"))
+    for(action in listOf("""{"use":[2]}""","""{"excerpts":[{"id":1,"quote":"Not in this source"}]}""")){
+      var step=0
+      val e=Engine{packet->when(++step){
+        1->"""{"read":[1]}"""
+        2->action
+        else->{
+          assertTrue(packet.getBoolean("selectionOnly"))
+          assertEquals(1,packet.getJSONArray("sources").length())
+          """{"use":[1]}"""
+        }
+      }}
+      var reads=0
+      e.read={reads++;page(it.single().copy(body="Actual source text"))}
+      val out=TaskResearch.reviewAll(listOf(q),listOf(first),e,5000,null).single()
+      assertTrue(out.verified && out.selectedByModel && !out.answerSupported)
+      assertEquals("Actual source text",out.hits.single().body)
+      assertEquals(3,step)
+      assertEquals(1,reads)
+      assertTrue(e.requests.isEmpty())
+    }
+  }
+  @Test fun decliningAnIrrelevantBodyReopensOrdinarySearchOnlyOnce(){
+    val first=page(hit(1,snippet="Old report"),hit(2,snippet="Another possible source"))
+    for(retry in listOf(true,false)){
+      var step=0
+      val e=Engine{packet->when(++step){
+        1->"""{"read":[1]}"""
+        2->"{}"
+        3->{
+          assertTrue(packet.getBoolean("selectionOnly"))
+          if(retry)"""{"use":[2]}""" else "{}"
+        }
+        4->{
+          assertTrue(packet.has("feedback") && !packet.optBoolean("selectionOnly"))
+          if(retry)"""{"query":"updated report"}""" else "{}"
+        }
+        else->"""{"use":[3]}"""
+      }}
+      e.read={page(it.single().copy(body="Out of date"))}
+      e.fetch={PublicPage(it.source,it.text,listOf(hit(3,"Current publication")))}
+      val out=TaskResearch.reviewAll(listOf(q),listOf(first),e,5000,null).single()
+      assertEquals(retry,out.verified)
+      assertEquals(if(retry)5 else 4,step)
+      if(retry)assertEquals("updated report",e.requests.single().text)
+      else{
+        assertTrue(e.requests.isEmpty())
+        assertFalse(out.answerSupported || out.selectedByModel)
+        assertEquals("Out of date",out.hits.first().body)
+      }
+    }
+  }
+  @Test fun failedReadsNeverForceARequestOrOverrideADenial(){
+    for(reason in listOf(PublicLookup.Failure.DOCUMENT_TIMEOUT,PublicLookup.Failure.CHALLENGE,
+        PublicLookup.Failure.BLOCKED)){
+      var reads=0
+      val e=Engine{packet->if(packet.getJSONArray("attempts").length()==1)"""{"read":[1]}""" else "{}"}
+      e.read={reads++;page().copy(unavailable=reason.description)}
+      val first=page(hit(1,snippet="Preview"),hit(2,snippet="Do not fetch automatically"))
+      val out=TaskResearch.reviewAll(listOf(q),listOf(first),e,5000,null).single()
+      assertEquals(if(reason.blocksAlternatives)2 else 3,e.packets.size)
+      assertEquals(1,reads)
+      assertTrue(e.requests.isEmpty())
+      assertFalse(out.verified || out.selectedByModel || out.answerSupported)
+      assertEquals(reason,PublicLookup.Failure.from(out))
+    }
+  }
   @Test fun aLaterFailureDoesNotEraseEarlierSourcesOrCreateNewOnes(){
     val first=page(hit(1,snippet="initial observation"))
     val e=Engine{if(it.getJSONArray("attempts").length()==1)"""{"query":"市场中间价"}""" else """{"use":[999]}"""}
@@ -268,6 +455,137 @@ class ModelResearchTest {
       assertTrue(x.requests.isEmpty())
     }
   }
+  @Test fun siteSearchAndIndexChangesRequireExplicitInScopeChoices(){
+    val route=SearchRoute.global()
+    val known=hit(1,snippet="Details at another site")
+    route.remember(listOf(known))
+    route.note(q.text,SearchRoute.Engine.EXA)
+    for(proposal in listOf(
+      """{"searchSite":{"id":999,"query":"report"}}""",
+      """{"searchSite":{"id":1,"query":"private messages"}}""",
+      """{"searchSite":{"id":1,"query":"site:another.dev report"}}""",
+      """{"searchSite":{"id":1,"query":"report","host":"another.dev"}}""",
+      JSONObject().put("query",q.text).toString()
+    )){
+      val e=Engine{when{
+        it.getJSONArray("sources").getJSONObject(0).has("body")->"""{"use":[1]}"""
+        it.has("feedback")->"""{"read":[1]}"""
+        else->proposal
+      }}
+      e.read={PublicPage(q.source,q.text,listOf(it.single().copy(body="Publication")))}
+      val budget=ModelResearch.Budget(listOf(q))
+      assertTrue(ModelResearch(q,e,budget,{true},route){_,_->}.run(page(known)).verified)
+      assertTrue(proposal,e.requests.isEmpty())
+      assertTrue(proposal,e.packets[1].has("feedback"))
+      assertEquals(AgentContext.MAX_REPLANS-1,budget.remaining())
+    }
+    route.stoppedDocuments["publisher.dev"]=PublicLookup.Failure.DOCUMENT_RESTRICTED
+    val e=Engine{
+      assertFalse(it.getJSONArray("sources").getJSONObject(0).has("canSearchSite"))
+      """{"searchSite":{"id":1,"query":"report"}}"""
+    }
+    ModelResearch(q,e,ModelResearch.Budget(listOf(q)),{true},route){_,_->}.run(page(known))
+    assertTrue(e.requests.isEmpty())
+  }
+
+  @Test fun aWrongPublisherAndAnUnselectedOverviewCannotStandInForTheRequiredReport(){
+    val step=GoalStep("search","网页","sample experiences","实际使用者的报告",requiredSite="forum.dev")
+    val query=PublicSearch.planned(step,"在 forum.dev 查实际使用者的报告")
+    val wrong=PublicHit("Review","https://forum.dev.other.dev/user",body="Wrong site")
+    val intro=PublicHit("Introduction","https://forum.dev/intro",body="Unrelated project overview")
+    val initial=PublicPage(query.source,query.text,listOf(wrong,intro))
+    val e=Engine{packet->
+      assertEquals("forum.dev",packet.getString("site"))
+      assertFalse("Wrong site" in packet.toString())
+      "{}"
+    }
+    val partial=TaskResearch.reviewAll(listOf(query),listOf(initial),e,5000,null).single()
+    assertTrue(e.packets.any{it.optBoolean("selectionOnly")})
+    assertTrue(e.packets.last().has("feedback") && !e.packets.last().optBoolean("selectionOnly"))
+    for(p in listOf(partial,initial.copy(requiredSite="forum.dev",selectedByModel=true))){
+      assertFalse(p.answerSupported || p.verified)
+      assertTrue(p.forAnswer().hits.isEmpty())
+      val reply=HostedSearchReply(p,true).resolvePublic(JSONObject(),{true}){error("Irrelevant summary")}
+      assertFalse(reply.getBoolean("completed"))
+      assertTrue("forum.dev" in reply.getString("text"))
+      assertFalse("overview" in reply.toString() || reply.has("snapshot"))
+    }
+  }
+
+  @Test fun refusingAnIntroductionRestoresTheSearchToolsWithinTheSameSource(){
+    val step=GoalStep("search","网页","Atlas views","核实用户评价",requiredSite="forum.dev")
+    val query=PublicSearch.planned(step,"请在 forum.dev 核实用户对 Atlas 的评价")
+    val intro=PublicHit("Introduction","https://forum.dev/intro",body="Atlas project overview")
+    val review=PublicHit("Review","https://forum.dev/post",body="I found Atlas helpful for reading long papers.")
+    val first=PublicPage(query.source,query.text,listOf(intro))
+    val reader=Engine{packet->
+      when{
+        packet.getJSONArray("attempts").length()==2->"""{"use":[2]}"""
+        packet.optBoolean("selectionOnly")->"{}"
+        packet.has("feedback")->"""{"query":"Atlas 体验"}"""
+        else->"{}"
+      }
+    }
+    reader.fetch={next->PublicPage(next.source,next.text,listOf(review))}
+    val out=TaskResearch.reviewAll(listOf(query),listOf(first),reader,5000,null).single()
+    assertTrue(reader.packets.any{it.optBoolean("selectionOnly")})
+    assertEquals("site:forum.dev Atlas 体验",reader.requests.single().text)
+    assertEquals(review,out.hits.single())
+    assertTrue(out.verified && out.selectedByModel)
+    assertFalse("overview" in out.render(1000))
+  }
+
+  @Test fun twoRequiredSourcesStayIndependentAndAnExactSnippetCanSupportOneOfThem(){
+    val steps=listOf("reviews.dev","discuss.dev").map{site->
+      GoalStep("search","网页","Atlas feedback","Read public opinions",requiredSite=site)
+    }
+    val queries=steps.map{PublicSearch.planned(it,"Compare reviews.dev and discuss.dev for Atlas")}
+    val good=PublicHit("Review","https://forum.reviews.dev/one","Atlas opens quickly in my tests.")
+    val wrong=PublicHit("About","https://atlas.dev/about",body="Overview of Atlas")
+    val first=queries.map{PublicPage(it.source,it.text,listOf(wrong,good))}
+    val reader=object:TaskResearch.Engine{
+      override fun cancel(){}
+      override fun search(queries:List<PublicLookup.Query>):List<PublicPage> = error("Unexpected request")
+      override fun review(input:String):String{
+        val packet=JSONObject(input)
+        assertFalse("Overview of Atlas" in input)
+        if(packet.getString("site")=="discuss.dev"){
+          assertEquals(0,packet.getJSONArray("sources").length())
+          return "{}"
+        }
+        return """{"excerpts":[{"id":1,"quote":"opens quickly in my tests"}]}"""
+      }
+    }
+    val results=TaskResearch.reviewAll(queries,first,reader,5000,null)
+    assertTrue(results[0].answerSupported && !results[0].verified)
+    assertNull(results[0].sourceGap(false))
+    assertTrue(results[1].hits.isEmpty() && results[1].sourceGap(true)!=null)
+    val evidence=GoalEvidence().apply{results.forEach{add(it)}}
+    val text=evidence.render(2000)
+    assertTrue("opens quickly" in text && "discuss.dev" in text)
+    assertFalse("Overview of Atlas" in text || "atlas.dev/about" in text)
+  }
+
+  @Test fun theReviewerCanReturnAMissingSourceToTheParentWithoutGrantingAnyAction(){
+    val step=GoalStep("search","网页","Atlas","核实指定社区中真实体验")
+    val target=PublicSearch.planned(step,"核实社区对 Atlas 的评价")
+    val overview=PublicPage(target.source,target.text,listOf(hit(1,"Project overview")))
+    val reader=Engine{packet->
+      assertEquals(step.objective,packet.getString("goal"))
+      """{"needsSource":true}"""
+    }
+    val log=RunTrace()
+    val gap=TaskResearch.reviewAll(listOf(target),listOf(overview),reader,5000,log).single()
+    assertTrue(gap.needsSource && gap.sourceGap(false)!=null && reader.requests.isEmpty())
+    assertFalse(gap.verified || gap.answerSupported || gap.selectedByModel)
+    assertEquals(overview.hits,gap.hits)
+    assertTrue(gap.forAnswer().hits.isEmpty())
+    assertFalse(log.snapshot().getJSONObject(0).has("links"))
+    assertFalse("Project overview" in GoalEvidence().apply{add(gap)}.render(2000))
+    val answer=HostedSearchReply(gap,false).resolvePublic(JSONObject(),{true}){error("No summary")}
+    assertFalse(answer.getBoolean("completed") || "Project overview" in answer.toString())
+  }
+
   @Test fun theBudgetIsSharedAndCancellationWins(){
     var i=0
     val e=Engine{"""{"query":"quote """+(++i)+""""}"""}

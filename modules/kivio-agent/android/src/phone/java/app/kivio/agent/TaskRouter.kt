@@ -53,9 +53,15 @@ internal object TaskRouter {
     else -> ""
   }
   private val xLiteral=Regex("(?<![a-zA-Z0-9_])[Xx](?![a-zA-Z0-9_])")
+  fun canReadPosts(target:String,prompt:String,apps:List<TargetApp>):Boolean{
+    if(prompt.length !in 1..280 || !prompt.contains(target,true) || PublicWeb.privateScope(prompt) ||
+       !PublicWeb.Topic(prompt).hasTerms || ScreenPrivacy.scrub(prompt)!=prompt)return false
+    val app=bind(target,apps,prompt)?:return false
+    return PublicQuery.supports(app.packageId,prompt)
+  }
   fun bind(target:String,apps:List<TargetApp>,prompt:String):TargetApp?{
     val wanted=target.trim()
-    if(wanted.isEmpty())return null
+    if(wanted.isEmpty() || AgentContext.qualifiedApps(prompt,wanted).isNotEmpty())return null
     val generic=skills.singleOrNull{it.id==wanted.lowercase()}
     if(generic!=null)return find(generic,apps)
     // Only resolve a model-supplied literal name if the user actually named it.
@@ -72,6 +78,13 @@ internal object TaskRouter {
     if(direct.isNotEmpty())return direct.singleOrNull()
     return null
   }
+
+  // A model checks the names it supplied. Do not substitute the launcher
+  // title or reveal other installed apps when a verified alias matched.
+  fun availableCandidates(proposed:List<String>,apps:List<TargetApp>):List<String> =
+    proposed.distinctBy{it.lowercase()}.take(5).filter{name->
+      MessageChannel.validLabel(name) && bind(name,apps,name)!=null
+    }
 
   // Resolve labels and localized aliases using the same package checks
   // as execution. Only the labels explicitly suggested can be offered.
@@ -93,8 +106,9 @@ internal object TaskRouter {
                  romanize:(String)->String):TaskHelp?{
     for(step in steps){
       if(step.tool !in setOf("phone","open"))continue
-      val target=step.target.trim()
-      if(bind(target,apps,prompt)!=null){
+      val raw=step.target.trim()
+      val target=AgentContext.qualifiedApps(prompt,raw).singleOrNull()?:raw
+      if(bind(raw,apps,prompt)!=null){
         step.lookup?.let{if(!it.grounded(prompt))return TaskHelp.lookup(it.contact,
           if(english)"I couldn’t match that name to your request." else "计划里的名称和你的原话对不上，尚未打开。",english)}
         continue

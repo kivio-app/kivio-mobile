@@ -205,6 +205,7 @@ mod tests {
                 endpoint: endpoint.clone(),
                 effort: Some(if mode == 2 { "high" } else { "low" }.into()),
                 nested_effort: mode == 1,
+                chatgpt: false,
             };
             let result = suggest(p, INPUT, &Notify::new()).await;
             match mode {

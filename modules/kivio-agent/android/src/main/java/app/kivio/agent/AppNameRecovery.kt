@@ -20,11 +20,20 @@ internal class AppNameRecovery {
     if(plan.tail!=null || plan.continues || plan.steps.isEmpty() || plan.steps.any{
         it.tool!="phone" || it.value!="inspect" || it.lookup!=null || it.objective.isBlank()
       })return plan
-    val missing=plan.steps.map{it.target}.distinct().filterNot(alreadyBound)
+    // Restore a user-supplied qualifier before asking whether the shorter
+    // label already resolves. A matching suffix alone proves no identity.
+    val named=plan.steps.map{step->
+      val full=AgentContext.qualifiedApps(prompt,step.target).singleOrNull()
+      if(full==null)step else step.copy(target=full)
+    }
+    if(named.distinct().size!=named.size ||
+       named.map{it.target.lowercase()}.distinct().size!=plan.steps.map{it.target.lowercase()}.distinct().size)return plan
+    val requested=if(named==plan.steps)plan else plan.copy(steps=named)
+    val missing=named.map{it.target}.distinct().filterNot(alreadyBound)
     if(missing.isEmpty() || missing.size>5 || missing.any{
-        !prompt.contains(it,true) || !MessageChannel.validLabel(it) || !LookupTarget.accepts(it) ||
+        !AgentContext.namedApp(prompt,it) || !MessageChannel.validLabel(it) || !LookupTarget.accepts(it) ||
           MessageChannel.from(it)!=null
-      })return plan
+      })return requested
     val local=missing.associateWith(confirmed)
     val first=missing.firstOrNull{local[it]==null}
     if(first!=null){
@@ -33,8 +42,8 @@ internal class AppNameRecovery {
       alternatives=choices.ifEmpty{suggest(first)}.filter{MessageChannel.validLabel(it) &&
         MessageChannel.from(it)==null}.distinctBy{it.lowercase()}.take(5)
     }
-    val steps=plan.steps.map{step->local[step.target]?.let{step.copy(target=it)}?:step}
-    if(steps==plan.steps)return plan
+    val steps=named.map{step->local[step.target]?.let{step.copy(target=it)}?:step}
+    if(steps==named)return requested
     if(steps.map{it.target.lowercase()}.distinct().size!=plan.steps.map{it.target.lowercase()}.distinct().size ||
        steps.distinct().size!=steps.size){alternatives=emptyList();return plan}
     labels=local.values.filterNotNull().distinct()

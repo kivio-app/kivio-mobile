@@ -64,6 +64,25 @@ test('usage is directly below its trigger even in the lower half, unless it cann
   assert.equal(up.left, 90)
   assert.equal(up.edge.bottom, 145)
 })
+
+test('the Bots computer list drops below its header pill and scrolls inside the available pane', () => {
+  for (const { width, height, top, right, y } of [
+    { width: 320, height: 568, top: 26, right: 0, y: 39 },
+    { width: 430, height: 932, top: 59, right: 0, y: 117 },
+    { width: 844, height: 390, top: 0, right: 47, y: 64 },
+    { width: 1194, height: 834, top: 24, right: 620, y: 84 },
+  ]) {
+    const frame = { width, height, insets: { left: 0, right, top, bottom: 24 } }
+    const pill = { x: width - right - 174, y, width: 118, height: 32 }
+    const placement = popupPlacement(frame, pill, 'details', 400, 22 * 64)
+    assert.equal(placement.flip, false)
+    assert.equal(placement.edge.top, y + pill.height + 4)
+    assert.ok(placement.left >= 10 && placement.left + placement.width <= width - right - 10)
+    assert.ok(placement.top + placement.maxHeight <= height - 34)
+    assert.ok(placement.maxHeight >= 2 * 64 && placement.maxHeight < 22 * 64)
+  }
+})
+
 test('insets, split widths and oversized scrolling content stay clear of the edges', () => {
   for (const width of [260, 320, 393, 840, 1024])
     for (const height of [212, 340, 640, 885])

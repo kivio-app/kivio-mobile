@@ -10,8 +10,9 @@ import { applyDisplay, displayChange } from './replyState'
 import { useAndroidImeTop } from './keyboardView'
 import { terminalLayout } from '../development/controls'
 import { WindowContext } from '../development/WindowContext'
-import { usePhonePane, PhonePane } from './phonePane'
+import { usePhonePane, PhonePane, ReservePaneSwipe } from './phonePane'
 import { utf8Bytes } from '../core/libraryRemote'
+import { chatChoices, matchingChat, pastedChat, type ChatSource } from './chatReference'
 import { usePrompt, FullAccess, PromptContent } from './prompts'
 import { PhoneContext, usePhoneSwitch } from './phoneContext'
 import {
@@ -52,6 +53,7 @@ import {
   FolderOpen,
   Globe,
   Image,
+  ImagePlus,
   ListChecks,
   Monitor,
   CloudDownload,
@@ -77,8 +79,8 @@ import {
 } from 'lucide-react-native'
 import {
   phone,
+  type ArtImage,
   type Document,
-  type PhoneBot,
   type PhoneView,
   type Progress,
   type Turn,
@@ -86,9 +88,15 @@ import {
 import { FlowContext, currentDirectory, useDirectory, type Page as FlowPage, type Target } from './flow'
 import { WorkspaceIndex } from './workspaceIndex'
 import { ComputerHome, type ComputerActions } from './computerHome'
-import { homeFor as tabPages, isPhoneRoot, launchPhone } from './phonePlaces'
+import { homeFor as tabPages, isPhoneRoot, launchPhone, rootTab } from './phonePlaces'
 import { Button, Field, useKit, useWindowMetrics, Toggle, Sheet as ControlSheet } from './kit'
 import { PhoneAbout } from './phoneAbout'
+import { ChatGPTUsage, hasChatGPT } from './phoneChatGPT'
+import { ArtAttachment, ArtModelChoices } from './phoneArt'
+import {
+  artReference, artResultImage, artScope, artTextPreview, callArt, createArtSelection, imageProfile, readArtResponse, referenceIssue,
+  type ArtSelection,
+} from './phoneArtState'
 import { Tabletop } from './tabletop'
 import { foldInputPlan, type FoldReader } from './foldInput'
 import { Sparkles } from 'lucide-react-native'
@@ -96,25 +104,28 @@ import type { PhoneSkill, SkillBook } from '../../modules/kivio-agent'
 import { SkillLibrary } from './skillLibrary'
 import { enabledSkills, skillDraft } from './phoneSkills'
 import { canRetryTask } from './phoneVisual'
+import { spokenReply } from './phoneVisualBlock'
 import { historyPanel } from './adaptive'
 import {
   appendTranscript, phoneSession, pruneDrafts, readDraft, sameComposer, voiceOffset, writeDraft, type PhoneDrafts, type PhoneLanding, type LibraryResume,
 } from './phoneDrafts'
 import { useLibrary } from './libraryBrowser'
 import { useDesktopCopies } from './desktopCopies'
-import {type BotWrite, canWriteBot} from '../core/libraryBots'
 import { BookOpen as LibraryBook } from 'lucide-react-native'
 import { PhoneRecall } from './phoneRecall'
 import { ThemeGallery } from './phoneWorkspace'
 import { Bots } from './bots'
-import { phoneCommand, phoneSuggestions } from './phoneShortcuts'
+import { phoneCommand, type PhoneCommand } from './phoneShortcuts'
+import type { ComposerShortcuts } from './phoneComposerShortcuts'
 import { canSwitchChatMode, phoneChatMode, phoneStartRequest } from './phoneChatMode'
 import { mobile } from '../core'
 import {
   awaitingDirectory,
   decideComputer,
   dispatchComputer,
+  dispatchOutcome,
   refreshDestinations,
+  remoteBotTarget,
   mayHandoff,
   resolveOpening,
   resolveWorkspace,
@@ -150,10 +161,10 @@ import { PhonePermissions } from './phonePermissions'
 import { navOnLeft, type PhonePage } from './phoneSelection'
 import { ChatHeader } from './phoneMenus'
 import { NavPill } from './phoneDock'
-import { AppPicker, Providers, ProviderTemplates } from './phoneLists'
+import { AppPicker, Providers } from './phoneLists'
 import { ModelSettings, RolePicker } from './modelRoleList'
 import { assignmentValue, phoneModels } from './modelRoles'
-import { phoneStarters } from './starterPrompts'
+import { phoneStarters, phoneTrayHistory, samePhoneStarterView } from './starterPrompts'
 import { TaskList } from './phoneSchedules'
 import { Browser, Console, Handoff } from './phoneTools'
 
@@ -186,12 +197,11 @@ type Page =
 type Sheet =
   | 'resources'
   | 'chatModel'
-  | 'newModelGroup'
   | 'decision'
   | 'light'
   | 'followUp'
   | 'webSearch'
-  | 'wakeBot'
+  | 'imageModel'
   | 'dispatch'
   | 'access'
   | 'confirmAccess'
@@ -211,6 +221,9 @@ type Entry = {
   action?: 'reveal' | 'submit' | 'background' | 'voice' | 'keyboard' | 'dictated' | 'restore' | 'bots' | 'phoneSetup' | 'schedules' | 'computer'
 }
 const bridge = phone!
+function discardReference(id: string) {
+  void callArt(bridge, 'discard', { id }).catch(() => {})
+}
 const pageTitles = (t: import('./kit').Translate): Record<Page, string> => ({
   skills: t('技能与习惯', 'Skills and habits'),
   chat: t('新建聊天', 'New chat'),
@@ -242,13 +255,12 @@ const modalTitles = (t: import('./kit').Translate): Partial<Record<NonNullable<S
   access: t('操作等级', 'Permissions'),
   dispatch: t('交给电脑', 'Send to computer'),
   resources: t('离线资源', 'Offline resources'),
-  wakeBot: t('默认唤醒', 'Default Bot'),
   chatModel: t('对话模型','Chat model'),
-  newModelGroup: t('新建分组','New group'),
   decision: t('决策模型', 'Planning model'),
   light: t('轻量模型','Lightweight model'),
   followUp: t('任务进行时', 'While a task runs'),
   webSearch: t('网页搜索', 'Web search'),
+  imageModel: t('图片生成模型', 'Image generation model'),
   model: t('切换模型', 'Select a model'),
   mode: t('思考强度', 'Reasoning effort'),
   appearance: t('外观', 'Appearance'),
@@ -526,30 +538,21 @@ function PhoneScreen({
   const labels=pageTitles(t), sheetLabels=modalTitles(t)
   const ask = usePrompt()
   const insets = useSafeAreaInsets()
-  const remoteBotCount = useDirectory().hosts.reduce((count, h) => count + h.bots.length, 0)
+  const [page, setPage] = useState<Page>(initialPage)
+  // A botChat response can arrive after navigation, including another visit
+  // to the same tab. Only the visit which opened the request may navigate.
+  const botVisit = useMemo(() => ({ visible: false }), [page])
+  useLayoutEffect(() => {
+    botVisit.visible = page === 'bots'
+    return () => { botVisit.visible = false }
+  }, [botVisit, page])
   const remoteBotsFlow = useMemo(
     () => ({
       open(target: FlowPage) {
-        if (target.name === 'chat') {
-          desktop({
-            hostId: target.hostId,
-            conversationId: target.conversationId,
-            interactionId: target.interactionId,
-            messageId: target.messageId,
-          })
-        } else if (target.name === 'bot') {
-          desktop({ hostId: target.hostId, phoneBotId: target.id })
-        } else if (target.name === 'item') {
-          desktop({ hostId: target.hostId, phoneBotId: target.botId })
-        } else if (target.name === 'device') {
-          desktop({ hostId: target.hostId })
-        } else if (target.name === 'pair') {
-          desktop({ phonePair: target.scanNow ? 'scan' : true })
-        } else if (target.name === 'link') {
-          desktop({ phonePair: 'link' })
-        } else {
-          go('connections')
-        }
+        if (!botVisit.visible) return
+        const route = remoteBotTarget(target)
+        if (route) desktop(route)
+        else go('connections')
       },
       replace(target: FlowPage) {
         this.open(target)
@@ -563,20 +566,22 @@ function PhoneScreen({
         else if (name === 'Bots') go('bots')
         else go('connections')
       },
-      isVisible: () => true,
+      isVisible: () => botVisit.visible,
     }),
-    [desktop],
+    [desktop, botVisit],
   )
   const [state, setState] = useState<PhoneView>()
   const chatMode = useSyncExternalStore(phoneChatMode.subscribe, phoneChatMode.snapshot)
   const chatOnly = !!(chatMode.selected && state && sameComposer(chatMode.selected, state))
   const [live, setLive] = useState<Progress>()
-  const [page, setPage] = useState<Page>(initialPage)
   const [scheduleFocus,openSchedule]=useState<string>()
   const computerActions:ComputerActions=useRef(null)
   useLayoutEffect(() => phoneSession.visit(page), [page])
   const [sheet, setSheet] = useState<Sheet>(null)
-  const [pendingPC, setPC] = useState<Dispatch>()
+  type ComputerRequest = Dispatch & { current: () => boolean }
+  const [pendingPC, setPC] = useState<ComputerRequest>()
+  const handoffEpoch = useRef(0)
+  const consumedPicker = useRef(new WeakSet<ComputerRequest>())
   const submitted = useRef('')
   const directTurn = useRef<ComputerOrigin | null>(null)
   const ticket = useRef('')
@@ -591,7 +596,9 @@ function PhoneScreen({
   const book = state?.skills
   const skill = !chatOnly && book && manual && manual.scope === book.scope && manual.chat === state?.id
     ? enabledSkills(book, zh).find(s=>s.id===manual.id) : undefined
-  type Preview = Document & {suggested?:string; editing?:boolean}
+  type Preview = Document & {suggested?:string; editing?:boolean; source?:ChatSource & {
+    owner:string; before:string; draft:string; display:string
+  }}
   const [preview, updatePreview] = useState<Preview>()
   const originalDoc = useRef<Preview | undefined>(undefined)
   const show = (doc?:Preview) => {
@@ -605,6 +612,14 @@ function PhoneScreen({
   const draft = readDraft(drafts, state)
   const input = draft?.input ?? ''
   const attachment = draft?.attachment
+  const referenceRoute = useRef(0)
+  const [references] = useState(() => createArtSelection(discardReference))
+  const selectedImage = useSyncExternalStore(references.subscribe, references.snapshot)
+  const reference = state && !chatOnly && selectedImage && selectedImage.scope === artScope(state) ? selectedImage : undefined
+  useLayoutEffect(() => {
+    if (selectedImage && !reference) references.remove(selectedImage)
+  }, [selectedImage, reference, references])
+  useEffect(() => () => references.replace(), [references])
   const setInput = (value: React.SetStateAction<string>) => {
     if (state) setDrafts((old) => writeDraft(old, state, { input: value }))
   }
@@ -731,11 +746,11 @@ function PhoneScreen({
       clearPhoneReading(next)
       followSubmission((count) => count + 1)
     }
+    if (!next.active || next.queueAnchor !== latestView.current?.queueAnchor) setLive(undefined)
     latestView.current = next
     phoneChatMode.refresh(next)
     setDrafts((old) => pruneDrafts(old, next))
     setState(next)
-    if (!next.active) setLive(undefined)
     fail('')
   }, [])
 
@@ -745,10 +760,14 @@ function PhoneScreen({
     const focusSub = AppState.addEventListener('focus', reload)
     const blurSub = AppState.addEventListener('blur', () => {
       directTurn.current = null
+      handoffEpoch.current++
     })
     const activeSub = AppState.addEventListener('change', (s) => {
       if (s === 'active') reload()
-      else directTurn.current = null
+      else {
+        directTurn.current = null
+        handoffEpoch.current++
+      }
     })
     const off = Keyboard.addListener('keyboardDidHide', () => {
       if (composer.current?.isFocused()) composer.current.blur()
@@ -763,6 +782,7 @@ function PhoneScreen({
     }
   }, [refresh])
 
+  const progressRecord = state?.queueAnchor
   useEffect(() => {
     if (!active) return
     let disposed = false
@@ -770,12 +790,13 @@ function PhoneScreen({
     async function tick() {
       try {
         const data = await bridge.progress()
-        if (disposed) return
-        if (!data) return await refresh()
-        const progress = JSON.parse(data)
-        if(progress.record && progress.record!==latestView.current?.queueAnchor) {
-          setLive(undefined)
+        if (disposed || !latestView.current?.active || latestView.current.queueAnchor !== progressRecord) return
+        const progress: Progress | undefined = data ? JSON.parse(data) : undefined
+        if (!progress || (progress.record && progress.record !== progressRecord)) {
+          // A transient empty frame can also happen while native ownership
+          // changes. If the refreshed turn is still active, keep polling it.
           await refresh()
+          if (!disposed && latestView.current?.queueAnchor === progressRecord) setLive(undefined)
         } else setLive(progress)
       } catch {
         if (!disposed) fail(t("正在重新获取进度…","Refreshing progress…"))
@@ -787,7 +808,7 @@ function PhoneScreen({
       disposed = true
       clearTimeout(timer)
     }
-  }, [active, refresh])
+  }, [active, refresh, progressRecord])
 
   const approvalNames = approvalLabels(t)
   const level = (state?.prefs.approval || 'sensitive') as keyof typeof approvalNames
@@ -809,6 +830,7 @@ function PhoneScreen({
     const current = latestView.current
     if (!current || !sameChatMode() || current.readonly) return
     if (locked.current || recording || !canSwitchChatMode(current)) return notice(switchHint)
+    if (references.snapshot()) return notice(t('请先移除参考图。', 'Remove the reference image first.'))
     if (!chatOnly) {
       directTurn.current = null
       useOnce(undefined)
@@ -851,6 +873,7 @@ function PhoneScreen({
     divider,
   )
   const { hosts, ready: directoryReady } = useDirectory()
+  const remoteBotCount = hosts.reduce((count, h) => count + h.bots.length, 0)
   const canAddToComputerDraft = useMemo(
     () => hosts.some((host) => host.status === 'online' && host.writable && host.threads.some((thread) => !thread.archived)),
     [hosts],
@@ -859,12 +882,18 @@ function PhoneScreen({
     ? refreshDestinations(hosts, pendingPC) : [], [pendingPC, sheet, hosts])
   const workspacesVisible = page === 'computers' && (!!hosts.length || !!divider)
   const pinned = divider || workspacesVisible || (page === 'chat' && !compact) ? panelSize : 0
+  const activeTab = isPhoneRoot(page) ? rootTab(page) : undefined
   const pane = usePhonePane(
     page === 'chat' && !sheet && !expanded,
     (side) => {
       if (side === 'right') void refresh().catch(() => {})
     },
     pinned ? pinned + insets.left + (divider?.gap || 0) : 0,
+    {
+      active: activeTab, select: switchTab,
+      enabled: !!state && !sheet && !expanded && !libraryEditor && !keyboard && !recording &&
+        !typingMessage && !entry && !(page === 'chat' && !!reviewOwner && reviewOwner === state.id),
+    },
   )
   useLayoutEffect(() => {
     if (!state || !restoringLibrary.current) return
@@ -874,7 +903,12 @@ function PhoneScreen({
     setResumeLibrary(resume)
     if (!pinned) pane.open('drawer')
   }, [!!state])
-  function panel(next: Sheet) {
+  function panel(next: Sheet, dispatched = false) {
+    if (sheet === 'dispatch' && next !== sheet && pendingPC && !consumedPicker.current.has(pendingPC)) {
+      consumedPicker.current.add(pendingPC)
+      if (!dispatched) reportComputer(pendingPC.reportId, 'cancelled')
+      setPC(undefined)
+    }
     expandDock(false)
     pane.close()
     setSheet(next)
@@ -901,6 +935,10 @@ function PhoneScreen({
     navigate(next)
   }
   function navigate(next: Page) {
+    if (next !== page) {
+      handoffEpoch.current++
+      referenceRoute.current++
+    }
     Keyboard.dismiss()
     panel(null)
     setTypingMessage(false)
@@ -958,7 +996,7 @@ function PhoneScreen({
       return
     }
     if (entry.action === 'restore') {
-      if (!input.trim() && !attachment) {
+      if (!input.trim() && !attachment && !reference) {
         if (page !== 'chat') go('chat')
         setInput(entry.prompt)
       }
@@ -990,7 +1028,7 @@ function PhoneScreen({
       const doc={ name:pc?t('电脑回复','Computer reply'):t('来自其他应用','Shared text'), text:entry.text }
       // Carry an inert attachment. Do not replace a draft, invent a prompt or
       // silently truncate multi-byte text to fit the native document boundary.
-      if(pc&&!attachment && utf8Bytes(doc.text)<=32768){
+      if(pc&&!attachment && !reference && utf8Bytes(doc.text)<=32768){
         attach(doc)
         go('chat')
         feedback('select')
@@ -1019,7 +1057,7 @@ function PhoneScreen({
       if (assistantInput === 'submit') {
         const q = submitted.current
         submitted.current = ''
-        if (disabled || !!input.trim() || attachment) {
+        if (disabled || !!input.trim() || attachment || references.snapshot()) {
           setInput([input, q].filter(Boolean).join(' ').slice(0, 8000))
           return notice(t("有未完成的内容，已放到输入框。","Unfinished text is in the message box."))
         }
@@ -1073,44 +1111,21 @@ function PhoneScreen({
       await bridge.pref(name, value)
       await refresh()
     })
-  async function botAction(op: string, data: BotWrite) {
-    if(op==='follow' && (disabled||locked.current))return false
-    if(op==='save'||op==='follow'){
-      if(!state||!canWriteBot(state.bots,data)){
-        if(op!=='follow')notice(t("角色有更新或已存在，请重新查看","This Bot changed or already exists. Check the latest version."))
-        return false
-      }
-    }
-    if (disabled || locked.current) {
-      notice(t("请等待任务结束","Wait for the task to finish."))
-      return false
-    }
-    locked.current = true
-    try {
-      await bridge.bot(op==='follow'?'save':op, JSON.stringify(data))
-      if (op === 'new') phoneChatMode.choose()
-      await refresh()
-      if (op === 'new' || op === 'open') go('chat')
-      return true
-    } catch {
-      if(op!=='follow')notice(t("未能更新数字员工，请重试。","Couldn’t update the Bot. Try again."))
-      return false
-    } finally {
-      locked.current = false
-    }
-  }
   function select(id = '') {
     if (disabled) return notice(t("请等待当前任务完成或先停止任务。","Finish or stop the current task first."))
     void act(async () => {
       forget()
       await bridge.select(id)
-      if (!id || id !== latestView.current?.id) phoneChatMode.choose()
+      if (!id || id !== latestView.current?.id) {
+        references.replace()
+        phoneChatMode.choose()
+      }
       await refresh()
       go('chat')
     })
   }
   function configure(mode: string) {
-    if (attachment) return ask(t("请先移除当前附件，再配置模型。","Remove the attachment before setting up a model."))
+    if (attachment || reference) return ask(t("请先移除当前附件，再配置模型。","Remove the attachment before setting up a model."))
     if (disabled) return notice(t("当前任务结束后可修改模型。","You can change the model after the current task."))
     panel(null)
     void act(async () => {
@@ -1120,7 +1135,7 @@ function PhoneScreen({
   }
   function choose(id: string, stay = false) {
     if (disabled) return notice(t("请先结束当前任务。","Finish the current task first."))
-    if (id !== state?.profile && attachment) return ask(t("请先移除当前附件，再切换模型。","Remove the attachment before switching models."))
+    if (id !== state?.profile && (attachment || reference)) return ask(t("请先移除当前附件，再切换模型。","Remove the attachment before switching models."))
     void act(async () => {
       if (id !== state?.profile) {
         if (state?.queue?.length || state?.device.background) {
@@ -1139,12 +1154,49 @@ function PhoneScreen({
       else go('chat')
     },t('当前任务结束后可切换对话模型','You can switch chat models when the task ends'))
   }
-  function pick(image = false) {
+  function chatOwner(view: PhoneView) {
+    const folder = view.id ? view.history.find(row => row.id === view.id)?.folder : view.draftGroup
+    if (folder === undefined || (folder && !view.groups.some(g => g.id === folder))) return
+    return JSON.stringify([view.id, view.profile, view.bot, folder, view.model])
+  }
+  function reviewChat(source: ChatSource, draft: string) {
+    const unavailable = t('无法引用这段对话。请检查所属分组、内容或对话状态。', 'This chat is unavailable. Check the group, contents or chat status.')
+    const view = latestView.current
+    const owner = state && chatOwner(state)
+    if (!view || !owner || owner !== chatOwner(view) || !bridge.chatExcerpt || !sameChatMode() || page !== 'chat' ||
+        view.bot || view.active || view.readonly || recording || locked.current ||
+        !matchingChat(view, source.id, source.updated, source.folder)) return notice(unavailable)
+    if (attachment || references.snapshot() || ticket.current || skill?.id === 'image-studio')
+      return notice(t('请先移除已有附件或结束当前选择。', 'Remove the current attachment or selection first.'))
+    const epoch = ++referenceRoute.current
+    Keyboard.dismiss()
+    void act(async () => {
+      const text = await bridge.chatExcerpt!(source.id, source.updated)
+      const latest = latestView.current
+      const current = readDraft(phoneSession.snapshot(), latest)
+      const row = latest && matchingChat(latest, source.id, source.updated, source.folder)
+      if (!latest || !row || latest.active || latest.readonly || !sameChatMode() || owner !== chatOwner(latest) ||
+          referenceRoute.current !== epoch || AppState.currentState !== 'active' || current?.input !== input ||
+          current.attachment || references.snapshot() || ticket.current || !text?.trim()) return notice(unavailable)
+      const folder = latest.groups.find(item => item.id === row.folder)
+      const display = [folder?.name, row.title].filter(Boolean).join(' · ')
+      show({ name: t('对话摘录.txt', 'Chat excerpt.txt'), text, source: {
+        id: row.id, updated: row.updated, folder: row.folder, owner, before: input, draft, display,
+      } })
+      go('attach')
+    }, unavailable)
+  }
+  function pick(image = false, fromShortcut = false) {
     open(null)
     void act(
       async () => {
         const raw = await bridge.document(image ? ':image' : '')
         if (raw) {
+          const latest = latestView.current
+          if (fromShortcut && (!sameChatMode() || !latest || latest.active || latest.readonly ||
+              readDraft(phoneSession.snapshot(), latest)?.attachment || ticket.current || references.snapshot())) {
+            return notice(t('对话或附件已变更，请重新选择。', 'The chat or attachment changed. Choose again.'))
+          }
           show(JSON.parse(raw))
           go('attach')
         }
@@ -1153,6 +1205,54 @@ function PhoneScreen({
         ? t("未识别到文字。请检查 Google Play 服务是否可用，首次使用需联网准备。","No text found. Check Google Play services and go online for the first run.")
         : t("请选择不超过 32 KiB 的 UTF-8 文本文件。","Choose a UTF-8 text file up to 32 KiB."),
     )
+  }
+  function imageHint(current: PhoneView) {
+    if (!bridge.art) return t('请更新应用以使用图片功能。', 'Update the app to use image features.')
+    switch (referenceIssue(current)) {
+      case 'model': return t('请先在设置中选择图片生成模型。', 'Choose an image generation model in Settings first.')
+      case 'skill': return t('图片生成技能已停用，请在技能中启用。', 'Enable image generation in Skills first.')
+      case 'offline': return t('请先切换到在线对话模型。', 'Switch to an online chat model first.')
+      case 'review': return t('请先处理上一条图片请求。', 'Review the previous image request first.')
+      case 'busy': return switchHint
+    }
+  }
+  function attachReference(previous?: ArtImage) {
+    const current = latestView.current
+    if (!current || !sameChatMode() || chatOnly || page !== 'chat' || locked.current || recording) return
+    const issue = imageHint(current)
+    if (issue) return notice(issue)
+    if (current.device.background || current.queue?.length || current.revising) return notice(switchHint)
+    if (attachment || ticket.current || (skill && skill.id !== 'image-studio'))
+      return notice(t('请先处理附件、唤醒截图或指定的其他技能。', 'Finish the attachment, wake screenshot or other selected skill first.'))
+    // Android's system image picker temporarily backgrounds this Activity.
+    // Only navigation or a different composer invalidates its local result.
+    const epoch = referenceRoute.current
+    const scope = artScope(current)
+    const before = references.snapshot()
+    const take = (image: ArtImage, staged: boolean) => {
+      const latest = latestView.current
+      const next = { image, staged, scope }
+      if (!latest || !sameChatMode() || epoch !== referenceRoute.current || references.snapshot() !== before ||
+          readDraft(phoneSession.snapshot(), latest)?.attachment || ticket.current || !artReference(latest, next)) {
+        if (staged) discardReference(image.id)
+        if (mounted.current) notice(t('对话或图片已变化，请重新选择。', 'The chat or image changed. Select again.'))
+        return
+      }
+      references.replace(next)
+      requestAnimationFrame(() => {
+        if (sameChatMode() && references.snapshot() === next && AppState.currentState === 'active')
+          composer.current?.focus()
+      })
+    }
+    if (previous) return take(previous, false)
+    open(null)
+    void act(async () => {
+      const result = readArtResponse(await callArt(bridge, 'pick', {}))
+      if (result.status === 'cancelled') return
+      if (result.image) take(result.image, true)
+      else notice(result.status === 'busy' ? switchHint :
+        t('无法读取参考图，请选择另一张。', 'Could not read this image. Choose another.'))
+    }, t('无法选择参考图，请重试。', 'Could not choose an image. Try again.'))
   }
   const [installing, installState] = useState('')
   useLayoutEffect(() => {
@@ -1352,15 +1452,21 @@ function PhoneScreen({
       if (saved && AppState.currentState === 'active') return refresh()
     }).catch(() => {})
   }
-  function dispatch(target: Destination, request: Dispatch) {
-    if (!sameChatMode() || chatOnly) return notice(toolsHint)
-    if (locked.current || AppState.currentState !== 'active') return
+  function dispatch(target: Destination, request: ComputerRequest) {
+    if (locked.current || AppState.currentState !== 'active' || consumedPicker.current.has(request)) return
     const { text, tool, reportId } = request
+    // A manual tap in the picker establishes fresh focus, never a new
+    // source conversation. A background/foreground cycle invalidates a send.
+    const epoch = handoffEpoch.current
+    const current = () => epoch === handoffEpoch.current && request.current()
+    panel(null, true)
+    if (!current()) {
+      reportComputer(reportId, 'changed')
+      return notice(t('原对话已变化或请求已过期，未发送。', 'The chat changed or the request expired. Nothing sent.'))
+    }
     if (tool || !text.trim()) {
       const hosts = mobile.snapshot().hosts
       const next = tool ? { route: resolveWorkspace(hosts, target, tool), at: undefined } : resolveOpening(hosts, target)
-      panel(null)
-      setPC(undefined)
       if (!next?.route && !next?.at) {
         reportComputer(reportId, 'changed')
         return notice(t("电脑或工作区已变化，请刷新后重试。","The computer or workspace changed. Refresh and retry."))
@@ -1372,17 +1478,24 @@ function PhoneScreen({
       reportComputer(reportId,'opened')
       return
     }
-    panel(null)
-    setPC(undefined)
     void act(async () => {
       let next: Target
       try {
-        next = await dispatchComputer(mobile, target, text)
+        next = await dispatchComputer(mobile, target, text, current)
       } catch (error) {
-        reportComputer(reportId, 'unknown')
-        throw error
+        const status = dispatchOutcome(error)
+        reportComputer(reportId, status)
+        if (!current()) return
+        if (status === 'changed') {
+          setInput(value => value.trim() ? value : text)
+          return notice(t('未发送。请核对电脑连接和目标对话。', 'Not sent. Check the connection and the destination chat.'))
+        }
+        return notice(status === 'failed'
+          ? t('电脑收到消息，但执行失败。请查看电脑会话。', 'The computer received the message but execution failed.')
+          : t('未确认电脑是否收到，请先核对会话。', 'Delivery unconfirmed. Check the desktop chat first.'))
       }
       reportComputer(reportId, 'submitted')
+      if (!current()) return
       setInput((current) => (current.trim() === text.trim() ? '' : current))
       feedback('confirm')
       desktop(next)
@@ -1408,11 +1521,22 @@ function PhoneScreen({
   // Resolve the original words locally, without exposing the computer directory.
   useEffect(() => {
     if (!state || !canHandoff || checkingHost || AppState.currentState !== 'active') return
+    const started = performance.now()
+    const epoch = handoffEpoch.current
+    const sourceCurrent = () => {
+      const current = latestView.current
+      const elapsed = performance.now() - started
+      return elapsed >= 0 && elapsed < 300_000 && AppState.currentState === 'active' && sameChatMode() &&
+        !chatOnly && !!current && !current.readonly && !current.active &&
+        (current.prefs.approval || 'sensitive') === level
+    }
     void bridge
       .takeComputer()
       .then((message) => {
-        if (!message || !sameChatMode() || chatOnly) return
+        if (!message) return
         const goal = JSON.parse(message) as ComputerGoal
+        if (!sourceCurrent() || epoch !== handoffEpoch.current)
+          return reportComputer(goal.reportId, 'changed')
         const target = decideComputer(mobile.snapshot().hosts, goal, currentDirectory().hosts, settings.workspace)
         if (!target?.matches.length) {
           reportComputer(goal.reportId, 'missing')
@@ -1426,7 +1550,7 @@ function PhoneScreen({
           current.id === state.id && current.queueAnchor === state.queueAnchor
         const origin = directTurn.current
         directTurn.current = null
-        const request = { ...target, reportId: goal.reportId }
+        const request = { ...target, reportId: goal.reportId, current: sourceCurrent }
         if (target.direct && mayHandoff(goal, origin, level, visible, performance.now()))
           return dispatch(target.matches[0], request)
         setPC(request)
@@ -1439,11 +1563,24 @@ function PhoneScreen({
     prepareSkill(draft)
     go('skills')
   }
-  function chooseSkill(item?:PhoneSkill){
-    if (item && (!sameChatMode() || chatOnly)) return notice(toolsHint)
-    if(!state || !book || state.readonly)return notice(t("请先新建对话","Start a new chat first"))
+  function pinSkill(item?:PhoneSkill) {
+    if (!state || !book || state.readonly) {
+      notice(t("请先新建对话","Start a new chat first"))
+      return false
+    }
+    const hint = item && (!sameChatMode() || chatOnly) ? toolsHint
+      : item?.id === 'image-studio' ? imageHint(state)
+      : item && reference ? t('请先移除参考图。', 'Remove the reference image first.') : undefined
+    if (hint) {
+      notice(hint)
+      return false
+    }
     useOnce(item?{id:item.id,scope:book.scope,chat:state.id}:undefined)
-    if(!input.trim() && item?.starter)setInput(item.starter)
+    return true
+  }
+  function chooseSkill(item?:PhoneSkill){
+    if (!pinSkill(item)) return
+    if(!input.trim() && item?.starter && item.id !== 'image-studio')setInput(item.starter)
     go('chat')
     requestAnimationFrame(()=>composer.current?.focus())
   }
@@ -1467,9 +1604,9 @@ function PhoneScreen({
     const fresh = !item
     const text = (item?.text ?? input).trim()
     if (!text) return
-    if (op === 'edit' && (input.trim() || attachment))
+    if (op === 'edit' && (input.trim() || attachment || reference))
       return notice(t('请先处理输入框中的草稿','Finish your draft first'))
-    if (fresh && (attachment || ticket.current))
+    if (fresh && (attachment || ticket.current || references.snapshot()))
       return notice(t('附件和唤醒截图只用于当前一条消息，请单独发送','Send attachments or a wake screenshot separately'))
     if (!approved && op!=='remove' && op!=='edit' && requiresReview(level,!offline,false))
       return ask(t('提交给模型？','Ask the model?'),offline ? t('仅在本机处理','Process on this device') : state.model + ' · ' + endpoint, [
@@ -1497,38 +1634,55 @@ function PhoneScreen({
       await refresh()
     },t('任务或模型发生了变化，消息仍保留在这里。','The task or model changed. Your message is still here.'))
   }
-  function send(message = input, deviceOnly = false, approved = false) {
+  function openShortcut(cmd: PhoneCommand | 'dock') {
+    const shortcut = {
+      dock: () => go('dock'),
+      skills: () => skills(),
+      bot: () => go('bots'),
+      linux: () => perform('linux'),
+      background: () => perform('background'),
+      click: () => perform('automation'),
+      new: () => select(),
+      theme: () => go('themes'),
+      tools: () => go('tools'),
+    }
+    setInput('')
+    Keyboard.dismiss()
+    shortcut[cmd]()
+  }
+  function send(message = input, deviceOnly = false, approved = false, selected?: ArtSelection) {
     if (!message.trim() || disabled || !state) return
     if (!sameChatMode()) return notice(t('对话已变化，请重新发送。', 'The chat changed. Send again.'))
     if (chatOnly && deviceOnly) return notice(toolsHint)
-    const cmd = !chatOnly && !deviceOnly && !attachment && phoneCommand(message)
-    if (cmd) {
-      const shortcut = {
-        dock: () => go('dock'),
-        skills: () => skills(),
-        bot: () => go('bots'),
-        linux: () => perform('linux'),
-        background: () => perform('background'),
-        click: () => perform('automation'),
-        new: () => (bot && !bot.paused ? void botAction('new', bot) : select()),
-        theme: () => go('themes'),
-        tools: () => go('tools'),
-      }
-      setInput('')
-      Keyboard.dismiss()
-      shortcut[cmd]()
-      return
+    const link = !deviceOnly && pastedChat(message)
+    if (link) {
+      if (link.multiple) return notice(t('一次只能引用一段对话。', 'Include one chat at a time.'))
+      const source = matchingChat(state, link.id)
+      if (!source || message !== input || page !== 'chat') return notice(t('找不到可用的本机对话。', 'Local chat not available.'))
+      return reviewChat(source, message.slice(0, link.start) + message.slice(link.end))
     }
+    // Only an explicit composer submission can carry a reference. A shortcut,
+    // notification, retry or late confirmation cannot adopt the selected image.
+    if (references.snapshot() !== selected) return notice(t('请先核对输入框中的参考图。', 'Check the reference in the composer first.'))
+    if (selected) {
+      const hint = imageHint(state)
+      if (hint) return notice(hint)
+      if (chatOnly || deviceOnly || attachment || ticket.current || (skill && skill.id !== 'image-studio'))
+        return notice(t('参考图需和修改要求单独发送。', 'Send the reference with its own instructions.'))
+    }
+    const cmd = !chatOnly && !deviceOnly && !attachment && !selected && phoneCommand(message)
+    if (cmd) return openShortcut(cmd)
     const doc = deviceOnly ? undefined : attachment
     if (!approved && requiresReview(level, !offline && !deviceOnly, !!doc)) {
       return ask(
         offline || deviceOnly ? t('在本机处理？','Process on this device?') : t('提交给模型？','Ask the model?'),
         (offline || deviceOnly ? t('仅在本机处理','Process on this device') : state.model + ' · ' + endpoint) +
           (doc ? t('，包含「' + doc.name + '」的内容',' with “'+doc.name+'”') : '') +
-          t('。','.'),
+          t('。','.') +
+          (selected ? t('参考图留在本机，确认图片请求后才会上传。', ' The image stays on this device until you confirm the image request.') : ''),
         [
           { text: t('取消','Cancel'), style: 'cancel' },
-          { text: t('继续','Continue'), onPress: () => send(message, deviceOnly, true) },
+          { text: t('继续','Continue'), onPress: () => send(message, deviceOnly, true, selected) },
         ],
       )
     }
@@ -1539,9 +1693,15 @@ function PhoneScreen({
     void act(async () => {
       go('chat')
       followSubmission((count) => count + 1)
-      const clientTurn = chatOnly || deviceOnly || doc ? undefined : String(Date.now()) + '-' + String(performance.now())
+      const clientTurn = chatOnly || deviceOnly || doc || selected ? undefined : String(Date.now()) + '-' + String(performance.now())
       await marks.current
       if (!sameChatMode()) return notice(t('对话已变化，请重新发送。', 'The chat changed. Send again.'))
+      const current = latestView.current
+      const draftNow = selected && readDraft(phoneSession.snapshot(), state)
+      const image = selected && current && artReference(current, selected)
+      if (references.snapshot() !== selected || (selected && (!image || ticket.current ||
+          AppState.currentState !== 'active' || draftNow?.input !== message || draftNow.attachment)))
+        return notice(t('输入或参考图已变化，请重新核对。', 'The text or image changed. Review it again.'))
       directTurn.current = clientTurn ? { key: clientTurn, started: performance.now(), level } : null
       if (chatOnly) forget()
       const request = phoneStartRequest(chatOnly, message, state.endpoint, doc, {
@@ -1549,16 +1709,21 @@ function PhoneScreen({
         voiceFrom: clientTurn && !skill ? voiceOffset(phoneSession.snapshot(), state, message) : undefined,
         skill: deviceOnly ? undefined : skill?.id,
         deviceOnly,
-        ticket: !deviceOnly && !doc ? ticket.current : undefined,
+        ticket: !deviceOnly && !doc && !selected ? ticket.current : undefined,
+        artReference: image,
       })
+      const settle = selected && references.begin(selected)
+      if (selected && !settle) return
       const cancelBinding = phoneChatMode.starting(state)
       try {
         await bridge.start(JSON.stringify(request))
       } catch (error) {
+        settle?.(false)
         cancelBinding()
         directTurn.current = null
         throw error
       }
+      settle?.(true)
       if (!deviceOnly) {
         useOnce(undefined)
         ticket.current = ''
@@ -1566,8 +1731,10 @@ function PhoneScreen({
         attach((current) => (current === doc ? undefined : current))
       }
       feedback('confirm')
-      await refresh()
-    }, t("任务未能启动，请确认模型和存储空间。","Couldn’t start. Check the model and available storage."))
+      if (!selected) return refresh()
+      await refresh().catch(() => notice(t('请求已交给对话，请刷新核对状态。', 'Request submitted. Refresh the chat to check its status.')))
+    }, selected ? t('未能开始，请核对图片生成模型或重新选择参考图。', 'Check the image generation model or select the reference again.')
+      : t("任务未能启动，请确认模型和存储空间。","Couldn’t start. Check the model and available storage."))
   }
   const configureSpeech = (out: boolean) =>
     void act(async () => {
@@ -1626,7 +1793,7 @@ function PhoneScreen({
     if (!target || displayedPrompt(target) !== displayedPrompt(turn) || target.text !== turn.text)
       return notice(t('对话已更改，请重新选择','The conversation changed. Choose the reply again.'))
     if(op==='regenerate'){
-      if(state.readonly)return notice(t('请先恢复原来的模型或 Bot','Restore the original model or Bot first'))
+      if(state.readonly)return notice(t('这段历史只供查看，请新建对话。','This conversation is read-only. Start a new chat.'))
       if(offline&&!state.modelInstalled)return open('model')
       const question = displayedPrompt(target).trim()
       if (!question || question.length > 8000)
@@ -1673,16 +1840,41 @@ function PhoneScreen({
       [{text:t('取消','Cancel'),style:'cancel'},{text:t('重新生成','Regenerate'),onPress:run}])
     run()
   }
-  function editBlock() {
+  function editBlock(source: 'chat' | 'tasks' = 'chat') {
     const current = latestView.current
     return messageDraftBlock(
-      !state || !current || !sameComposer(state, current) || !!current.readonly || page !== 'chat',
+      !state || !current || !sameComposer(state, current) || state.readonly || current.readonly || page !== source,
       !!(disabled || locked.current || recording || runningTask || current?.device.background || current?.active || current?.revising || cardShown),
       readDraft(phoneSession.snapshot(), state),
-      !!(ticket.current || skill),
+      !!(ticket.current || skill || references.snapshot()),
     )
   }
   function click(turn: Turn, key: string, text: string) {
+    if (key === 'artEdit') {
+      if (!state?.id || !sameChatMode() || chatOnly) return
+      const image = artResultImage(turn.art, text)
+      if (image) attachReference(image)
+      return
+    }
+    if (key === 'artText') {
+      if (chatOnly || !sameChatMode() || !state?.id || state.readonly || state.active ||
+          !artResultImage(turn.art, text)) return
+      const epoch = handoffEpoch.current
+      const chat = state.id
+      void act(async () => {
+        if (!bridge.art) return notice(t('请更新应用以使用图片功能。', 'Update the app to use image features.'))
+        const raw = await callArt(bridge, 'read', { chat, id: text })
+        if (epoch !== handoffEpoch.current || !sameChatMode() || AppState.currentState !== 'active' ||
+            !latestView.current?.turns.some(row => row.recordId === turn.recordId &&
+              artResultImage(row.art, text))) return
+        const preview = artTextPreview(raw, t('图片文字', 'Image text'))
+        if (!preview) return notice(t('未识别到可用文字。', 'No readable text found.'))
+        if (preview.text.length >= 7999) notice(t('请核对内容，最多保留前 8000 个字符。', 'Check the text. Only the first 8,000 characters are kept.'))
+        show(preview)
+        go('attach')
+      }, t('无法读取这张图片。', 'Unable to read this image.'))
+      return
+    }
     if ((chatOnly || !sameChatMode()) && ['execute', 'retryTask', 'skill', 'handoff'].includes(key)) return notice(toolsHint)
     if (key === 'branch' || key === 'deleteTurn' || key === 'regenerate') {
       const reason = editBlock()
@@ -1738,7 +1930,7 @@ function PhoneScreen({
       const last = current?.turns.at(-1)
       if (!state || !current || !sameComposer(current, state) || current.readonly || !last ||
           !turn.recordId || turn.recordId !== last.recordId || !canRetryTask(turn) || !canRetryTask(last)) return
-      if (input.trim() || attachment || skill || ticket.current) return notice(t("请先处理输入框中的内容","Finish your current draft first."))
+      if (input.trim() || attachment || skill || ticket.current || references.snapshot()) return notice(t("请先处理输入框中的内容","Finish your current draft first."))
       if (disabled || runningTask) return
       send(last.prompt)
       return
@@ -1764,7 +1956,9 @@ function PhoneScreen({
     if (key === 'speak')
       void act(async () => {
         const value = speech === text ? '' : text
-        await bridge.speak(value)
+        const words = spokenReply(value)
+        if (value && !words.trim()) return notice(t('这条回复没有可朗读的正文。', 'There is no readable text in this reply.'))
+        await bridge.speak(words)
         play(value)
       }, t("请先在系统设置中安装可用的语音合成引擎。","Install a text-to-speech engine in system settings first."))
   }
@@ -1791,7 +1985,6 @@ function PhoneScreen({
       show({name,text})
       go('attach')
     },
-    bot:botAction, bots:state?.bots,suspended:disabled,
     memory:state?.prefs.memory||'',
     writeMemory:async(previous,next)=>{
       if(disabled)return false
@@ -1804,7 +1997,7 @@ function PhoneScreen({
   // Re-evaluate the local clock and the age of topics while a new chat is
   // visible. A clock tick alone never creates a new model request key.
   const watchStarters=page==='chat' && !!state && !state.id && !state.turns.length &&
-    state.prefs.homeSuggestions!=='0' && !input && !sheet && !pane.visible && !keyboard
+    state.prefs.homeSuggestions!=='0' && !input && !reference && !sheet && !pane.visible && !keyboard
   const [,refreshTime]=useState(0)
   useEffect(()=>{
     if(!watchStarters)return
@@ -1842,10 +2035,6 @@ function PhoneScreen({
         )}
       </View>
     )
-  const bot = state.bots?.[state.bot]
-  const activeTab = (Object.keys(tabPages) as PhonePage[]).find(
-    (name) => tabPages[name] === page,
-  )
   const anchored =
     page === 'chat' && (sheet === 'mode' || sheet === 'model' || sheet === 'access') ? sheet : null
   const online = state.profiles
@@ -1857,7 +2046,7 @@ function PhoneScreen({
     ? <TaskStage key={state.device.taskKey} state={state.device} perform={perform}/> : undefined
   const effort = state.reasoning
   const hiddenNav =
-    !!pane.visible || !!libraryEditor || keyboard || (page === 'chat' && (cardShown || (typingMessage && !state.readonly))) || (!!sheet && !anchored)
+    !!libraryEditor || keyboard || (page === 'chat' && (cardShown || (typingMessage && !state.readonly))) || (!!sheet && !anchored)
   function switchTab(name: PhonePage) {
     expandDock(false)
     if (name === activeTab) return
@@ -1866,25 +2055,52 @@ function PhoneScreen({
   }
   const createChat = () => {
     expandDock(false)
-    if (bot && !bot.paused) void botAction('new', bot)
-    else select()
+    select()
   }
-  const shortcuts = chatOnly || cardShown || attachment || disabled || state.readonly ? [] : phoneSuggestions(input, english)
+  const imageModel = imageProfile(state)
+  const referenceTool = !chatOnly && bridge.art && imageModel ? {
+    icon: ImagePlus,
+    label: reference ? t('替换参考图', 'Replace reference image') : t('添加参考图', 'Add reference image'),
+    run: () => attachReference(),
+  } : undefined
+  const shortcuts: ComposerShortcuts | undefined = cardShown || disabled || state.readonly || page !== 'chat' ? undefined : {
+    owner: JSON.stringify([state.id, state.profile, state.draftGroup, book?.scope, book?.revision, chatOnly]),
+    zh,
+    book: !chatOnly && !reference ? book : undefined,
+    allowImageSkill: !!referenceTool && !attachment && !ticket.current && !imageHint(state),
+    commands: !chatOnly && !attachment && !reference && !ticket.current,
+    references: !attachment && !reference && !ticket.current && skill?.id !== 'image-studio',
+    chats: bridge.chatExcerpt && !state.bot ? query => chatChoices(state, query, zh) : undefined,
+    linked: bridge.chatExcerpt && !state.bot ? id => matchingChat(state, id) : undefined,
+    reviewChat,
+    current: () => {
+      const latest = latestView.current
+      return sameChatMode() && !locked.current && !!latest && !latest.active && !latest.readonly &&
+        latest.skills?.revision === book?.revision && latest.skills?.scope === book?.scope &&
+        readDraft(phoneSession.snapshot(), latest)?.input === input && references.snapshot() === reference
+    },
+    choose: pinSkill,
+    open: openShortcut,
+    review: resources.showItem,
+    attach: kind => {
+      if (kind === 'library' || kind === 'project') resources.open(undefined, kind === 'project' ? 'file' : undefined)
+      else pick(kind === 'image', true)
+    },
+  }
   const current = state.history.find((h) => h.id === state.id)
   const draftGroup = state.groups.find((g) => g.id === state.draftGroup)
   const showSuggestions = state.prefs.homeSuggestions !== '0'
   const supplement = state.prefs.onlineSuggestions === '1'
-  const maySuggest = showSuggestions && page === 'chat' && !disabled && !state.readonly && !input && !sheet && !pane.visible &&
-    !keyboard && !attachment && !recording && !skill && !expanded && !libraryEditor && !entry && !runningTask
+  const maySuggest = showSuggestions && page === 'chat' && !disabled && !state.readonly && !input && !sheet &&
+    !attachment && !reference && !recording && !skill && !libraryEditor && !entry && !runningTask
+  const starterTyping = typingMessage || keyboard || (!!windowSize.tray && !foldInput?.dock)
+  const starterCovered = !!pane.visible || expanded
   const starters = maySuggest && !state.turns.length ? phoneStarters(state, zh, chatOnly) : undefined
   const canUseStarter = () => {
     const latest = latestView.current
-    return maySuggest && sameChatMode() && !locked.current && AppState.currentState === 'active' &&
-      latest && !latest.active && !latest.readonly && !latest.turns.length && latest.draftGroup === state.draftGroup &&
-      latest.prefs.homeSuggestions !== '0' && latest.prefs.onlineSuggestions === state.prefs.onlineSuggestions &&
-      latest.recall?.generation === state.recall?.generation && latest.recall?.enabled === state.recall?.enabled &&
-      latest.skills?.revision === state.skills?.revision && latest.model === state.model &&
-      latest.prefs.lightProfile === state.prefs.lightProfile && !readDraft(phoneSession.snapshot(), state)
+    return maySuggest && !starterTyping && !starterCovered && sameChatMode() && !references.snapshot() && !locked.current && AppState.currentState === 'active' &&
+      latest && !latest.active && !latest.readonly && !latest.turns.length && samePhoneStarterView(state, latest) &&
+      !readDraft(phoneSession.snapshot(), state)
   }
   const fillStarter = (text: string) => {
     if (!canUseStarter()) return
@@ -1912,7 +2128,8 @@ function PhoneScreen({
   }
   const assistant = () => perform('assistant')
   function voiceOption(key: 'wakeVoice' | 'wakeSend' | 'wakeLive' | 'voiceSystem', title: string, sub?: string) {
-    const enabled = key === 'wakeVoice' || key === 'wakeSend' ? state?.prefs[key] !== '0' : state?.prefs[key] === '1'
+    const enabled = key === 'wakeVoice' || key === 'wakeSend' ? state?.prefs[key] !== '0'
+      : state?.prefs[key] === '1' && (key !== 'wakeLive' || state?.prefs.wakeVoice !== '0')
     const update = () => pref(key, enabled ? '0' : '1')
     return (
       <Item
@@ -1985,6 +2202,7 @@ function PhoneScreen({
       back={drawerBack}
       drafts={drafts}
       onNew={() => {
+        references.replace()
         phoneChatMode.choose()
         forget()
         go('chat')
@@ -1992,14 +2210,13 @@ function PhoneScreen({
       onDelete={forget}
     />
   )
-  const recent = windowSize.tray
-    ? state.history.filter((row) => !row.archived && row.id !== state.id).slice(0, 4)
-    : []
+  const recent = windowSize.tray ? phoneTrayHistory(state, chatOnly) : []
   const effortMenu = effortPicker(effort, (v) => changeEffort(state.profile, v), zh)
   const primary = (
     <View style={{ flex: 1, minWidth: 0, overflow: 'hidden' }} {...pane.handlers}>
       <Animated.View
         importantForAccessibility={pane.visible ? 'no-hide-descendants' : 'auto'}
+        pointerEvents={pane.visible ? 'none' : 'auto'}
         accessibilityElementsHidden={!!pane.visible}
         style={[wrap, { transform: [{ translateX: pane.positions.chat }] }]}
       >
@@ -2012,13 +2229,15 @@ function PhoneScreen({
             paddingBottom: !keyboard && state.readonly && page === 'chat' ? 71 : 0,
           }}
         >
+          <ReservePaneSwipe.Provider value={pane.reserveSwipe}>
+          <Animated.View style={[{ flex: 1, zIndex: anchored ? 26 : 0 }, pane.positions.page]}>
           {/* Keep the bounded list and its reading position across tab changes. */}
           <View style={{ flex: 1, display: page === 'chat' ? 'flex' : 'none', zIndex: anchored?26:0 }}
             accessibilityElementsHidden={page !== 'chat'}
             importantForAccessibility={page === 'chat' ? 'auto' : 'no-hide-descendants'}>
               {!(cardShown && imeTop!=null && imeTop-insets.top<240) && <ChatHeader
                   onTouch={leaveComposer}
-                  title={state.title || draftGroup?.name || bot?.name || t("新对话","New chat")}
+                  title={state.title || draftGroup?.name || t("新对话","New chat")}
                   manage={current ? () => manage(current) : undefined}
                   sidebar={divider ? undefined : () => open('drawer')}
                   pinned={!!pinned}
@@ -2048,7 +2267,7 @@ function PhoneScreen({
                         key: p.id,
                         title: p.model,
                         icon: Cloud,
-                        detail: p.name || p.endpoint.replace(/^https:\/\//, '').split('/')[0],
+                        detail: p.name || (p.chatgptAccount ? 'ChatGPT' : p.endpoint.replace(/^https:\/\//, '').split('/')[0]),
                         checked: p.id === state.profile,
                         run: () => choose(p.id),
                       })),
@@ -2073,6 +2292,8 @@ function PhoneScreen({
                   }}
                 />}
               <View style={{ flex: 1 }} onTouchStart={leaveComposer} importantForAccessibility={anchored?'no-hide-descendants':'auto'}>
+                {!!state.chatgpt?.active && hasChatGPT(state) &&
+                  <ChatGPTUsage id={state.chatgpt.active} limited={state.chatgpt.limited} active />}
                 {state.device.background ? (
                   surface === 'toolbar' && <TaskControls state={state.device} perform={perform} />
                 ) : state.device.taskResult &&
@@ -2116,7 +2337,7 @@ function PhoneScreen({
                   <Text style={{ textAlign: 'center', color: c.sub }}>{failure || state.problem}</Text>
                 )}
                 {!state.turns.length ? (
-                  <Start visible={page==='chat' && !disabled && !sheet && !pane.visible} bot={bot?.name} mascot={bot?.mascot} portrait={bot?.portrait} keyboard={keyboard || (!!windowSize.tray && !foldInput?.dock)}
+                  <Start visible={page==='chat' && !disabled && !sheet && !pane.visible} keyboard={starterTyping} covered={starterCovered}
                     starters={starters ? { seed:starters, fill:fillStarter } : undefined}
                     project={starters?.project ? {
                       seed:starters.project,
@@ -2130,44 +2351,13 @@ function PhoneScreen({
                   />
                 ) : (
                   <PhoneTextMenu key={state.id} block={editBlock()} canHandoff={!chatOnly && canAddToComputerDraft} canRevise={canReviseReply(state)}>
-                    <PhoneTimeline chatOnly={chatOnly} reviewing={cardShown} reader={foldInput ? reader : undefined} stage={inlineTask} state={state} live={live} busy={busy} click={click} sent={sent} />
+                    <PhoneTimeline refresh={refresh} chatOnly={chatOnly || !!state.readonly} reviewing={cardShown} reader={foldInput ? reader : undefined} stage={inlineTask} state={state} live={live} busy={busy} click={click} sent={sent} />
                   </PhoneTextMenu>
-                )}
-                {shortcuts.length > 0 && (
-                  <View style={{ height: 50 }}>
-                    <ScrollView
-                      horizontal
-                      keyboardShouldPersistTaps="handled"
-                      showsHorizontalScrollIndicator={false}
-                      contentContainerStyle={{ paddingHorizontal: 14, gap: 6 }}
-                    >
-                      {shortcuts.map(({ key, title }) => (
-                        <Pressable
-                          key={key}
-                          accessibilityRole="button"
-                          onPress={() => send('/' + key)}
-                          style={[
-                            row,
-                            {
-                              backgroundColor: c.surface,
-                              borderRadius: corners.field,
-                              paddingHorizontal: 12,
-                              gap: 6,
-                              marginVertical: 3,
-                            },
-                          ]}
-                        >
-                          <Text style={{ fontSize: 13, color: c.text }}>{title}</Text>
-                          <Text style={{ fontSize: 12, color: c.sub }}>/{key}</Text>
-                        </Pressable>
-                      ))}
-                    </ScrollView>
-                  </View>
                 )}
               </View>
               {state.readonly ? (
                 <View style={paper}>
-                  <Text style={{ padding: 15, color: c.sub }}>{t("当前角色或模型未启用，历史只读。","The original model or Bot is disabled. History is read-only.")}</Text>
+                  <Text style={{ padding: 15, color: c.sub }}>{state.bot ? t("本机 Bot 已停用，这段对话只供查看。","Local Bots are retired. This conversation is read-only.") : t("原模型未启用，这段对话只供查看。","The original model is disabled. This conversation is read-only.")}</Text>
                   <Button label={t('新建对话','New chat')} onPress={() => select()} />
                 </View>
               ) : (
@@ -2177,10 +2367,12 @@ function PhoneScreen({
                   {!chatOnly && <PendingMessages key={state.id} lines={state.queue} running={canFollow} locked={busy}
                     guiding={state.guiding} onPress={queueAction} />}
                   <Composer
+                    shortcuts={shortcuts}
                     fold={foldInput && {plan:foldInput,chat:state.id,reader:state.turns.length?reader:undefined,
                       tools:[
                         {icon:FileText,label:t('文件','File'),run:()=>pick()},
                         {icon:Image,label:t('图片识字','Image text'),run:()=>pick(true)},
+                        ...(referenceTool ? [referenceTool] : []),
                         chatOnly ? {icon:MessageSquare,label:t('切换为自动','Switch to Auto'),run:toggleChatMode}
                           : {icon:Sparkles,label:t('技能','Skills'),run:()=>skills()},
                       ]}}
@@ -2201,6 +2393,8 @@ function PhoneScreen({
                       setInput(value)
                     }}
                     doc={attachment}
+                    imageAttachment={reference && <ArtAttachment key={reference.image.id} image={reference.image}
+                      locked={busy} remove={() => references.remove(reference)} />}
                     remove={() => attach(undefined)}
                     edit={() => attachment && acceptDoc(attachment)}
                     add={[
@@ -2217,6 +2411,7 @@ function PhoneScreen({
                       {icon:LibraryBook,label:t('本机资料','Library'),run:openLibrary},
                       {icon:FileText,label:t('选择文件','Choose file'),detail:t('文本、Markdown','Text, Markdown'),run:()=>pick()},
                       {icon:Image,label:t('从图片提取文字','Read text from image'),run:()=>pick(true)},
+                      referenceTool,
                       {icon:NotebookPen,label:t('写笔记','Write a note'),run:newDoc},
                       !chatOnly && {icon:Globe,label:t('浏览网页','Browser'),divider:true,run:()=>go('browser')},
                       !chatOnly && {icon:Wrench,label:t('手机工具','Device tools'),run:()=>go('tools')},
@@ -2230,7 +2425,7 @@ function PhoneScreen({
                       }
                     }}
                     followUp={canFollow ? followMode : undefined}
-                    send={() => canFollow ? queueAction(followMode) : send()}
+                    send={() => canFollow ? queueAction(followMode) : send(input, false, false, reference)}
                     alternate={canFollow ? () => queueAction(followMode==='queue'?'guide':'queue') : undefined}
                     voice={() => void voice()}
                     recording={recording}
@@ -2275,7 +2470,7 @@ function PhoneScreen({
 
           {page === 'skills' && book && <SkillLibrary
             key={book.scope} book={book} active={skill?.id} back={skillBack}
-            context={Array.from(new Set([bot?.name||'Kivio',state.groups.find(g=>g.id===(
+            context={Array.from(new Set(['Kivio',state.groups.find(g=>g.id===(
               state.history.find(h=>h.id===state.id)?.folder || state.draftGroup))?.name].filter(Boolean))).join(' · ')}
             initial={recipe} save={saveBook} choose={chooseSkill}
             online={!!assignmentValue(phoneModels(state),'light').item}
@@ -2348,7 +2543,7 @@ function PhoneScreen({
                 <Item
                   icon={Smartphone}
                   title={t('长按电源键','Hold power button')}
-                  sub={t('选择唤起数字助理','Choose Digital assistant')}
+                  sub={t('先将 Kivio 设为默认数字助理，再在系统中选择长按唤起助理。部分机型不支持。','Set Kivio as the default assistant, then choose the assistant in power button settings if supported.')}
                   onPress={() => perform('powerGesture')}
                 />
                 <Item
@@ -2359,9 +2554,10 @@ function PhoneScreen({
                 />
               </Group>
               <Group title={t('语音唤起','Voice input')}>
+                {voiceOption('wakeLive', t("系统助手唤起时直接连续对话","Start live conversation on system wake"),
+                  t("开启时也会开启唤起听写。回答自动朗读，轻点声波可打断，长按可收成小球。","Also enables listening on wake. Replies are read aloud. Tap the waveform to interrupt or hold to shrink the bubble."))}
                 {voiceOption('wakeVoice', t("唤起时自动听写","Listen on wake"))}
-                {state.prefs.wakeVoice !== '0' && voiceOption('wakeLive', t("唤起时进入实时对话","Live conversation on wake"), t("自动朗读回答。轻点声波可打断，长按可收成小球。","Replies are read aloud. Tap to interrupt or hold to shrink into a bubble."))}
-                {voiceOption('wakeSend', t("停顿后自动发送","Send after a pause"), t("约 2.5 秒，点文字可以修改","After about 2.5 seconds. Tap to edit."))}
+                {voiceOption('wakeSend', t("停顿后自动发送","Send after a pause"), t("连续对话约 1 秒，普通听写约 2.5 秒。关闭后可在面板修改并手动发送。","About 1 second in live conversation or 2.5 seconds in dictation. Turn off to edit and send manually."))}
                 <Item
                   icon={Mic}
                   title={t('麦克风','Microphone')}
@@ -2388,10 +2584,11 @@ function PhoneScreen({
             <Providers
               state={state}
               configure={configure}
-              create={()=>open('newModelGroup')}
               offline={() => install(true)}
               progress={installing}
               choose={choose}
+              busy={busy} attached={!!(attachment || reference)}
+              act={act} refresh={refresh} forget={forget}
             />
           )}
           {page === 'tasks' && (
@@ -2400,7 +2597,8 @@ function PhoneScreen({
               state={state}
               notifications={()=>requestAccess('notifications')}
               review={text=>{
-                if(input.trim() || attachment || ticket.current || skill)return notice(t('先处理对话中的草稿','Finish the current draft first'))
+                const reason = editBlock('tasks')
+                if (reason) return notice(draftReason(t, reason))
                 go('chat')
                 setInput(text)
                 requestAnimationFrame(()=>composer.current?.focus())
@@ -2435,13 +2633,15 @@ function PhoneScreen({
                 </Group>
                 {speechGroup}
                 <Group title="Agent">
+                  <Item icon={Image} title={t('图片生成模型','Image generation model')}
+                    value={imageModel?.model || t('未启用','Off')} onPress={() => open('imageModel')} />
                   <Item icon={Globe} title={t('网页搜索','Web search')} sub={webSearchTitle(state,t)}
                     onPress={()=>open('webSearch')}/>
                   <Item icon={ListChecks} title={t('任务进行时','While a task runs')}
                     value={followMode==='guide'?t('引导','Guide'):t('排队','Queue')}
                     onPress={()=>open('followUp')} />
                   <Item icon={MessageSquare} title={t('首页推荐','Home suggestions')}
-                    sub={t('在本机结合近期话题、项目和已启用的记忆生成','Use recent topics, projects and enabled memories on this device')}
+                    sub={t('优先使用当前项目、近期已完成的对话和记忆标题。线索不够时显示功能示例。','Uses the current project, recent completed chats and memory titles on this device. Shows examples when needed.')}
                     onPress={()=>pref('homeSuggestions',showSuggestions?'0':'1')}
                     right={<Toggle accessibilityLabel={t('首页推荐','Home suggestions')} value={showSuggestions}
                       onValueChange={v=>pref('homeSuggestions',v?'1':'0')}/>}/>
@@ -2583,8 +2783,12 @@ function PhoneScreen({
                   onChangeText={(name) => updatePreview({ ...preview, name })}
                 />
               ) : (
-                <Text style={{ color: c.text, fontSize: 17, fontWeight: '600' }}>{preview.name}</Text>
+                <Text numberOfLines={2} style={{ color: c.text, fontSize: 17, fontWeight: '600' }}>{preview.source?.display || preview.name}</Text>
               )}
+              {preview.source && <Text style={{ color: c.secondary, fontSize: 13, lineHeight: 19 }}>
+                {t('仅引用下方摘录，可先删减。点击发送后，内容会随本次提问交给所选模型。',
+                  'Review or edit this excerpt. Only the text below goes to the selected model when you send.')}
+              </Text>}
               {page === 'saved' ? (
                 <ScrollView style={{ flex: 1 }}>
                   <Text selectable style={{ fontSize: 16, color: c.text, lineHeight: 24 }}>
@@ -2612,6 +2816,15 @@ function PhoneScreen({
                       preview.editing?t('完成','Done'):t('加入对话','Add to chat')}
                     disabled={!preview.text.trim() || overLimit}
                     onPress={() => {
+                      if (references.snapshot()) return notice(t('请先移除参考图。', 'Remove the reference image first.'))
+                      const origin = preview.source
+                      if (origin) {
+                        const latest = latestView.current
+                        if (!latest || origin.owner !== chatOwner(latest) || input !== origin.before || attachment || latest.active ||
+                            !matchingChat(latest, origin.id, origin.updated, origin.folder) || !sameChatMode() || ticket.current)
+                          return notice(t('对话已更改，请返回重新选择。', 'Chat changed. Go back and select again.'))
+                        setInput(origin.draft)
+                      }
                       attach({name:preview.name,text:preview.text})
                       if (!input.trim()&&preview.suggested)setInput(preview.suggested)
                       show(undefined)
@@ -2642,6 +2855,7 @@ function PhoneScreen({
               )}
             </View>
           )}
+          </Animated.View>
           {activeTab && (
             <NavPill
               active={activeTab}
@@ -2656,6 +2870,7 @@ function PhoneScreen({
               select={switchTab}
             />
           )}
+          </ReservePaneSwipe.Provider>
         </View>
       </Animated.View>
 
@@ -2755,8 +2970,9 @@ function PhoneScreen({
           <View style={{ paddingHorizontal: 16 }}>
             {sheet === 'webSearch' && <WebSearchChoices view={state}
               choose={value=>pref('webSearch',value)} manage={()=>go('providers')}/>}
+            {sheet === 'imageModel' && <ArtModelChoices state={state} chatOnly={chatOnly}
+              choose={id => pref('imageProfile', id)} manage={() => go('providers')} />}
             {sheet === 'followUp' && <FollowUpChoices close={()=>panel(null)} />}
-            {sheet==='newModelGroup' && <ProviderTemplates presets={state.presets} configure={configure}/>}
             {sheet === 'dispatch' && pendingPC && (
               <ComputerDestinations
                 request={pendingPC}
@@ -2917,7 +3133,11 @@ function PhoneScreen({
                     label: h.title || t("未命名对话","Untitled chat"),
                     detail: h.model,
                     icon: MessageSquare,
-                    onPress: () => select(h.id),
+                    onPress: () => {
+                      const latest = latestView.current
+                      if (latest && sameChatMode() && samePhoneStarterView(state, latest) &&
+                          phoneTrayHistory(latest, chatOnly).some(row => row.id === h.id)) select(h.id)
+                    },
                   })),
                 }
               : {

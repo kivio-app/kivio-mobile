@@ -30,13 +30,16 @@ internal class DisplayGesture(context: Context, private val tint: Int, private v
     if (bounds.isEmpty || width < 1 || height < 1) return
     val x = bounds.exactCenterX() / spec.width * width
     val y = bounds.exactCenterY() / spec.height * height
-    val distance = min(.14f * height, bounds.height() / spec.height * height * .32f)
+    val horizontal = direction == "left" || direction == "right"
+    val distance = if (horizontal) min(.14f * width, bounds.width().toFloat() / spec.width * width * .32f)
+      else min(.14f * height, bounds.height().toFloat() / spec.height * height * .32f)
     val shift = when (direction) {
-      "down" -> distance
-      "up" -> -distance
+      "down", "right" -> distance
+      "up", "left" -> -distance
       else -> 0f
     }
-    trace(x, y+shift, x, y-shift, false)
+    if (horizontal) trace(x+shift, y, x-shift, y, false)
+    else trace(x, y+shift, x, y-shift, false)
   }
 
   fun trace(x: Float, y: Float, endX: Float, endY: Float, touched: Boolean) {

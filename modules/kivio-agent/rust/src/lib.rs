@@ -4,6 +4,7 @@ mod apple;
 #[cfg(not(target_os = "ios"))]
 mod bridge;
 mod brief;
+mod chatgpt_plan;
 mod dialogue;
 mod mobile;
 mod stats;
@@ -59,6 +60,8 @@ struct Provider {
     effort: Option<String>,
     #[serde(default)]
     nested_effort: bool,
+    #[serde(default)]
+    chatgpt: bool,
 }
 
 // A compatible gateway keeps its URL and wire format, even with an OpenAI model ID.
@@ -75,6 +78,10 @@ struct Online {
     effort: Option<String>,
 }
 fn online(provider: Provider, decision: bool) -> Result<Online, &'static str> {
+    if provider.chatgpt {
+        // The subscription transport is always streamed, even for a single decision.
+        return chatgpt_plan::online(provider);
+    }
     let mut effort = None;
     let url = reqwest::Url::parse(&provider.endpoint).map_err(|_| "请检查模型地址")?;
     if !(url.scheme() == "https" || (cfg!(test) && url.host_str() == Some("127.0.0.1")))
@@ -438,8 +445,9 @@ fn conversation(
 
 async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
     let local = input.provider.is_none();
+    let chatgpt = input.provider.as_ref().is_some_and(|p| p.chatgpt);
     let adaptive = input.dialogue.is_some();
-    let isolated = input.dialogue.as_ref().is_some_and(|d| d.context.is_some());
+    let proposals = input.dialogue.as_ref().map(dialogue::Dialogue::tools);
     let rejected = input.dialogue.as_ref().map(|d| d.rejected.clone());
     if input.public_evidence
         && (!input.text_only
@@ -530,8 +538,8 @@ async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
         config.limits.max_model_steps = std::num::NonZeroU32::new(1);
     }
     let progress = turn.progress.clone();
-    if adaptive {
-        dialogue::register(&mut config, isolated)?;
+    if let Some(tools) = proposals {
+        tools.register(&mut config)?;
     } else if allow_tools {
         tools::register(&mut config, input.context, &input.prompt, progress.clone())?;
     }
@@ -592,6 +600,7 @@ async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
                     return Ok(json!({"needsPlan":true,"withoutTools":true}));
                 }
                 let (kind, message) = failure_info(error);
+                let message = if chatgpt { chatgpt_plan::message(kind, message) } else { message };
                 // Keep non-protocol refusals distinct from older clients'
                 // retryable "invalid" category, even if HTTP status is 400.
                 let kind = if adaptive && kind == "invalid" { "request" } else { kind };
@@ -599,8 +608,8 @@ async fn run(mut input: Input, turn: &Turn) -> Result<Value, &'static str> {
             }
         },
     };
-    if adaptive {
-        if let Some(mut handoff) = dialogue::handoff(&result, isolated) {
+    if let Some(tools) = proposals {
+        if let Some(mut handoff) = tools.handoff(&result) {
             handoff["performance"] = json!(meter.summary(result.usage.as_ref()));
             turn.progress.lock().unwrap().text.clear();
             return Ok(handoff);

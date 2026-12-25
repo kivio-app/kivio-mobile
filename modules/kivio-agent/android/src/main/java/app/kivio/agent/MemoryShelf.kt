@@ -97,13 +97,15 @@ internal object MemoryShelf {
 
   private fun norm(s:String)=Normalizer.normalize(s,Normalizer.Form.NFKC).lowercase().trim()
   private val tokens=Regex("[\\p{IsHan}]+|[[\\p{L}\\p{N}_-]&&[^\\p{IsHan}]]+")
+  private const val LOOKUP_CHARS=1500
+  private fun han(word:String)=Character.UnicodeScript.of(word.codePointAt(0))==Character.UnicodeScript.HAN
   private fun terms(text:String):Set<String>{
     val result=linkedSetOf<String>()
-    for(m in tokens.findAll(norm(text.take(1500)))){
+    for(m in tokens.findAll(norm(text.take(LOOKUP_CHARS)))){
       val s=m.value
       if(s.length>=2){
         result.add(s)
-        if(Character.UnicodeScript.of(s.codePointAt(0))==Character.UnicodeScript.HAN){
+        if(han(s)){
           val cp=s.codePoints().limit(128).toArray()
           for(i in 1 until cp.size)result.add(String(cp,i-1,2))
         }
@@ -112,37 +114,144 @@ internal object MemoryShelf {
     }
     return result
   }
+  private val spaces=Regex("\\s+")
+  private fun label(s:String)=norm(s).replace(spaces," ")
+
+  // Truncating an identifier must not manufacture a complete word.
+  private fun lookupText(query:String):String{
+    if(query.length<=LOOKUP_CHARS)return label(query)
+    val crossing=tokens.findAll(query.take(LOOKUP_CHARS+2)).firstOrNull{
+      LOOKUP_CHARS in it.range && !han(it.value)
+    }
+    return label(query.take(crossing?.range?.first?:LOOKUP_CHARS))
+  }
+
+  private fun boundaries(input:String):BooleanArray{
+    val boundary=BooleanArray(input.length+1){true}
+    for(token in tokens.findAll(input))if(!han(token.value)){
+      for(i in token.range.first+1..token.range.last)boundary[i]=false
+    }
+    return boundary
+  }
+
+  // Keep the longest heading at each occurrence. A shorter heading must
+  // appear separately to count. Check the actual edges of a Latin phrase,
+  // even when its words are also present elsewhere in the question.
+  private fun named(input:String,rows:List<Entry>):Set<String> =
+    named(input,rows.asSequence().flatMap{sequenceOf(it.title,it.topic)})
+  private fun named(input:String,names:Sequence<String>):Set<String>{
+    val labels=names.filter{it.isNotBlank()}.map(::label).filter{it.length>=2 && it.any(Char::isLetterOrDigit)}.toSet()
+    if(labels.isEmpty())return emptySet()
+    val boundary=boundaries(input)
+    val longest=IntArray(input.length)
+    for(text in labels){
+      var start=input.indexOf(text)
+      while(start>=0){
+        if(boundary[start] && boundary[start+text.length])longest[start]=maxOf(longest[start],text.length)
+        start=input.indexOf(text,start+1)
+      }
+    }
+    val found=mutableSetOf<String>()
+    var end=0
+    for(i in longest.indices)if(longest[i]>0 && i+longest[i]>end){
+      end=i+longest[i]
+      found+=input.substring(i,end)
+    }
+    return found
+  }
+
+  // A conversational separator can break an otherwise complete heading.
+  // This is a reason to consult the owner with the bounded index, never
+  // a reason to read a note, choose an answer or authorize an edit.
+  fun separatedHeading(query:String,ranked:List<Entry>):Boolean{
+    if(ranked.isEmpty())return false
+    val input=lookupText(query)
+    val edges=boundaries(input)
+    return ranked.take(8).any{separated(input,edges,label(it.title))}
+  }
+  private fun separated(input:String,edges:BooleanArray,title:String):Boolean{
+    if(title.length !in 4..60 || !input.contains(title.take(2)))return false
+    val cuts=boundaries(title)
+    for(i in 2..title.length-2){
+      if(!cuts[i] || title[i].isWhitespace())continue
+      val left=title.take(i).trimEnd()
+      val right=title.drop(i)
+      if(left.count(Char::isLetterOrDigit)<2 || right.count(Char::isLetterOrDigit)<2)continue
+      var start=input.indexOf(left)
+      while(start>=0){
+        val end=start+left.length
+        if(edges[start] && edges[end]){
+          for(next in end..minOf(end+4,input.length-right.length)){
+            if(next>end && !input[next-1].isLetter() && input[next-1]!=' ')break
+            if(edges[next] && edges[next+right.length] && input.startsWith(right,next))return true
+          }
+        }
+        start=input.indexOf(left,start+1)
+      }
+    }
+    return false
+  }
+
+  // A common prefix is a poor subject. Only a distinctive ending can
+  // disambiguate a partial request, and only for a focused memory read.
+  private fun suffix(title:String,words:Set<String>,parts:Set<String> = terms(title))=
+    parts.any{part->part in words && title.endsWith(part) && part.length*2>=title.length &&
+      (part.length>=4 || han(part))}
+
   // At most 64 learned records and the bounded manual overflow. Weight
   // uncommon terms locally, so an unrelated recent record does not crowd
   // out an older topic. No network embedding or global profile is needed.
   fun directory(query:String,rows:List<Entry>):List<Entry>{
-    val words=terms(query)
+    val input=lookupText(query)
+    val words=terms(input)
     if(rows.isEmpty() || words.isEmpty())return emptyList()
+    val named=named(input,rows)
+    val edges by lazy(LazyThreadSafetyMode.NONE){boundaries(input)}
     val counts=mutableMapOf<String,Int>()
+    val bodyOnlyCounts=mutableMapOf<String,Int>()
+    data class Candidate(val row:Entry,val priority:Int,val matches:List<Pair<String,Int>>,val weak:String?)
     val evidence=rows.map{row->
-      val title=norm(row.title)
-      val topic=norm(row.topic)
+      val title=label(row.title)
+      val topic=label(row.topic)
       val body=norm(row.body)
-      val tokens=terms(listOf(title,topic,body).joinToString(" "))
+      val titleTerms=terms(title)
+      val topicTerms=terms(topic)
+      val bodyTerms=terms(body)
+      val archived=!row.manual && row.id.startsWith("note-")
+      // A complete split heading should reach the owner ahead of incidental
+      // suffixes. It does not grant permission to read the matching body.
+      val priority=when{
+        title in named->4
+        archived && separated(input,edges,title)->3
+        topic in named->2
+        suffix(title,words,titleTerms)->1
+        else->0
+      }
       val matches=words.mapNotNull{word->
-        // Do not match a short Latin identifier inside another one.
-        if(word !in tokens && Character.UnicodeScript.of(word.codePointAt(0))!=Character.UnicodeScript.HAN)return@mapNotNull null
+        // A word in the body cannot validate a substring of the title.
+        val ideograph=han(word)
         val weight=when{
           word==title->8
-          word in title->5
-          word in topic->3
-          word in body->2
+          word in titleTerms || ideograph && word in title->5
+          word in topicTerms || ideograph && word in topic->3
+          word in bodyTerms || ideograph && word in body->2
           else->return@mapNotNull null
         }
         counts[word]=(counts[word]?:0)+1
         word to weight
       }
-      row to matches
+      // History and manual notes also use directory() to select excerpts.
+      // Limit this filter to archive entries with a single body-only hit.
+      val weak=matches.singleOrNull()?.takeIf{archived && priority==0 && it.second==2}?.first
+      if(weak!=null)bodyOnlyCounts[weak]=(bodyOnlyCounts[weak]?:0)+1
+      Candidate(row,priority,matches,weak)
     }
-    return evidence.filter{it.second.isNotEmpty()}.map{(row,matched)->
-      row to matched.sumOf{(word,weight)->weight*kotlin.math.ln(1.0+rows.size.toDouble()/counts.getValue(word))}
-    }.sortedWith(compareByDescending<Pair<Entry,Double>>{it.second}.thenByDescending{it.first.at}.thenBy{it.first.id})
-      .take(8).map{it.first}
+    return evidence.filter{
+      it.priority>0 || it.matches.isNotEmpty() && (it.weak==null || bodyOnlyCounts.getValue(it.weak)<3)
+    }.map{item->
+      item to item.matches.sumOf{(word,weight)->weight*kotlin.math.ln(1.0+rows.size.toDouble()/counts.getValue(word))}
+    }.sortedWith(compareByDescending<Pair<Candidate,Double>>{it.first.priority}.thenByDescending{it.second}
+      .thenByDescending{it.first.row.at}.thenBy{it.first.row.id}).take(8).map{it.first.row}
   }
 
   // A ranked directory can contain incidental matches from a note's body.
@@ -151,35 +260,24 @@ internal object MemoryShelf {
   // may also match a substantial part of a title or an entire topic.
   fun matching(query:String,ranked:List<Entry>,focused:Boolean):List<Entry>{
     if(ranked.isEmpty())return emptyList()
-    val input=norm(query)
-    val words=terms(input)
-    fun mentions(label:String):Boolean{
-      val text=norm(label)
-      if(text.length<2 || text !in input)return false
-      return tokens.findAll(text).all{m->
-        Character.UnicodeScript.of(m.value.codePointAt(0))==Character.UnicodeScript.HAN ||
-          m.value in words
-      }
-    }
-    val exact=ranked.filter{mentions(it.title)}
+    val input=lookupText(query)
+    val named=named(input,ranked)
+    val exact=ranked.filter{label(it.title) in named}
     if(exact.isNotEmpty() || !focused)return exact.take(3)
-    val topics=ranked.filter{mentions(it.topic)}
+    val topics=ranked.filter{label(it.topic) in named}
     if(topics.isNotEmpty())return topics.take(3)
-    // A shared prefix ("我的…", "work …") is a poor subject. Only a
-    // distinctive ending can disambiguate an otherwise partial request.
-    val partial=ranked.filter{entry->
-      val title=norm(entry.title)
-      terms(title).any{part->
-        part in words && title.endsWith(part) && part.length*2>=title.length &&
-          (part.length>=4 || Character.UnicodeScript.of(part.codePointAt(0))==Character.UnicodeScript.HAN)
-      }
-    }.distinctBy{it.id}
-    return if(partial.size==1)partial else emptyList()
+    val words=terms(input)
+    val partial=ranked.filter{suffix(label(it.title),words)}.distinctBy{it.id}
+    val only=partial.singleOrNull()?:return emptyList()
+    // A short heading may be the only suffix match even though a longer
+    // heading is present in full with a separator. Let the owner choose.
+    if(separatedHeading(query,ranked.filterNot{it.id==only.id}))return emptyList()
+    return partial
   }
 
   // A note may prioritize an existing option, never create or select one.
   // Keep conflicting choices tied. Plain text never grants permission.
-  fun <T> prioritize(options:List<T>,sources:List<String>,mentions:(T,String)->Boolean):List<T>{
+  fun <T,S> prioritize(options:List<T>,sources:List<S>,mentions:(T,S)->Boolean):List<T>{
     if(options.size<2 || sources.isEmpty())return options
     val supported=sources.mapNotNull{line->options.singleOrNull{mentions(it,line)}}.toSet()
     val one=supported.singleOrNull()?:return options
@@ -193,10 +291,12 @@ internal object MemoryShelf {
   }
   fun prioritizeChoices(help:TaskHelp,query:String,sources:List<String>):TaskHelp{
     if(help.choices.size<2 || sources.isEmpty())return help
-    val options=prioritize(help.choices,sources){row,line->
-      val word=norm(row.name)
-      word.length>=2 && word !in norm(query) && word in terms(line)
-    }
+    val names=help.choices.map{label(it.name)}
+    if(named(label(query),names.asSequence()).isNotEmpty())return help
+    // Match a whole option even inside a Chinese sentence, or across
+    // several English words. A prefix of another option is not a vote.
+    val evidence=sources.map{named(label(it),names.asSequence())}
+    val options=prioritize(help.choices,evidence){row,hits->label(row.name) in hits}
     return if(options==help.choices)help else help.copy(choices=options)
   }
   fun headings(rows:List<Entry>)=JSONArray(rows.mapIndexed{i,r->JSONArray(listOf(i+1,r.title)).also{if(r.topic.isNotBlank())it.put(r.topic)}})
@@ -320,7 +420,7 @@ remember:[[回答偏好项,值,逐字依据,2]]，仅限明确的长期偏好。
     // Strong local matches need a planning pass before the first token is
     // streamed. Matching a word in a note's body alone is insufficient.
     fun needsLookup(prompt:String,directory:List<MemoryShelf.Entry>)=
-      MemoryShelf.matching(prompt,directory,focused=true).isNotEmpty()
+      MemoryShelf.matching(prompt,directory,focused=true).isNotEmpty() || MemoryShelf.separatedHeading(prompt,directory)
 
     /** Only the chat profile may select by index. The directory is already
      * scoped. Ignore replaced entries without shifting later row numbers. */
@@ -335,13 +435,14 @@ remember:[[回答偏好项,值,逐字依据,2]]，仅限明确的长期偏好。
         return MemoryShelf.read(indexed,plan.recall).filter{it.isNotBlank()}
       }
       if(step.value=="update_memory_and_reply" || plan.note!=null || plan.remember!=null)return emptyList()
-      return matchingExcerpts(prompt,step,directory.filterNot{it.id in excluded})
+      return matchingExcerpts(prompt,step,directory,excluded)
     }
 
-    private fun matchingExcerpts(prompt:String,step:GoalStep,directory:List<MemoryShelf.Entry>):List<String>{
+    private fun matchingExcerpts(prompt:String,step:GoalStep,directory:List<MemoryShelf.Entry>,
+                                 excluded:Set<String> = emptySet()):List<String>{
       if(step.value!="read_memory" && (step.value.isNotEmpty() || !MemoryPolicy.mayLearn(prompt)))return emptyList()
       return MemoryShelf.matching(prompt,directory,focused=step.value=="read_memory")
-        .map{MemoryShelf.clip(it.body,MemoryShelf.SNIPPET)}.distinct()
+        .filterNot{it.id in excluded}.map{MemoryShelf.clip(it.body,MemoryShelf.SNIPPET)}.distinct()
     }
 
     fun independent(prompt:String,plan:GoalPlan,directory:List<MemoryShelf.Entry>,canLearn:Boolean,

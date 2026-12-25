@@ -1,4 +1,5 @@
 import { corners } from './corners'
+import { ReservePaneSwipe } from './paneGesture'
 import React, { useEffect, useRef, useState } from 'react'
 import { useTypingViewport } from './keyboardView'
 import { chatFrame, modelLabelWidth } from './chatLayout'
@@ -67,6 +68,7 @@ export function SlideButton({
   choose,
   index,
 }: PickProps) {
+  const reserveSwipe = React.useContext(ReservePaneSwipe)
   const { feedback, t: labelFor } = useKit()
   const pulse=usePressPulse()
   const delay = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -116,6 +118,7 @@ export function SlideButton({
         size.current = e.nativeEvent.layout
       }}
       style={style}
+      onTouchStart={reserveSwipe}
       onStartShouldSetResponder={() => true}
       onResponderGrant={(e) => {
         pulse.down()

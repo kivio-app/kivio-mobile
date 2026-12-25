@@ -23,6 +23,7 @@ import {
 import { phone, type PhoneView } from '../../modules/kivio-agent'
 import { Toggle, useKit, useWindowMetrics } from './kit'
 import { AnchorPopup } from './phoneMotion'
+import { SlideMenu, useMenuTrigger } from './slideMenu'
 import type { AnchorRect } from './popupPlacement'
 import { PlainList, Group, Item, row, useColors } from './phoneKit'
 
@@ -108,7 +109,10 @@ function TaskScreenPicker({state,pref}: Pick<Props, 'state'|'pref'>) {
   const {width,height,fontScale}=useWindowMetrics()
   const trigger=React.useRef<React.ElementRef<typeof View>>(null)
   const [anchor,set]=useState<AnchorRect>()
-  React.useEffect(()=>set(undefined),[width,height,fontScale])
+  const unavailable=state.active || !!state.device.background
+  const locked=React.useRef(unavailable)
+  locked.current=unavailable
+  React.useEffect(()=>set(undefined),[width,height,fontScale,unavailable])
   const screens=[
     {id:'auto',name:t('自动','Auto'),hint:t('优先用副屏，不可用时先问我','Prefer a separate display. Ask before using this screen.')},
     {id:'visible',name:t('主屏','This screen'),hint:t('直接在当前屏幕操作','Let me watch and take over.')},
@@ -116,36 +120,25 @@ function TaskScreenPicker({state,pref}: Pick<Props, 'state'|'pref'>) {
   ]
   const current=screens.find(s=>s.id===state.prefs.taskSurface)??screens[0]
   const open=()=>trigger.current?.measureInWindow((x,y,width,height)=>{
-    if(width&&height){feedback('select');set({x,y,width,height})}
+    if(width && height && !locked.current){feedback('select');set({x,y,width,height})}
   })
+  const slide=useMenuTrigger(open)
+  const label=t('默认操作位置','Run phone tasks on')
   return <>
-    <Item icon={AppWindow} title={t('默认操作位置','Run phone tasks on')}
-      disabled={state.active||!!state.device.background}
+    <Item icon={AppWindow} title={label}
+      disabled={unavailable} slide={slide.handlers}
       onPress={open}
       right={<View ref={trigger} collapsable={false} style={[row,{gap:3}]}>
         <Text style={{color:anchor?c.blue:c.sub,fontSize:14}}>{current.name}</Text>
         <ChevronDown size={16} color={anchor?c.blue:c.sub}/>
       </View>}/>
-    {anchor && <AnchorPopup anchor={anchor} intent="details" cardWidth={Math.min(344,294*Math.max(1,fontScale))}
+    {anchor && !unavailable && <AnchorPopup anchor={anchor} intent="details" cardWidth={Math.min(344,294*Math.max(1,fontScale))}
       estimatedHeight={Math.ceil(216*Math.max(1,fontScale))} onClose={()=>set(undefined)}>
-      {(close,maxHeight)=><ScrollView style={{maxHeight}} contentContainerStyle={{padding:6}}>
-        {screens.map(item=>{
-          const checked=current.id===item.id
-          return <Pressable key={item.id} accessibilityRole="menuitem" accessibilityState={{selected:checked}}
-            style={({pressed})=>[row,{borderRadius:corners.inset,paddingVertical:11,paddingHorizontal:13,gap:10,
-              backgroundColor:checked?c.tint:pressed?c.active:'transparent'}]}
-            onPress={()=>{
-              if(!checked){feedback('select');pref('taskSurface',item.id)}
-              close()
-            }}>
-            <View style={{flex:1,gap:3}}>
-              <Text style={{fontSize:16,fontWeight:'600',color:checked?c.blue:c.text}}>{item.name}</Text>
-              <Text style={{fontSize:13,color:c.sub}}>{item.hint}</Text>
-            </View>
-            {checked&&<Check size={18} color={c.blue}/>}
-          </Pressable>
-        })}
-      </ScrollView>}
+      {(close,maxHeight)=><SlideMenu label={label} maxHeight={maxHeight} trigger={slide} close={close}
+        items={screens.map(item=>({
+          key:item.id, title:item.name, subtitle:item.hint, selected:current.id===item.id,
+          run:()=>{if(!locked.current)pref('taskSurface',item.id)},
+        }))}/>}
     </AnchorPopup>}
   </>
 }

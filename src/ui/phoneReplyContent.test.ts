@@ -2,9 +2,78 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Progress, ToolEvent, Turn } from '../../modules/kivio-agent'
 import { chatDisplayTurn } from './phoneChatMode'
+import { directCitation } from './phoneCitations'
 import { citedReply, referenceText } from './phoneCitedReply'
 import { citationTurn, phoneReplyContent, phoneTaskTurn } from './phoneTaskTurn'
-import { present } from './phoneVisual'
+import { phoneActivity, present } from './phoneVisual'
+
+const pending: Turn = { prompt: 'Compare two releases', recordId: 'search' }
+const planned: ToolEvent = { id: 'plan', kind: 'plan', state: 'done' }
+const searching: Progress = { record: 'search', text: '', calls: [], activity: [planned], stage: '正在检索 网页' }
+
+test('a finished plan keeps the current native search phase visible without adding tool receipts', () => {
+  const phases = ['正在检索 网页', '查询公开资料 · 1/2', '正在核对查询结果', '正在补查并核对来源', '正在核对其他查阅途径']
+  const checked: ToolEvent = { id: 'web', kind: 'search', state: 'partial', target: '网页' }
+  for (const stage of phases) {
+    const activity = stage === phases.at(-1) ? [planned, checked] : [planned]
+    const frame = { ...searching, stage, activity }
+    for (let i = 0; i < 2; i++) {
+      const reply = phoneReplyContent(pending, false, true, frame)
+      assert.equal(reply.stage, stage)
+      assert.equal(reply.text, '')
+      assert.deepEqual(phoneActivity(pending, frame).receipts, activity)
+    }
+  }
+  const answer = phoneReplyContent(pending, false, true, { ...searching, text: 'The first release' })
+  assert.equal(answer.text, 'The first release')
+  assert.equal(answer.stage, undefined)
+  assert.equal(pending.activity, undefined)
+})
+
+test('a late phase cannot revive a stopped, answered or replaced turn', () => {
+  for (const row of [
+    { ...pending, reported: true }, { ...pending, completed: true }, { ...pending, completed: false },
+    { ...pending, text: 'Already answered' }, { ...pending, error: 'Cancelled' },
+    { ...pending, recordId: 'new' }, { ...pending, receipt: true },
+  ]) assert.equal(phoneReplyContent(row, false, true, searching).stage, undefined)
+  assert.equal(phoneReplyContent(pending, false, false, searching).stage, undefined)
+  assert.equal(phoneReplyContent(pending, false, true, { ...searching, record: undefined }).stage, undefined)
+  const next = { ...pending, recordId: 'new' }
+  assert.equal(phoneReplyContent(next, false, true).stage, '')
+  assert.equal(phoneReplyContent(next, false, true, { ...searching, record: 'new', stage: 'Checking results' }).stage,
+    'Checking results')
+})
+
+test('running tools, device stages, approval and published results own their progress', () => {
+  const reading: ToolEvent = { id: 'read', kind: 'search', state: 'running' }
+  const frame = { ...searching, activity: [planned, reading] }
+  assert.equal(phoneReplyContent(pending, false, true, frame).stage, undefined)
+  assert.equal(phoneReplyContent(pending, false, true, { ...searching, calls: ['read_document'] }).stage, undefined)
+  assert.equal(phoneReplyContent(pending, true, true, searching).stage, undefined)
+  for (const row of [
+    { ...pending, task: 'phone' }, { ...pending, webResult: 'Already checked' },
+    { ...pending, action: { kind: 'reviewMessage', label: 'Send?', value: '' } },
+    { ...pending, draft: { name: 'Notes', text: 'Saved' } },
+    { ...pending, art: { status: 'running' as const, profile: 'image', provider: 'test', model: 'm', size: '', prompt: 'A', count: 1 } },
+  ]) assert.equal(phoneReplyContent(row, false, true, searching).stage, undefined)
+  const done = { ...reading, state: 'done' as const }
+  assert.equal(phoneReplyContent(pending, false, true, { ...frame, activity: [planned, done], stage: 'Checking' }).stage,
+    'Checking')
+})
+
+test('the ordinary thinking placeholder and unbound iOS working bubble remain available', () => {
+  assert.equal(phoneReplyContent(pending, false, true).stage, '')
+  assert.equal(phoneReplyContent(pending, false, true, { ...searching, stage: '   ' }).stage, '')
+  const ios = { prompt: 'Hello' }
+  assert.equal(phoneReplyContent(ios, false, true, { text: '', calls: [], stage: 'Working…' }).stage, 'Working…')
+  assert.equal(phoneReplyContent(ios, false, true, searching).stage, undefined)
+})
+
+test('a native retry card owns the error until dismissed', () => {
+  const row = { prompt: 'Draw the readings', error: 'I could not verify the plan.' }
+  assert.equal(phoneReplyContent(row, true, false).inlineError, undefined)
+  assert.equal(phoneReplyContent(row, false, false).inlineError, row.error)
+})
 
 const url = 'https://docs.aside.com/changelog/native'
 const status = '网页 · 未核实 · 只取到搜索摘要，尚未核实正文'
@@ -28,10 +97,30 @@ const live: Progress = { record: 'a', calls: [], text: 'checking…', activity: 
 function render(row: Turn, review: boolean, running: boolean, progress?: Progress, stage?: ToolEvent[]) {
   const view = phoneReplyContent(row, review, running, progress)
   const rich = present(view.text, view.streaming)
-  const refs = view.streaming || !view.text || row.error ? undefined
+  const refs = !view.text || row.error ? undefined
     : citedReply(rich.body, rich.suffix, citationTurn(row, progress, stage))
   return { ...view, rich, refs }
 }
+
+test('a live citation contracts only a matching trace and leaves the plain reply unmodified', () => {
+  const pending = { prompt: turn.prompt, recordId: 'a' }
+  const current = { ...live, text: 'Read ' + url + ' for more.' }
+  const shown = render(pending, false, true, current)
+  assert.equal(shown.streaming, true)
+  assert.ok(shown.refs)
+  assert.equal(shown.refs.body.includes(url), false)
+  assert.equal(shown.rich.plain, current.text)
+  assert.equal(directCitation(shown.refs.sources[0]), false)
+  assert.deepEqual(referenceText(shown.refs.body, shown.refs.references, source => source.url),
+    ['Read ', url, ' for more.'])
+  assert.equal(render(pending, false, true, { ...current, record: 'old' }).refs, undefined)
+  assert.equal(render({ ...pending, citations: [] }, false, true, current).refs, undefined)
+  const finished = render({ ...pending, text: current.text, citations: turn.citations }, false, false)
+  assert.ok(finished.refs)
+  assert.equal(directCitation(finished.refs.sources[0]), true)
+  assert.equal(finished.refs.body, shown.refs.body)
+  assert.equal(finished.rich.plain, current.text)
+})
 
 test('an unfinished app search keeps the one public snippet above the separate clarification', () => {
   for (const running of [true, false]) {

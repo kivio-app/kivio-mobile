@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Animated, Image, View, type GestureResponderEvent } from 'react-native'
 import * as Clipboard from 'expo-clipboard'
 import { File } from 'expo-file-system'
 import { Check, Copy, ZoomIn, ZoomOut } from 'lucide-react-native'
 import { extractBase64FromImageDataUrl } from './attachmentFlow'
 import { Button, IconButton, useKit } from './kit'
-import { MediaFrame } from './mediaFrame'
+import { MediaFrame, type DismissMedia } from './mediaFrame'
 import {
   cropPhoto,
   fitPhoto,
@@ -18,7 +18,12 @@ import {
 
 type Contact = { point: Point; span: number; count: number }
 const apart = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
-export function ImageLightBox({ uri, title, onClose }: { uri: string; title?: string; onClose: () => void }) {
+export function ImageLightBox({ uri, title, onClose, footer }: {
+  uri: string
+  title?: string
+  onClose: () => void
+  footer?: (dismiss: DismissMedia) => ReactNode
+}) {
   const { t, feedback, reduceMotion, notice } = useKit()
   const [copied, setCopied] = useState(false)
   useEffect(() => {
@@ -182,6 +187,7 @@ export function ImageLightBox({ uri, title, onClose }: { uri: string; title?: st
             />
           </View>
         ) : (
+          <>
           <View
             accessible
             accessibilityRole="image"
@@ -248,6 +254,8 @@ export function ImageLightBox({ uri, title, onClose }: { uri: string; title?: st
               />
             </Animated.View>
           </View>
+          {footer?.(dismiss)}
+          </>
         )
       }
     </MediaFrame>

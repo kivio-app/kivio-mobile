@@ -45,11 +45,26 @@ internal data class PublicPage @JvmOverloads constructor(
   // A reviewed selection can span languages and terms. The host validates
   // its IDs against this turn, never re-ranks it by keyword overlap.
   val selectedByModel:Boolean=false,
-  private val support:Map<String,String> = emptyMap()
+  private val support:Map<String,String> = emptyMap(),
+  // Request-local diagnostics for the research planner. A successful
+  // sibling must not erase why a selected document was unavailable.
+  val readIssues:Map<String,PublicLookup.Failure> = emptyMap(),
+  val requiredSite:String="",val needsSource:Boolean=false,val requestBlocked:Boolean=false
 ) {
+  private val inScope get()=!requestBlocked && !needsSource && (requiredSite.isEmpty() ||
+    selectedByModel && hits.all{PublicSearch.matchesSite(requiredSite,it.url)})
+  fun sourceGap(english:Boolean):String?{
+    if(requestBlocked)return if(english)"The proposed web search did not meet the source restrictions and was not sent."
+      else "这次网页检索不符合来源限制，未发出请求。"
+    if(needsSource && requiredSite.isBlank())return if(english)
+      "The retrieved material did not cover the required source." else "已查到的资料未覆盖所需来源。"
+    if(requiredSite.isBlank() || verified || answerSupported)return null
+    return if(english)"I couldn't verify the requested information on $requiredSite."
+      else "尚未在 $requiredSite 找到能核实所问内容的资料。"
+  }
   /** A grounded answer from a complete excerpt is distinct from reading
    * the original. A copied page must retain all matching receipts. */
-  val answerSupported get()=source=="网页" && selectedByModel && !hasReadableContent &&
+  val answerSupported get()=inScope && source=="网页" && selectedByModel && !hasReadableContent &&
     unavailable.isBlank() && hits.isNotEmpty() && hits.all{hit->
       support[hit.url]?.let{quote->quote.length in 4..600 && quote.any(Char::isLetterOrDigit) &&
         PublicWeb.compact(hit.snippet.removePrefix("Exa 摘要 · "),900).contains(quote)}==true
@@ -57,17 +72,19 @@ internal data class PublicPage @JvmOverloads constructor(
   // A search engine result is discovery evidence, not a read receipt.
   // Structured providers return the requested fields through their APIs.
   val hasReadableContent get()=hits.isNotEmpty() && (source!="网页" || hits.any{it.body.isNotBlank()})
-  val verified get()=unavailable.isBlank() && hasReadableContent
+  val verified get()=inScope && unavailable.isBlank() && hasReadableContent
   // Keep the network diagnosis in the trace. The answer needs to know
   // which evidence exists and whether it supports all of the claims.
   fun forAnswer():PublicPage{
-    val failure=PublicLookup.Failure.from(this)?:return this
+    sourceGap(false)?.let{return copy(hits=emptyList(),unavailable=it,readIssues=emptyMap())}
+    val evidence=if(readIssues.isEmpty())this else copy(readIssues=emptyMap())
+    val failure=PublicLookup.Failure.from(this)?:return evidence
     // A review that stopped without a selection says nothing about which
     // facts the original contains. Leave that judgement to the reader.
     // Keep discovery previews in the source card, outside the body budget.
     if(source=="网页" && failure==PublicLookup.Failure.DOCUMENT_UNVERIFIED && hasReadableContent)
-      return copy(hits=hits.filter{it.body.isNotBlank()},unavailable="仅依据已读段落逐项作答，缺少所问事实时说明")
-    return copy(unavailable=when{
+      return evidence.copy(hits=hits.filter{it.body.isNotBlank()},unavailable="仅依据已读段落逐项作答，缺少所问事实时说明")
+    return evidence.copy(unavailable=when{
       hits.isEmpty()->"没有可用的公开资料"
       hasReadableContent->"原文未能证实全部内容"
       else->""
@@ -81,6 +98,7 @@ internal data class PublicPage @JvmOverloads constructor(
   fun render(limit: Int) = render(limit,false)
   fun render(limit: Int,english:Boolean): String {
     if (limit <= 0) return ""
+    sourceGap(english)?.let{return clipEvidence(it,limit)}
     val name=if(english && source=="网页")"Web" else source
     val issue=PublicLookup.Failure.message(unavailable,english)
     val title = "$name · $term"+if(hits.isNotEmpty() && issue.isNotBlank())" · $issue" else ""
@@ -162,6 +180,13 @@ internal class GoalEvidence {
     hasFacts = true
   }
   fun add(page: PublicPage) {
+    if(page.sourceGap(false)!=null){
+      val missing=page.forAnswer()
+      publicPages.add(missing)
+      sections.add(missing::render)
+      failures.add(missing)
+      return
+    }
     publicPages.add(page)
     sections.add(page.forAnswer()::render)
     if(page.hits.any{it.snippet.isNotBlank()} || page.hasReadableContent && !page.verified)hasExcerpts=true

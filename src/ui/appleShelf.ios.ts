@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { PhoneBot, SkillBook } from '../../modules/kivio-agent'
+import type { SkillBook } from '../../modules/kivio-agent'
 import { transport } from '../../modules/kivio-transport'
 import {
   initialApplePrefs,
   copyIntoApple,
   restoreApplePrefs,
+  appleChatAccess,
   upsertThread,
   type ApplePrefs,
   type AppleThread,
@@ -15,7 +16,6 @@ import type { CopyWriter } from '../core/desktopImport'
 import { emptyBook } from './phoneSkills'
 import { excludeAppleHabits, recordAppleHabit, removeAppleHabits } from './appleHabits'
 import { useKit } from './kit'
-import { canWriteBot, type BotWrite } from '../core/libraryBots'
 
 // One device-only vault. Model credentials stay in the native provider vault.
 // Never keep the selected document, OCR payload, voice recording or unsent draft.
@@ -27,12 +27,10 @@ export function useAppleShelf(model: string) {
   const [prefs, show] = useState<ApplePrefs>(initialApplePrefs)
   const [ready, loaded] = useState(false)
   const [key, select] = useState(uid)
-  const [who, identify] = useState('')
   const folder = useRef<string | undefined>(undefined)
   const data = useRef(prefs)
   const thread = prefs.threads.find((item) => item.id === key)
-  const bot = prefs.bots[who]
-  const scope = JSON.stringify([model, who])
+  const { scope, readonly } = appleChatAccess(model, thread)
   const route = useMemo(() => ({ key, scope }), [key, scope])
   const currentRoute = useRef<typeof route | undefined>(route)
   currentRoute.current = route
@@ -80,17 +78,15 @@ export function useAppleShelf(model: string) {
     },
     [ready, notice, t],
   )
-  const start = (id = '', group?: string) => {
+  const start = (group?: string) => {
     currentRoute.current = undefined
     folder.current = group
     select(uid())
-    identify(id)
   }
   const open = (thread: AppleThread) => {
-    if (thread.id !== key || thread.bot !== who) currentRoute.current = undefined
+    if (thread.id !== key) currentRoute.current = undefined
     folder.current = thread.folder
     select(thread.id)
-    identify(thread.bot)
   }
   const forget = async (id: string) => {
     const success = await commit((s) => {
@@ -100,45 +96,9 @@ export function useAppleShelf(model: string) {
     })
     if (success && key === id && currentRoute.current === route) start()
   }
-  const run = async (op: string, person: BotWrite) => {
-    const id = person.id || ''
-    if (op === 'save' || op === 'follow') {
-      if (!canWriteBot(data.current.bots, person)) return false
-      const name = person.name?.trim()
-      if (!name) return false
-      const row: PhoneBot = {
-        name,
-        id: id || uid(),
-        role: person.role || '',
-        memory: person.memory || '',
-        items: person.items || '',
-        paused: !!person.paused,
-        origin: person.origin,
-      }
-      return commit((s) => ({ ...s, bots: { ...s.bots, [row.id]: row } }))
-    }
-    if (op === 'delete') {
-      const ok = await commit((s) => {
-        if (!id || !s.bots[id]) return s
-        const bots = { ...s.bots }
-        delete bots[id]
-        const books = Object.fromEntries(Object.entries(s.books).filter(([k]) => JSON.parse(k)[1] !== id))
-        const threads = s.threads.map((row) => row.bot === id ? excludeAppleHabits(row) : row)
-        return { ...s, bots, books, threads }
-      })
-      if (ok && who === id && currentRoute.current === route) start()
-      return ok
-    }
-    if (op !== 'open' && op !== 'new') return false
-    const prior = op === 'open' && data.current.threads.find((th) => th.bot === id)
-    if (prior) open(prior)
-    else start(id)
-    return true
-  }
   const saveBook = async (value: SkillBook) => {
     if (currentRoute.current !== route || value.scope !== scope ||
-        value.revision !== (data.current.books[scope]?.revision ?? 0) ||
-        (who && !data.current.bots[who])) return false
+        value.revision !== (data.current.books[scope]?.revision ?? 0)) return false
     const row = { ...value, revision: value.revision + 1 }
     return commit((s) => {
       const threads = s.books[scope]?.patterns.length && !row.patterns.length
@@ -150,12 +110,11 @@ export function useAppleShelf(model: string) {
   const update = (change: (previous: AppleTurn[]) => AppleTurn[], verified?: string[]) =>
     commit((s) => {
       const old = s.threads.find((th) => th.id === key)
-      if (currentRoute.current !== route || (!!thread && !old) ||
-          (old && (old.bot !== who || old.folder !== folder.current)) ||
-          (who && (!s.bots[who] || s.bots[who].paused))) return s
+      if (currentRoute.current !== route || readonly || (!!thread && !old) ||
+          (old && (old.bot || old.folder !== folder.current))) return s
       const next = change(old?.turns ?? [])
       if (!next.length) return s
-      const threads = upsertThread(s.threads, key, who, next)
+      const threads = upsertThread(s.threads, key, '', next)
       if (!old && folder.current && threads[0]?.id === key) threads[0].folder = folder.current
       const after = verified?.length && book.scope === scope && threads[0]?.id === key
         ? recordAppleHabit(s, book, old, threads[0], verified)
@@ -165,7 +124,7 @@ export function useAppleShelf(model: string) {
       return { ...s, threads, books: after ? { ...s.books, [scope]: after } : s.books }
     })
   const revise = async (record: AppleTurn,op:AppleRevision,answer?:AppleTurn)=>{
-    if(!thread || !thread.turns.includes(record))return false
+    if(readonly || !thread || !thread.turns.includes(record) || currentRoute.current !== route)return false
     const next=reviseAppleThread(thread,record.id,op,uid(),t('分支 · ','Branch · '),answer)
     if(next===undefined)return false
     const saved=await commit(s=>{
@@ -176,7 +135,7 @@ export function useAppleShelf(model: string) {
       return {...s,books,threads:next?[next,...threads]:threads}
     })
     if(saved && currentRoute.current === route) {
-      if(!next)start(who,thread.folder)
+      if(!next)start(thread.folder)
       else if(next.id!==key)open(next)
     }
     return saved
@@ -194,9 +153,7 @@ export function useAppleShelf(model: string) {
     revise,
     prefs,
     commit,
-    who,
     selectedFolder: folder.current,
-    bot,
     book,
     scope,
     key,
@@ -205,9 +162,8 @@ export function useAppleShelf(model: string) {
     start,
     open,
     forget,
-    run,
     saveBook,
     update,
-    readonly: !!who && (!bot || bot.paused),
+    readonly,
   }
 }

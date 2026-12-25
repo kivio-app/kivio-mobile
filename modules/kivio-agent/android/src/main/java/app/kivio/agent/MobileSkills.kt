@@ -17,6 +17,13 @@ internal object MobileSkills {
   private fun clean(s:String,n:Int)=s.trim().also{ require(it.length<=n && !it.contains('\u0000')) }
   fun empty()=JSONObject().put("revision",0).put("remember",true).put("auto",true)
     .put("disabled",JSONArray()).put("custom",JSONArray()).put("patterns",JSONArray())
+  // A removed project inherits disabled built-ins only. In particular,
+  // neither an explicit skill id nor a manual save can adopt a personal book.
+  fun detached(source:JSONObject)=empty().put("scope",DETACHED)
+    .put("remember",false).put("auto",false)
+    .put("disabled",JSONArray(keys(source.optJSONArray("disabled")).filter{it in builtInIds}))
+  private val builtInIds by lazy{entries(bundled).map{it.getString("id")}.toSet()}
+  const val DETACHED="[]"
   // Native-only method records are never part of a public model directory
   // or editable bridge payload. Reconcile uses the original trusted rows.
   fun view(book:JSONObject):JSONObject {
@@ -24,11 +31,12 @@ internal object MobileSkills {
     for(pattern in entries(visible.optJSONArray("patterns"))){
       pattern.remove("reading")
       pattern.remove("routes")
+      pattern.remove(AppReading.FIELD)
     }
     return visible
   }
   fun prune(book:JSONObject,now:Long=System.currentTimeMillis()):Boolean {
-    var changed=false
+    var changed=AppReading.prune(book,now)
     val enabled=book.optBoolean("remember")
     for(pattern in entries(book.optJSONArray("patterns"))){
       val reading=pattern.optJSONObject("reading")
@@ -65,6 +73,7 @@ internal object MobileSkills {
     val patterns=entries(old.optJSONArray("patterns")).filter{it.optString("key") in kept}.map{JSONObject(it.toString())}
     if(!remember)patterns.forEach{it.remove("routes");it.remove("reading")}
     result.put("patterns",JSONArray(patterns))
+    if(!result.optBoolean("auto"))AppReading.clear(result)
     val existing=entries(old.optJSONArray("custom")).associateBy{it.optString("id")}
     val ids=entries(bundled).map{it.getString("id")}.toMutableSet()
     val rows=entries(raw.optJSONArray("custom"))
@@ -96,13 +105,15 @@ internal object MobileSkills {
     }))
     return result.put("disabled",JSONArray(keys(raw.optJSONArray("disabled")).distinct().filter{it in ids}))
   }
-  // Entries are local to one planning request. Never put personal UUIDs, long
-  // examples or instructions into the automatic routing prompt.
+  // Entries are local to one planning request. Personal UUIDs, examples
+  // and free-form instructions never enter the selector's context.
   class Index(catalog:JSONArray,manual:String) {
     val rows=JSONArray()
     val explicit:String?
     private val ids=mutableMapOf<String,String>()
+    private val guides=linkedMapOf<String,()->String>()
     init {
+      val defaults=entries(bundled).associateBy{it.getString("id")}
       for(i in 0 until catalog.length()){
         val entry=catalog.getJSONObject(i)
         val id=entry.getString("id")
@@ -110,26 +121,48 @@ internal object MobileSkills {
         ids[token]=id
         val row=JSONArray().put(token).put(entry.getString("purpose"))
         entry.optJSONArray("method")?.let{row.put(it)}
+        // Always reconstruct a guide from our resources. menu() only
+        // supplies method codes when the saved template is still intact.
+        val builtin=defaults[id]
+        val method=keys(entry.optJSONArray("method"))
+        // A final format is guidance, never an action. Rebuild it only for
+        // the selected guide, from the same local catalog as the steps.
+        val guide=method+listOfNotNull(entry.optString("formatHint").takeIf{it.startsWith(":")})
+        if(builtin!=null)guides[token]={builtin.getString("instructions")}
+        else if(SkillRecipes.valid(guide))guides[token]={guide.joinToString("\n",transform=SkillRecipes::instructions)}
         rows.put(row)
       }
       explicit=ids.entries.firstOrNull{it.value==manual}?.key
     }
     fun resolve(value:String)=ids[value].orEmpty()
+    fun guide(token:String):JSONObject?{
+      if(explicit!=null && explicit!=token)return null
+      val body=guides[token]?.invoke()?:return null
+      return JSONObject().put("id",token).put("instructions",body)
+    }
+    fun describe(input:JSONObject,discover:Boolean):JSONObject{
+      input.put("skills",rows).put("explicitSkill",explicit)
+      if(explicit!=null)guide(explicit)?.let{input.put("skillGuides",JSONArray().put(it))}
+      else if(discover && guides.isNotEmpty())input.put("readableSkills",JSONArray(guides.keys.toList()))
+      return input
+    }
   }
   @JvmOverloads fun menu(book:JSONObject,manual:String,automatic:Boolean=true):JSONArray {
-    // Only the short catalog is exposed at selection time. Full instructions
-    // are supplied to the answering model after a valid ID is selected.
+    // The selector receives this short catalog through Index. Personal
+    // instructions remain exclusive to the answering model after selection.
     val choices=all(book).filter{automatic || manual.isNotBlank() || !it.optString("id").startsWith("learn-")}
     val chosen=choices.filter{it.optString("id")==manual}
     require(manual.isBlank() || chosen.size==1)
     return JSONArray((if(manual.isBlank())choices else chosen).map{
-      val workflow=it.optString("from").takeIf(String::isNotEmpty)?.split('|')?.takeIf{list->
+      val recipe=it.optString("from").takeIf(String::isNotEmpty)?.split('|')?.takeIf{list->
         val body=it.optString("instructions")
         (template(list)?.optString("instructions")==body || legacyTemplate(list)?.optString("instructions")==body)
-      }?.filterNot{code->code.startsWith(":")}?.takeIf{method->method.isNotEmpty()}
+      }
+      val workflow=recipe?.filterNot{code->code.startsWith(":")}?.takeIf{method->method.isNotEmpty()}
       JSONObject().put("id",it.getString("id")).put("purpose",it.optString("brief").ifBlank{it.optString("name")})
         .apply{
           if(workflow!=null)put("method",JSONArray(workflow))
+          recipe?.lastOrNull()?.takeIf{code->code.startsWith(":")}?.let{format->put("formatHint",format)}
           if(manual.isNotBlank() && workflow!=null)put("stepsToVerify",JSONArray(workflow.map(SkillRecipes::instructions)))
         }
     })
@@ -229,6 +262,9 @@ internal object MobileSkills {
     val previous=prior.firstOrNull{SkillRecipes.same(it.optString("key"),key)}
     previous?.optJSONObject("routes")?.let{memory.put("routes",JSONObject(it.toString()))}
     previous?.optJSONObject("reading")?.let{memory.put("reading",JSONObject(it.toString()))}
+    if(book.optBoolean("auto"))previous?.optJSONObject(AppReading.FIELD)?.let{
+      memory.put(AppReading.FIELD,JSONObject(it.toString()))
+    }
     val saved=rows.firstOrNull{SkillRecipes.matches(it,key)}
     // The task selector has already seen this scope's catalog. Reuse its
     // decision, without sending the goal to another model on every completion.

@@ -3374,6 +3374,103 @@ test('the phone sends a named desktop conversation request through its authentic
   }
 })
 
+test('a phone handoff never enters the ordinary offline composer queue', async (t) => {
+  const { decideComputer, dispatchComputer, dispatchOutcome } = await import('../ui/phoneRemote')
+  const { mobile, start, host, calls } = environment(4)
+  t.after(() => mobile.stop())
+  await start()
+  const request = decideComputer([host('A')], { tool: 'computer', entity: 'thread', target: '共享', prompt: '共享' })!
+  const api = {
+    ...mobile,
+    send(...args: Parameters<typeof mobile.send>) {
+      mobile.setActive(true, false)
+      assert.equal(host('A').canQueue, true)
+      return mobile.send(...args)
+    },
+  }
+  await assert.rejects(dispatchComputer(api, request.matches[0], 'test'), e => dispatchOutcome(e) === 'changed')
+  assert.deepEqual(host('A').deliveries, [])
+  assert.equal(calls.filter(c => c.cmd === 'chat_send_message').length, 0)
+  await mobile.send('A', 'conv', 'manual')
+  assert.equal(host('A').deliveries[0].state, 'queued')
+})
+
+test('a phone handoff rechecks the source after intent persistence and before any desktop write', async () => {
+  const { decideComputer, dispatchComputer } = await import('../ui/phoneRemote')
+  for (const entity of ['thread', 'project'] as const) {
+    const { mobile, start, host, native, calls } = environment(4)
+    let current = true
+    const write = native.write!
+    native.write = async (key, value) => {
+      await write(key, value)
+      if (key === 'mobile.1.A.intent' && value.includes('"sending"')) current = false
+    }
+    try {
+      await start()
+      const target = entity === 'thread' ? '共享' : '项目'
+      const request = decideComputer([host('A')], { tool: 'computer', entity, target, prompt: target })!
+      const api = { ...mobile, agents: async () => [{ id: 'builtin', name: 'Kivio', models: [] }] }
+      await assert.rejects(dispatchComputer(api, request.matches[0], 'test', () => current), /SOURCE_CHANGED/)
+      assert.equal(host('A').deliveries[0].state, 'paused')
+      assert.equal(calls.some(c => ['chat_send_message', 'chat_create_conversation'].includes(c.cmd)), false)
+    } finally {
+      mobile.stop()
+    }
+  }
+})
+
+test('phone handoffs require the matching user message and distinguish execution failure from rejection', async () => {
+  const { decideComputer, dispatchComputer, dispatchOutcome } = await import('../ui/phoneRemote')
+  for (const sensitive of [false, true]) {
+    for (const result of ['ok', 'wrong-id', 'wrong-chat', 'assistant', 'missing', 'failed', 'rejected', 'lost', 'STALE_RUN', 'STALE']) {
+      const { mobile, start, host, native, store } = environment(4)
+      const rpc = native.rpc!
+      let writes = 0
+      native.rpc = async (...args) => {
+        if (args[2] !== 'chat_send_message') return rpc(...args)
+        writes++
+        if (result === 'lost') throw Error('network')
+        if (result === 'STALE_RUN' || result === 'STALE') throw Object.assign(Error(), { code: result })
+        if (result === 'rejected') return { success: false }
+        const message = {
+          id: result === 'wrong-id' ? 'earlier' : args[3].userMessageId,
+          role: result === 'assistant' ? 'assistant' : 'user',
+        }
+        return {
+          success: result !== 'failed',
+          conversation: {
+            id: result === 'wrong-chat' ? 'other' : args[3].conversationId,
+            messages: result === 'missing' ? [] : [message],
+          },
+        }
+      }
+      try {
+        await start()
+        const request = decideComputer([host('A')], { tool: 'computer', entity: 'thread', target: '共享', prompt: '共享' })!
+        const text = sensitive ? 'https://example.invalid/?private=ephemeral' : 'test'
+        const dispatch = dispatchComputer(mobile, request.matches[0], text)
+        if (result === 'ok') assert.equal((await dispatch).conversationId, 'conv')
+        else {
+          const expected = result === 'failed' ? 'failed' :
+            result === 'rejected' || result === 'STALE_RUN' ? 'changed' : 'unknown'
+          await assert.rejects(dispatch, error => dispatchOutcome(error) === expected, result)
+          if (!sensitive && result === 'STALE_RUN') assert.equal(host('A').deliveries[0].state, 'rejected')
+        }
+        assert.equal(writes, 1)
+        if (sensitive) {
+          assert.deepEqual(host('A').deliveries, [])
+          assert.ok(![...store.saved.values()].some(value => value.includes('ephemeral')))
+        } else if (result === 'failed') {
+          assert.equal(host('A').deliveries[0].state, 'accepted')
+          assert.match(host('A').deliveries[0].error!, /执行失败/)
+        }
+      } finally {
+        mobile.stop()
+      }
+    }
+  }
+})
+
 test('applyDirectory reconciles waiting statuses, demotes omitted olderSettled running threads, and handles subagent/archived patches', () => {
   const snap1 = applyDirectory(undefined, {
     type: 'shell_snapshot',

@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComputerReceiptTest {
+  @Test fun cancellingAPickerAndConfirmedExecutionFailureHaveDifferentReceipts(){
+    val owned=Any()
+    val pick=ComputerReceipt("id",owned,"files",100)
+    assertNull(pick.complete("id",owned,"failed",200,true))
+    assertTrue(pick.complete("id",owned,"cancelled",200,true)!!.contains("Nothing sent"))
+    assertNull(pick.complete("id",owned,"opened",201,true))
+    val task=ComputerReceipt("id",owned,"request",100)
+    assertTrue(task.complete("id",owned,"failed",200,false)!!.contains("收到消息，但执行失败"))
+    assertNull(task.complete("id",owned,"submitted",201,false))
+  }
   @Test fun receiptsBindToOneObjectOneRequestAndOneShortWindow(){
     val turn=Any()
     val memo=ComputerReceipt("nonce",turn,"terminal",1800)

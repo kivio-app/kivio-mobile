@@ -5,9 +5,7 @@ import org.json.JSONObject
 
 /** Same inert data contract as phoneVisual.present. Only the local host can add tool receipts. */
 internal object MobilePresentation {
-  private val start=Regex("""(?:^|\n)[ \t]*```kivio[ \t]*\r?\n""")
-  private val end=Regex("""\r?\n[ \t]*```[ \t]*(?:\r?\n|$)""")
-  private val code=Regex("""(?m)^[ \t]*```""")
+  private val fence=Regex("""(?m)^ {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|\z)""")
   private val unsafe=Regex("""[<>\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|://|www\.""",RegexOption.IGNORE_CASE)
   private fun JSONObject.string(key:String,limit:Int,optional:Boolean=false):String {
     if(optional && isNull(key))return ""
@@ -68,15 +66,142 @@ internal object MobilePresentation {
   fun marks(items:JSONArray?)=if(items==null)emptySet() else
     (0 until minOf(10,items.length())).map{items.optInt(it,-1)}.filter{it in 0..9}.toSet()
   fun plain(raw:String,marked:JSONArray?=null,servings:Int=0)=present(raw).plain(marks(marked),servings)
-  // A completed card may be followed by more prose. Never surface half a JSON
-  // object as selectable UI. Invalid responses remain visible as ordinary text.
-  fun live(raw:String):Result {
-    val open=start.find(raw)?:return Result(raw)
-    val before=raw.substring(0,open.range.first)
-    if(code.findAll(before).count()%2!=0)return Result(raw)
-    if(end.find(raw,open.range.last+1)!=null)return present(raw)
-    if(raw.length-open.range.last>6101)return Result(raw)
-    return Result(before.trimEnd().ifBlank{"正在整理结果…"})
+  fun live(raw:String)=render(raw,true)
+  fun present(raw:String)=render(raw,false)
+
+  // Examples inside real code belong to the enclosing fence, including longer
+  // markers and tilde fences. Only an isolated, top-level kivio tag is special.
+  private fun MatchResult.closes(marker:String)=
+    groupValues[1].startsWith(marker) && groupValues[2].isBlank()
+  private fun opening(raw:String):MatchResult? {
+    if(!raw.contains("kivio",ignoreCase=true))return null
+    var outer:String?=null
+    for(line in fence.findAll(raw)){
+      if(outer!=null){
+        if(line.closes(outer))outer=null
+      }else if(line.groupValues[2].trim().equals("kivio",ignoreCase=true))return line
+      else outer=line.groupValues[1]
+    }
+    return null
+  }
+
+  // A provider can omit the closing fence or emit it *after* the answer.
+  // Locate the first complete object before asking JSONObject to decode it.
+  private fun objectEnd(raw:String):Int? {
+    var depth=0
+    var quoted=false
+    var escaped=false
+    for(i in raw.indices){
+      val c=raw[i]
+      if(quoted){
+        if(c=='\n' || c=='\r')return null
+        if(escaped)escaped=false else if(c=='\\')escaped=true else if(c=='"')quoted=false
+      }else{
+        if(depth==0 && c.isWhitespace())continue
+        if(depth==0 && c!='{')return null
+        when(c){
+          '"'->quoted=true
+          '{','['->if(++depth>16)return null
+          '}',']'->if(--depth==0)return if(c=='}')i+1 else null
+        }
+      }
+    }
+    return null
+  }
+
+  private val inlineClose=Regex("""^[ \t]*(`{3,}|~{3,})[ \t]*(?:\r?\n|\z)""")
+  private fun afterObject(tail:String,marker:String,streaming:Boolean):String? {
+    val inline=inlineClose.find(tail)
+    if(inline!=null && inline.groupValues[1].startsWith(marker))return tail.substring(inline.range.last+1).trim()
+    if(streaming && marker.startsWith(tail.trim()))return ""
+    val start=tail.trimStart(' ','\t')
+    if(start.isNotBlank() && !start.startsWith("\n") && !start.startsWith("\r\n"))return null
+    val line=fence.find(tail)?:return tail.trim()
+    // A subsequent language-tagged fence owns its closing marker. Never strip
+    // a matching sequence from the prose or from the body of a real example.
+    if(!line.closes(marker))return tail.trim()
+    // An even number of consecutive bare fences is already paired code.
+    // An odd number starts with our delayed closer.
+    if(fence.findAll(tail).takeWhile{it.closes(marker)}.count()%2==0)return tail.trim()
+    val at=line.range.first
+    return tail.removeRange(at,at+line.value.trimEnd('\r','\n').length).trim()
+  }
+
+  // For a truncated object, keep JSON properties and continued rows inert.
+  private val prose=Regex("""\r?\n(?:[ \t]*\r?\n[ \t]*(?=[^\s",{}\[\]]|[{\[][^"\s])|""" +
+    """(?= {0,3}(?:#{1,6}\s|\*\*|[-+*>]\s|\[[^\]\r\n]+]\(|(?!true\b|false\b|null\b|[\p{L}\w.-]+[ \t]*:)\p{L})))""")
+  private fun paragraphs(vararg parts:String)=parts.filter{it.isNotBlank()}.joinToString("\n\n")
+  private fun render(raw:String,streaming:Boolean):Result {
+    val open=opening(raw)?:return Result(raw)
+    val before=raw.substring(0,open.range.first).trimEnd()
+    val first=open.range.last+1
+    val marker=open.groupValues[1]
+    val rest=raw.substring(first)
+    val end=objectEnd(rest)
+    var after=end?.let{afterObject(rest.substring(it),marker,streaming)}
+    var payload=end?.let{rest.substring(0,it)}.orEmpty()
+    if(after==null){
+      val next=fence.find(rest)
+      val split=prose.find(rest)?.range?.first
+      if(split==null || (next!=null && next.range.first<=split)){
+        if(streaming && next==null && rest.length<=6100)return Result(before.ifBlank{"正在整理结果…"})
+        return Result(raw)
+      }
+      payload=rest.substring(0,split)
+      after=afterObject(rest.substring(split),marker,streaming).orEmpty()
+    }
+    if(opening(after)!=null)return Result(raw)
+    // Android JSONObject accepts trailing tokens. Never promote an object
+    // from the middle of a malformed payload, even if prose was recovered.
+    if(end==payload.length && payload.length<=6100){
+      val rendered=runCatching {
+        val view=JSONObject(payload)
+        if(view.opt("type")=="table")Result(paragraphs(before,table(view),after))
+        else Result(before,card(view),after)
+      }.getOrNull()
+      if(rendered!=null)return rendered
+    }
+    // Invalid JSON stays inert in its own code block. Never copy arbitrary
+    // fields into the trusted source list, rich actions or display controls.
+    if(after.isEmpty())return Result(raw)
+    val isolated=raw.substring(open.range.first,first).trimStart()+payload+"\n"+marker
+    return Result(paragraphs(before,isolated,after))
+  }
+
+  private val tableMarkup=Regex("""[|`]|\]\s*\(""")
+  private fun table(view:JSONObject):String {
+    val cols=if(view.has("columns"))"columns" else "headers"
+    val data=if(view.has("rows"))"rows" else "items"
+    val fields=setOf("title","type",cols,data)
+    require(view.keys().asSequence().all{it in fields})
+    val headers=view.getJSONArray(cols)
+    val rows=view.getJSONArray(data)
+    val width=headers.length()
+    require(width in 2..12 && rows.length() in 1..58)
+    fun label(text:String):String {
+      require(text.length<=160 && !unsafe.containsMatchIn(text) && !tableMarkup.containsMatchIn(text))
+      return text.trim()
+    }
+    fun cell(value:Any):String=when(value){
+      is String->label(value)
+      is Boolean->value.toString()
+      is Number->{
+        require(kotlin.math.abs(value.toDouble())<=9007199254740991.0)
+        JSONObject.numberToString(value)
+      }
+      JSONObject.NULL->""
+      else->error("Invalid cell")
+    }
+    fun line(values:List<String>)=values.joinToString(" | ","| "," |")
+    val title=if(view.has("title"))"**"+label(view.string("title",64))+"**" else ""
+    val lines=mutableListOf(line(List(width){label(headers.get(it) as String).also{require(it.isNotEmpty())}}),
+      line(List(width){"---"}))
+    for(i in 0 until rows.length()){
+      val row=rows.getJSONArray(i)
+      require(row.length()==width)
+      lines+=line(List(width){cell(row.get(it))})
+    }
+    return paragraphs(title,lines.joinToString("\n"))
   }
 
   private fun JSONObject.portions(key:String):Int {
@@ -96,20 +221,7 @@ internal object MobilePresentation {
     }
     return item
   }
-  fun present(raw:String):Result {
-    val original=Result(raw)
-    val open=start.find(raw)?:return original
-    val before=raw.substring(0,open.range.first)
-    if(code.findAll(before).count()%2!=0)return original
-    val first=open.range.last+1
-    val close=end.find(raw,first)?:return original
-    if(close.range.first-first>6100)return original
-    val tail=raw.substring(close.range.last+1)
-    val after=tail.trim()
-    if(after.isNotEmpty() && !after.startsWith("未获取 · ") && !tail.trimStart(' ','\t','\r').startsWith("\n"))return original
-    if(start.containsMatchIn(after))return original
-    return runCatching {
-      val view=JSONObject(raw.substring(first,close.range.first))
+  private fun card(view:JSONObject):Visual {
       val type=view.string("type",12)
       val numeric=type in setOf("line","bar")
       val recipe=type=="recipe"
@@ -150,9 +262,7 @@ internal object MobilePresentation {
           }else Item(label,value)
         }else Item(label,detail=item.string("detail",160,true))
       }
-      val card=Visual(type,view.string("title",64),rows,unit,
+      return Visual(type,view.string("title",64),rows,unit,
         view.string("axis",12,true),view.string("metric",14,true),mode=="table",base,count)
-      Result(before.trimEnd(),card,after)
-    }.getOrDefault(original)
   }
 }

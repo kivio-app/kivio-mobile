@@ -1,11 +1,13 @@
 import { corners } from './corners'
 import { useMemo, useState, type ReactNode } from 'react'
-import { FlatList, ScrollView, Text, TextInput, View } from 'react-native'
+import { FlatList, Keyboard, ScrollView, Text, TextInput, View } from 'react-native'
 import { AppWindow, Cloud, Cpu, Layers, Plus, Search } from 'lucide-react-native'
 import type { PhoneView } from '../../modules/kivio-agent'
 import type { ModelSource } from './modelRoles'
-import { Field, useKit } from './kit'
+import { Button, Field, useKit, useWindowMetrics } from './kit'
 import { Group, Item, PlainList, settingsColumn, row, useColors } from './phoneKit'
+import { useChatGPTAccounts, type ChatGPTAccountProps } from './phoneChatGPT'
+import { ProviderPicker, ProviderSearch } from './phoneProviderPicker'
 
 type Launchable = { id: string; name: string }
 export function AppPicker({ apps, choose }: { apps: Launchable[]; choose: (id: string) => void }) {
@@ -64,26 +66,28 @@ export function AppPicker({ apps, choose }: { apps: Launchable[]; choose: (id: s
 }
 
 export function Providers({
-  state,
   configure,
-  create,
   offline,
   progress,
   choose,
-}: {
-  state: PhoneView
+  ...props
+}: ChatGPTAccountProps & {
   configure: (mode: string) => void
-  create: () => void
   offline: () => void
   progress: string
   choose: (id: string) => void
 }) {
   const { t } = useKit()
+  const { state, busy } = props
+  const [adding, open] = useState(false)
+  const [term, search] = useState('')
+  const chat = useChatGPTAccounts(props, term.trim().toLowerCase())
   const device = state.profiles.find((p) => p.endpoint === 'device')
-  return (
+  return (<>
     <ModelGroups
+      mobile={{ term, search, chat, busy }}
       sources={state.services ?? []}
-      create={create}
+      create={() => { Keyboard.dismiss(); open(true) }}
       edit={(id) => configure('models/' + id)}
       device={
         device && (
@@ -113,10 +117,14 @@ export function Providers({
         )
       }
     />
-  )
+    {adding && <ProviderPicker presets={state.presets} close={() => open(false)}
+      configure={mode => { search(''); configure(mode) }}
+      login={chat ? () => { search(''); return chat.add() } : undefined} />}
+  </>)
 }
 
 type GroupListProps = {
+  mobile?: { term: string; search: (value: string) => void; chat: ReturnType<typeof useChatGPTAccounts>; busy: boolean }
   sources: ModelSource[]
   create: () => void
   edit: (id: string) => void
@@ -135,17 +143,30 @@ export function ModelGroups(props: GroupListProps) {
   )
 }
 
-export function ModelGroupRows({ sources, create, edit, device }: GroupListProps) {
+export function ModelGroupRows({ sources, create, edit, device, mobile }: GroupListProps) {
   const { t } = useKit()
   const c = useColors()
-  const [term, search] = useState('')
+  const { width, fontScale } = useWindowMetrics()
+  const [localTerm, search] = useState('')
+  const term = mobile?.term ?? localTerm
   const match = term.trim().toLowerCase()
   const saved = sources.filter((p) =>
     [p.name, p.endpoint, ...p.models].some((v) => v?.toLowerCase().includes(match)),
   )
+  const count = saved.length + (mobile?.chat?.count ?? 0)
+  const stack = width < 370 || fontScale > 1.2
   return (
     <>
-      {sources.length > 3 && (
+      {mobile ? (
+        <View style={{ flexDirection: stack ? 'column' : 'row', gap: 9, marginVertical: 10, alignItems: 'center' }}>
+          <View style={stack ? { width: '100%', flexDirection: 'row' } : { flex: 1, flexDirection: 'row' }}>
+            <ProviderSearch label={t('搜索分组或模型', 'Search groups or models')} value={term} change={mobile.search} />
+          </View>
+          <View style={stack ? { width: '100%' } : undefined}>
+            <Button label={t('添加分组', 'Add group')} icon={Plus} disabled={mobile.busy} onPress={create} />
+          </View>
+        </View>
+      ) : sources.length > 3 && (
         <View
           style={[
             row,
@@ -166,7 +187,8 @@ export function ModelGroupRows({ sources, create, edit, device }: GroupListProps
           />
         </View>
       )}
-      <Group title={t('模型分组', 'Model groups')}>
+      <Group title={mobile ? t('已添加', 'Added') + ' · ' + count : t('模型分组', 'Model groups')}>
+          {mobile?.chat?.rows}
           {saved.map((p) => {
             const host = p.endpoint.replace(/^https?:\/\//i, '').split('/')[0]
             const matched = p.models.find((m) => m.toLowerCase().includes(match))
@@ -184,8 +206,10 @@ export function ModelGroupRows({ sources, create, edit, device }: GroupListProps
               />
             )
           })}
-          {!saved.length && !!match && <Item title={t('没有匹配的分组', 'No matching groups')} />}
-          <Item title={t('新建分组', 'New group')} icon={Plus} color={c.blue} onPress={create} />
+          {!count && !!match && <Item title={t('没有匹配的分组', 'No matching groups')} />}
+          {!count && !match && mobile && !mobile.chat?.pending &&
+            <Item title={t('还没有添加分组', 'No groups yet')} sub={t('点「添加分组」选择服务商。', 'Use Add group to choose a provider.')} />}
+          {!mobile && <Item title={t('新建分组', 'New group')} icon={Plus} color={c.blue} onPress={create} />}
       </Group>
       {!match && device}
     </>

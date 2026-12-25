@@ -10,7 +10,10 @@ import java.io.ByteArrayOutputStream
 /** One isolated SDK decision. No display history, screenshot or API credential enters the React bridge. */
 internal class WakeVision(private val context:Context,private val profile:String,private val until:Long,
                           private val once:Boolean,private val ticket:String){
-  class Failure(val kind:String,val status:Int):Exception()
+  class Failure(val kind:String,val status:Int,val account:Boolean=false):Exception(){
+    val recoverable get()=!account && kind in setOf("network","connection","timeout","service","empty","expired","format") &&
+      status in setOf(0,500,502,503,504,529)
+  }
   @Volatile private var id=0L
   @Volatile private var cancelled=false
   private val imageUsed=java.util.concurrent.atomic.AtomicBoolean()
@@ -38,9 +41,9 @@ internal class WakeVision(private val context:Context,private val profile:String
     }
     try{
       check(allowed())
-      val result=JSONObject(NativeAgent.decide(id,args.toString()))
+      val result=JSONObject(PhoneInference.decide(id,args.toString()))
       check(allowed())
-      if(result.has("error"))throw Failure(result.optString("errorKind"),result.optInt("status"))
+      if(result.has("error"))throw Failure(result.optString("errorKind"),result.optInt("status"),result.optBoolean("planAccount"))
       return result.getString("content").trim()
     }finally{id=0L}
   }

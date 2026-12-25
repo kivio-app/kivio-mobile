@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
   <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
   <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -7,6 +8,14 @@
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
   <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
   <queries>
+    <intent>
+      <action android:name="android.intent.action.INSTALL_PACKAGE" />
+      <data android:scheme="content" android:mimeType="application/vnd.android.package-archive" />
+    </intent>
+    <intent>
+      <action android:name="android.settings.MANAGE_UNKNOWN_APP_SOURCES" />
+      <data android:scheme="package" />
+    </intent>
     <intent><action android:name="android.settings.APP_NOTIFICATION_PROMOTION_SETTINGS" /></intent>
     <package android:name="com.android.settings" />
     <package android:name="org.lsposed.manager" />
@@ -23,6 +32,14 @@
     <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
   </queries>
   <application>
+    <provider android:name="app.kivio.agent.PhoneImageProvider" android:authorities="${applicationId}.chatimages"
+      android:exported="false" android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/kivio_image_paths" />
+    </provider>
+    <provider android:name="app.kivio.agent.PhoneUpdateProvider" android:authorities="${applicationId}.updates"
+      android:exported="false" android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/kivio_update_paths" />
+    </provider>
     <service android:name="app.kivio.agent.ScheduledRunService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
     <receiver android:name="app.kivio.agent.ScheduleWakeReceiver" android:exported="false" />
     <receiver android:name="app.kivio.agent.RescheduleReceiver" android:exported="false">
@@ -51,6 +68,9 @@
     <activity android:name="app.kivio.agent.AutomationActivity" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:exported="false" />
     <activity android:name="app.kivio.agent.TryAssistantActivity" android:theme="@style/KivioTask" android:exported="false" android:windowSoftInputMode="adjustResize" />
     <activity android:name="app.kivio.agent.DeviceActivity" android:theme="@style/KivioTask" android:exported="false" />
+    <service android:name="app.kivio.agent.ChatGptSignInService" android:exported="false" android:foregroundServiceType="specialUse">
+      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated ChatGPT sign-in with a cancellable local browser callback while the system browser is in the foreground"/>
+    </service>
     <service android:name="app.kivio.agent.TalkService" android:exported="false" android:foregroundServiceType="specialUse">
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User started on-device Agent turn with a visible stop action, independent from assistant visibility"/>
     </service>

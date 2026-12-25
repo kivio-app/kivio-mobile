@@ -6,7 +6,7 @@ import type { AppleProfile } from '../system'
 import type { ApplePrefs, AppleThread } from './applePreferences'
 import { appleHabit } from './appleHabits'
 import { modelScope } from './appleTurn'
-import { decisionOnly } from './modelRoles'
+import { isLuna } from './modelRoles'
 import { requiresReview } from './phoneIntent'
 import { makeProjectSeed, privateOrCommand, safeSuggestion, suggestionKey, type ProjectSeed } from './projectBrief'
 import { recipeIdentity, recipeMatches } from './skillRecipes'
@@ -160,7 +160,7 @@ const emptyLabel = /^(?:你好|您好|继续|再试一次|重新来|随便|帮�
 // A title is untrusted, often truncated, and can contain part of a command.
 // Check the entire title before extracting a local label. A chat question
 // can keep its interrogative wording, a project or note can only name a topic.
-function subject(value: string | undefined, history = false) {
+function subject(value: string | undefined, history = false, complete = false) {
   if (!value || value.length > 80 || privateOrCommand(value)) return
   const text = value.normalize('NFKC').trim().replace(/\s+/g, ' ')
   if (!safeSuggestion(text) || noise.test(text) ||
@@ -177,18 +177,21 @@ function subject(value: string | undefined, history = false) {
     .replace(/\s+(?:(?:latest|version|update|release|notes|changelog|today)\s*)+$/i, '')
     .replace(/(?:的)?(?:最新的?|最近的?|当前|目前|今天)$/, '').trim()
     .replace(/(?:这个|这款|最新的|今日)(?=\S)/g, '')
-  // Reject possibly personal names and an incomplete tail at the Android
-  // title limit. A complete leading clause or stripped question is usable.
-  if ((text.length === 30 && clause === text && label.endsWith(text.slice(-6))) ||
+  // PhoneHost clips the original UTF-16 string before trimming spaces or
+  // normalizing Unicode. A complete leading clause can still be used.
+  if ((!complete && value.length === 30 && clause === text && label.endsWith(text.slice(-6))) ||
       /(?:[的和与及或是把给在到对要了这那]|(?:\b(?:to|and|for|of|the|or|a)))$/i.test(label) ||
       /(?:^|\s)(?:找|找一下|叫|跟|与|和|给|让|约|通知|提醒|转告|回复|询问|问问|问下|问一下|帮)[\p{Script=Han}]{2,4}(?:$|去|把|说|聊|约|开会|发|回)/u.test(label) ||
       /^[\p{Script=Han}]{3}(?:$|说|开会|吃饭)/u.test(label) ||
       (/^[A-Z][a-z]{2,}(?: [A-Z][a-z]+){0,2}$/.test(label) &&
        !/(?:产品|软件|版本|浏览器|工具|更新|\b(?:release|browser|version|updates?|software|tool|app)\b)/i.test(text))) return
-  if (label.length > 32 || emptyLabel.test(label) || (label.match(/\p{L}/gu)?.length ?? 0) < 3 ||
+  // Preserve decimal quantities from a native public question. Normalized
+  // text is used for the character check only, never for the editable draft.
+  const characters = complete ? label.replace(/(\d)\.(?=\d)|(\d)%(?=\s|$)/g, '$1$2') : label
+  if (label.length > (complete ? 80 : 32) || emptyLabel.test(label) || (label.match(/\p{L}/gu)?.length ?? 0) < 3 ||
       /^(?:新建|这个|那个|最近的?|当前的?|今天的?|最新的?|上次的?)?(?:项目|资料|浏览器|文件|信息|内容|情况|问题|对话|助手|时间|日期|任务|计划|进度|方案|结果|功能|测试|模型|回复|文档|更新|优化|数据|记录|请求|搜索|操作|消息|详情|一下|试试|继续|retry|update|project|task|status|message|example|ping|asdf|qwerty|abc)\d*$/i.test(label) ||
       /^(.)\1+$/u.test(label) ||
-      !/^(?:[A-Z]{2,5}\/[A-Z]{2,5}|[\p{L}\p{N}])[\p{L}\p{N} +·-]*$/u.test(label) ||
+      !/^(?:[A-Z]{2,5}\/[A-Z]{2,5}|[\p{L}\p{N}])[\p{L}\p{N} +·-]*$/u.test(characters) ||
       (!history && /什么|多少|哪些|怎么/.test(label)) ||
       /(?:能否|可以吗|帮我|是否|打开|运行|启动|执行|重置|安装|下载|点击|确认|授权|转发|把我|恢复出厂|清空|格式化|\b(?:open|run|start|click|download|install|reset|can you|please)\b)/i.test(label)) return
   return label
@@ -215,26 +218,37 @@ function oneOffAction(focus: string) {
 // Keep a single, independently answerable topic. Do not replay a command
 // or infer a different task from its position in the conversation list.
 function revisit(row: HistoryRow, now: number, web: boolean, stamp: string, date: string) {
-  const title = subject(row.title, true)
+  // Only accept a completion for this exact auto-title. A stale, renamed or
+  // unsafe completion must not be papered over with its truncated prefix.
+  const full = row.starterQuestion
+  if (full !== undefined && (!web || typeof full !== 'string' || row.title.length !== 30 ||
+      !full.startsWith(row.title) || full.length < 31 || full.length > 80 || !/^[^?？!！。]+[?？]$/.test(full))) return
+  const original = full ?? row.title
+  const title = subject(original, true, !!full)
   if (!title) return
-  const text = row.title.normalize('NFKC').trim().replace(/\s+/g, ' ')
+  const text = original.normalize('NFKC').trim().replace(/\s+/g, ' ')
   const [clause, ...tail] = text.split(/[,;。!?]/)
   if (tail.some(s => s.trim() && !/^(?:附上?|注明|列出)(?:资料|参考)?(?:来源|出处)$|^cite sources$/i.test(s.trim()))) return
   const request = clause.trim().replace(/^(?:请问|请|能不能|帮我|麻烦|给我|你能|我想|我需要|please\b|\s)+/i, '')
   const focus = request.replace(/^(?:在网上|上网|联网|调查|调研|查一查|查查|搜索|查询|查|搜一搜|搜搜|搜|一下|(?:research|look up|search for|find|check)\b|\s)+/i, '')
-  if (!focus.includes(title) || !safeSuggestion(focus) || focus.length > 48 || oneOffAction(focus) ||
+  if (!focus.includes(title) || !safeSuggestion(focus) || focus.length > (full ? 80 : 48) || oneOffAction(focus) ||
       /记住|偏好|喜欢|以后|每次|提醒|通知|设置|保存|新建|修改|关闭|开通|帮我|上次|之前的|^(?:把|将|去|给|让|请|这个|那个|上面|继续)|\b(?:remember|prefer|always|remind|save|create|set up|previous chat)\b/i.test(focus)) return
   // An old relative date cannot be recovered from a last-edited timestamp.
   if (/今天|今日|明天|[本上下这](?:周|个月|月)|\b(?:today|tomorrow|(?:this|last|next) (?:week|month))\b/i.test(focus) &&
       new Date(row.updated).toDateString() !== new Date(now).toDateString()) return
   const dated = /(?:19|20)\d{2}|\d{1,2}\s*[年月日]|[去前]年|\b(?:last|previous)\b/i.test(focus)
   const current = !dated && /最新|实时|当前|现在|汇率|报价|(?:换|等于|折合|兑换)(?:成)?多少|\b(?:latest|current|now|exchange rate|live price)\b/i.test(focus)
-  const question = /如何|为什么|怎么|什么|多少|哪些|[吗呢]$|^(?:what|why|how|when|where|which)\b/i.test(focus)
-  const lookup = focus !== request || current || tail.some(s => s.trim())
+  const question = !!full || /如何|为什么|怎么|什么|多少|哪些|[吗呢]$|^(?:what|why|how|when|where|which)\b/i.test(focus)
+  const lookup = !!full || focus !== request || current || tail.some(s => s.trim())
   if (!web && lookup) return
-  const prompt: Copy = question ? [
-    (current ? '截至' + stamp + '，' : '') + focus + '？' + (lookup ? '附上来源' : '请简要回答'),
-    focus + '? ' + (lookup ? 'Cite the sources.' : 'Explain briefly.'),
+  // Preserve the language of complete questions. A translated wrapper around
+  // a sentence can change its meaning, especially quantities and time ranges.
+  const han = /\p{Script=Han}/u.test(focus)
+  const english = !han && /[a-z]/i.test(focus)
+  const choices: Copy = question ? [
+    (current && !/^(?:截至|今天|当前|现在|目前)/.test(focus) ? '截至' + stamp + '，' : '') +
+      focus + '？' + (lookup ? '附上来源' : '请简要回答'),
+    focus + '? ' + (lookup ? 'Cite sources.' : 'Explain briefly.'),
   ] : lookup ? [
     '查一下' + focus + '，附上来源',
     'Find sources for “' + focus + '” and summarize the findings' + (current ? ' as of ' + date : '') + '.',
@@ -242,15 +256,62 @@ function revisit(row: HistoryRow, now: number, web: boolean, stamp: string, date
     '用几句话介绍「' + title + '」',
     'Explain the main points of “' + title + '” in plain language.',
   ]
-  return { id: row.id, updated: row.updated, title, prompt }
+  const sameLanguage = (copy: Copy): Copy => question && (han || english)
+    ? [copy[han ? 0 : 1], copy[han ? 0 : 1]] : copy
+  const followUp = lookup && question ? sameLanguage([
+    '对照两个独立来源，看看对「' + focus + '」的回答是否一致',
+    'Compare two independent sources on “' + focus + '?” and flag differences.',
+  ]) : undefined
+  return { id: row.id, updated: row.updated, title, prompt: sameLanguage(choices), followUp }
+}
+
+function phoneStarterContext(state: Phone, folder: string, chatOnly: boolean) {
+  const group = folder ? state.groups?.find(g => g.id === folder) : undefined
+  // An old memory snapshot can outlive its project in the directory.
+  if (chatOnly || (folder && !group)) return {}
+  const scope = JSON.stringify([state.profile, state.bot, folder])
+  const { skills, recall } = state
+  const book = skills && sameScope(skills.scope, scope) ? skills : undefined
+  const memory = recall?.enabled && !recall.unavailable && sameScope(recall.scope, scope) &&
+    recall.project === folder && Number.isSafeInteger(recall.generation) && recall.generation >= 0 ? recall : undefined
+  return { group, book, memory }
+}
+
+function eligibleHistory(state: Phone, row: HistoryRow, folder: string, now: number) {
+  return row.starterEligible === true && row.profile === state.profile && row.model === state.model &&
+    !row.archived && row.bot === state.bot && row.folder === folder && row.id && row.id !== state.id &&
+    Number.isSafeInteger(row.updated) && row.updated <= now && now - row.updated <= 14 * day
+}
+
+// The foldable's lower screen appears without opening the history drawer.
+// Apply the same boundaries as the empty composer before picking four rows.
+export function phoneTrayHistory(state: Phone, chatOnly: boolean, now = Date.now()) {
+  const recent: HistoryRow[] = []
+  if (!state.profile || state.prefs.homeSuggestions === '0' || state.readonly || chatOnly) return recent
+  const folder = state.id ? state.history?.find(row => row.id === state.id)?.folder : state.draftGroup
+  if (folder === undefined) return recent
+  const { memory, book } = phoneStarterContext(state, folder, chatOnly)
+  if (!memory || (state.skills && !book?.remember)) return recent
+  for (const row of state.history ?? []) {
+    if (eligibleHistory(state, row, folder, now)) recent.push(row)
+    if (recent.length === 4) break
+  }
+  return recent
+}
+
+// A native refresh replaces these arrays even if moving a chat or removing
+// its folder changes neither the chat timestamp nor the memory revision.
+export function samePhoneStarterView(shown: Phone, latest: Phone) {
+  return shown.id === latest.id && shown.profile === latest.profile && shown.bot === latest.bot &&
+    shown.draftGroup === latest.draftGroup && shown.model === latest.model && shown.prefs === latest.prefs &&
+    shown.history === latest.history && shown.groups === latest.groups && shown.recall === latest.recall &&
+    shown.skills === latest.skills
 }
 
 function recentTopics(state: Phone, now: number, web: boolean, stamp: string, date: string) {
   const seen = new Set<string>()
   const recent: NonNullable<ReturnType<typeof revisit>>[] = []
-  const valid = (r: HistoryRow) => r.starterEligible === true && r.profile === state.profile &&
-    !r.archived && r.bot === state.bot && r.folder === state.draftGroup && r.model === state.model &&
-    r.id && Number.isSafeInteger(r.updated) && r.updated <= now && now - r.updated <= 14 * day
+  const valid = (row: HistoryRow) => eligibleHistory(state, row, state.draftGroup, now)
   for (const row of (state.history ?? []).filter(valid).sort((a, b) => b.updated - a.updated).slice(0, 48)) {
     const item = revisit(row, now, web, stamp, date)
     if (!item || seen.has(suggestionKey(item.title))) continue
@@ -276,21 +337,18 @@ export function starterList(seed: Pick<StarterSeed, 'local' | 'priority'>, remot
 }
 
 export function phoneStarters(state: Phone, zh: boolean, chatOnly = false, hour = new Date().getHours(), now = Date.now()) {
-  const { profile, bot, draftGroup, recall, prefs, endpoint } = state
+  const { profile, bot, draftGroup, prefs, endpoint } = state
   // The composer suppresses suggestions while recording. voiceActive only
   // reports the default assistant selection, which can remain true all day.
   if (prefs.homeSuggestions === '0' || !profile || state.id || state.active || state.readonly || state.device.background ||
       (endpoint === 'device' && !state.modelInstalled)) return
-  const scope = JSON.stringify([profile, bot, draftGroup])
-  const book = !chatOnly && state.skills && sameScope(state.skills.scope, scope) ? state.skills : undefined
+  const { group, book, memory } = phoneStarterContext(state, draftGroup, chatOnly)
   const web = !chatOnly && !!endpoint && endpoint !== 'device' && !book?.disabled.includes('research')
   const ranked = mobileTopics(book, {
     web,
     controls: !chatOnly && state.device.controlsLive,
     chatOnly,
   })
-  const memory = !chatOnly && recall?.enabled && !recall.unavailable && sameScope(recall.scope, scope) &&
-    recall.project === draftGroup && Number.isSafeInteger(recall.generation) && recall.generation >= 0 ? recall : undefined
   if (memory) {
     ranked.habits()
     for (const item of memory.items) {
@@ -306,8 +364,6 @@ export function phoneStarters(state: Phone, zh: boolean, chatOnly = false, hour 
   const { copy, stamp, date, period, when } = phoneCopy(now, hour, preferences)
   const result = ranked.local(zh, hour, copy)
   if (!memory) return result
-  const group = draftGroup ? state.groups?.find((g) => g.id === draftGroup) : undefined
-  if (draftGroup && !group) return result
   const project = subject(group?.name)
   const recent = !state.skills || book?.remember ? recentTopics(state, now, web, stamp, date) : []
   const notes = memory.notes.filter((n) => Number.isSafeInteger(n.at) && n.at <= now && now - n.at <= 30 * day)
@@ -326,24 +382,38 @@ export function phoneStarters(state: Phone, zh: boolean, chatOnly = false, hour 
     'Help me choose one step for “' + project + '” ' + when + '. Ask about progress first.',
   ])
   if (latest) add(latest.title, latest.prompt)
-  for (const note of notes) {
-    const title = subject(note.title)
-    if (!title || (note.topic && privateOrCommand(note.topic))) continue
-    add(title, [
+  // A duplicate note must not consume a slot. Give one distinct heading
+  // priority, then mix in recent questions before drawing from more notes.
+  const headings = notes.map(note => note.topic && privateOrCommand(note.topic) ? undefined : subject(note.title))
+    .filter((title): title is string => !!title)
+  const addHeading = (title: string) => add(title, [
       '我之前在「' + title + '」里记下了哪些要点？',
       'What did I note down about “' + title + '”?',
     ])
-    break
+  const before = local.length
+  for (const title of headings) {
+    addHeading(title)
+    if (local.length > before) break
   }
   for (const row of recent.slice(1)) {
     if (latest.updated - row.updated > 3 * day) break
     add(row.title, row.prompt)
   }
+  for (const title of headings) addHeading(title)
+  for (const row of recent.slice(1)) add(row.title, row.prompt)
   if (local.length) {
-    // A generic search prompt should not displace a known subject.
+    // Prefer an independent check when there is only one known question.
+    // Never let a follow-up displace another project, topic or saved heading.
+    if (local.length === 1 && latest?.followUp && !project && !book?.disabled.includes('compare')) {
+      const next = latest.followUp[zh ? 0 : 1]
+      if (safeSuggestion(next)) local.push(next)
+    }
     result.priority = local.length
-    const other = result.local.filter((s) => s !== copy.search[zh ? 0 : 1])
-    result.local = [...local, ...other].slice(0, 3)
+    // Only recurring, self-contained device queries have an actual target
+    // here. Using a reader or a table doesn't imply an interest in lessons
+    // about reading or time management. Keep those examples for cold starts.
+    const other = topics.filter(topic => topic === 'clock' || topic === 'files').map(topic => copy[topic][zh ? 0 : 1])
+    result.local = [...new Set([...local, ...other])].slice(0, 3)
   } else if (topics.length) result.priority = 1
   const online = local.length < 3 && prefs.onlineSuggestions === '1' && endpoint && endpoint !== 'device' && prefs.lightProfile !== 'off' &&
     !requiresReview(prefs.approval, true, false)
@@ -382,7 +452,7 @@ function appleStarterTarget(p: AppleProfile) {
   if (p.support !== 'rust' || p.enabled !== 'yes' || !p.revision || !p.base || !p.model || !p.chatId ||
       p.lightOff === 'yes' || typeof p.lightId !== 'string' || p.lightId === 'off' ||
       (p.lightId ? !p.light || !p.lightBase : p.light || p.lightBase) ||
-      decisionOnly(p.light || p.model)) return
+      (p.planningMode !== 'v2' && isLuna(p.light || p.model))) return
   return JSON.stringify([p.revision, p.chatId, p.lightId, modelScope(p), p.lightBase, p.light])
 }
 

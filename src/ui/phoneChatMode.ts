@@ -1,5 +1,6 @@
 import type { Document, PhoneView, Turn } from '../../modules/kivio-agent'
 import { sameComposer } from './phoneDrafts'
+import type { ArtReference } from './phoneArtState'
 
 type Scope = Pick<PhoneView, 'id' | 'bot' | 'profile' | 'draftGroup'>
 type View = Scope & { turns: readonly (Turn & { chatOnly?: boolean })[] }
@@ -67,8 +68,15 @@ export function phoneStartRequest(chatOnly: boolean, message: string, endpoint: 
     voiceFrom?: number
     skill?: string
     ticket?: string
+    artReference?: ArtReference
   }) {
   const text = { prompt: message.trim(), endpoint, document: doc?.text, file: doc?.name }
+  if (options.artReference) {
+    if (!text.prompt || chatOnly || options.deviceOnly || endpoint === 'device' || doc || options.ticket ||
+        (options.skill && options.skill !== 'image-studio')) throw new Error('IMAGE_REFERENCE_CONFLICT')
+    const { chat, id, staged, profile } = options.artReference
+    return { ...text, ...options, artReference: { chat, id, staged, profile } }
+  }
   if (chatOnly) {
     // A local diagnostics request must never become a message to an online model.
     if (options.deviceOnly) throw new Error('DEVICE_ONLY')

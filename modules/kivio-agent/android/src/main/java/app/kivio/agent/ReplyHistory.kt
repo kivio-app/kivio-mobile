@@ -22,7 +22,7 @@ internal object ReplyHistory {
   fun needsResult(row:JSONObject)=!canSeed(row) || row.optString("file").isNotBlank() ||
     row.has("draft") || (row.optJSONArray("activity")?.length()?:0)>0
 
-  private val presentation=listOf("marked","metrics","servings","chartIndex","chartTable","performance","duration","originalPrompt","guidance")
+  private val presentation=listOf("marked","metrics","servings","chartIndex","chartTable","chartBase","performance","duration","originalPrompt","guidance")
   private fun retain(row:JSONObject,fork:Boolean):JSONObject {
     val seed=canSeed(row)
     if(!fork)return JSONObject(row.toString()).put("contextText",seed)
@@ -37,10 +37,11 @@ internal object ReplyHistory {
     return fresh
   }
 
-  fun switchModel(turns:JSONArray,sameGroup:Boolean):JSONArray {
+  fun switchModel(turns:JSONArray,sameGroup:Boolean,english:Boolean=false):JSONArray {
     val copy=JSONArray(turns.toString())
     for(i in 0 until copy.length()){
       val row=copy.getJSONObject(i)
+      ArtPlan.expire(row,english)
       // Keep the visible text, but never forward old tool results, files,
       // or a previous provider's transcript into a fresh model session.
       if(!sameGroup || needsResult(row))row.put("priorProvider",true)

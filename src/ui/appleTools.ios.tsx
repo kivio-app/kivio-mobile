@@ -45,10 +45,10 @@ import {
 } from 'lucide-react-native'
 import { appleDevice, cancelDictation, dictation, type AppleProfile } from '../system'
 import { AppleModelSheet } from './appleModelSheet.ios'
-import { appleGroups, appleModels, applePlanningRoute, type ApplePlanningRoute } from './appleModelLibrary'
+import { appleGroups, appleModels, applePlanner, applePlanningRoute, appleReviewProfile, type ApplePlanningRoute } from './appleModelLibrary'
 import { ModelSettings, RolePicker } from './modelRoleList'
-import { deviceChoices, deviceSelection } from './appleDecision'
-import { decisionOnly, groupName, type ModelRole } from './modelRoles'
+import { appleModelRequest, applePlanningStep, deviceSelection, planningOnly } from './appleDecision'
+import { isLuna, groupName, type ModelRole } from './modelRoles'
 import { appleContent, appleMap, systemTime, type AppleAction, type SystemActions } from './appleTask'
 import { SystemCard } from './appleSystemCard.ios'
 import { reserveSystemAction, settleSystemAction } from './appleSystemActions'
@@ -63,7 +63,7 @@ import { mobile } from '../core'
 import { getComposeMemory } from './composeMemory'
 import { resolvePhoneDestination } from './routes'
 import { readPerformance } from './replyStats'
-import { Button, Row, Sheet, Txt, styles, useKit, useWindowMetrics } from './kit'
+import { Button, Row, Sheet, Txt, styles, useKit, useWindowMetrics, type Translate } from './kit'
 import { localSeed } from './projectBrief'
 import { appleStarters } from './starterPrompts'
 import { randomUUID } from 'expo-crypto'
@@ -75,7 +75,7 @@ import { appleRevisionInput, usesAnswer } from './appleRevision'
 import { appleEfforts, type AppleThread } from './applePreferences'
 import { assistantPolicy, currentMapTargets, selectedReply, type ApplePlanIssue } from './appleAssistant'
 import { usePrompt } from './prompts'
-import { PhonePane, usePhonePane } from './phonePane'
+import { PhonePane, usePhonePane, ReservePaneSwipe } from './phonePane'
 import { ChatHeader, type MenuChoice } from './phoneMenus'
 import { TaskList } from './phoneSchedules'
 import { approvalLabels } from './phoneIntent'
@@ -89,7 +89,6 @@ import { AppleFollowUps, AppleSteering, appleModelStep, followUpRoute, type Appl
 import { ModelIssue, modelIssue } from './modelIssue'
 import { PendingMessages, type PendingChoice, type PendingLine } from './phoneFollowUps'
 import { FollowUpChoices, GeneralSettings } from './phonePreferences'
-import type {BotWrite} from '../core/libraryBots'
 import { BookOpen as LibraryBook, Brain as PhoneMemory } from 'lucide-react-native'
 import { ThemeGallery } from './phoneWorkspace'
 import { Bots } from './bots'
@@ -101,17 +100,33 @@ import { AppleLocalIssue, localAppleReply, shorterAppleTurn } from './appleRecov
 import { present } from './phoneVisual'
 import { NavPill } from './phoneDock'
 import { navOnLeft, effortPicker, type PhonePage } from './phoneSelection'
-import type { PhoneBot, PhoneSkill, ToolEvent } from '../../modules/kivio-agent'
-import { appendShortcutText, intentDrafts, voiceLaunch } from './intentDrafts'
+import type { PhoneSkill, ToolEvent } from '../../modules/kivio-agent'
+import { appendShortcutText, intentDrafts, voiceLaunch, type DraftListener } from './intentDrafts'
+import { reserveProject, settleProject, watchProjectSend, type ProjectReceipt } from './appleProjectReceipt'
 
 type Pending = 'voice' | 'image' | 'document' | 'model' | 'event'
 type Menu = 'input' | 'source' | 'followUp'
 const calendarAvailable = Number.parseInt(String(Platform.Version), 10) >= 17
 
+function projectLabel(receipt: ProjectReceipt | undefined, t: Translate) {
+  switch (receipt?.state) {
+    case 'choosing': return t('等待选择电脑项目', 'Waiting for a project')
+    case 'loaded': return t('已载入草稿，尚无发送回执', 'Draft loaded. No delivery receipt yet.')
+    case 'checking': return t('等待电脑确认接收，请勿重复发送', 'Waiting for the computer. Avoid sending twice.')
+    case 'submitted': return t('已提交到电脑对话，可在「电脑」查看进度', 'Submitted. Check Computer for progress.')
+    case 'unknown': return t('发送结果未确认，请核对电脑对话', 'Delivery unconfirmed. Check the desktop chat.')
+    case 'cancelled': return t('未交接，点按重新选择项目', 'Not handed off. Tap to choose a project.')
+    case 'changed': return t('草稿或连接已变化，请核对电脑对话', 'Draft or connection changed. Check the desktop chat.')
+    case 'expired': return t('交接已过期，请核对电脑对话', 'Handoff expired. Check the desktop chat.')
+    default: return t('选择项目并核对草稿', 'Choose a project and review')
+  }
+}
+
 function ActionRow({
   item,
   applied,
   receipt,
+  project,
   reserved,
   disabled,
   press,
@@ -119,6 +134,7 @@ function ActionRow({
   item: AppleAction
   applied: boolean
   receipt?: ShortcutReceipt
+  project?: ProjectReceipt
   reserved:boolean
   disabled: boolean
   press: () => void
@@ -150,6 +166,7 @@ function ActionRow({
       {!done&&!sent&&!disabled&&<ChevronRight size={18} color={c.muted}/>}
     </Pressable>
   }
+  const waiting = item.kind === 'project' && !!project && ['choosing', 'checking', 'unknown', 'submitted'].includes(project.state)
   const Icon = applied ? Check : item.kind === 'event' ? CalendarDays : item.kind === 'map' ? MapPin : Monitor
   const title =
     item.kind === 'event'
@@ -162,8 +179,8 @@ function ActionRow({
       ? systemTime(item.start, zh, item.end) + (item.location ? '  ·  ' + item.location : '')
       : item.kind === 'map'
         ? t('在地图中查看', 'Open in Maps')
-        : t('选择项目并核对草稿', 'Choose a project and review')
-  const label = applied
+        : projectLabel(project, t)
+  const label = item.kind === 'project' ? detail : applied
     ? item.kind === 'map'
       ? t('已打开地图', 'Maps opened')
       : t('日程已保存', 'Event saved')
@@ -174,7 +191,7 @@ function ActionRow({
     <Pressable
       accessibilityLabel={[label, title, item.kind === 'event' ? detail : ''].join(' ').trim()}
       accessibilityRole="button"
-      disabled={disabled || applied}
+      disabled={disabled || applied || waiting}
       onPress={press}
       style={({ pressed }) => [
         styles.row,
@@ -202,7 +219,7 @@ function ActionRow({
           {applied ? label : detail}
         </Txt>
       </View>
-      {!applied && <ChevronRight size={18} color={c.muted} />}
+      {!applied && !waiting && <ChevronRight size={18} color={c.muted} />}
     </Pressable>
   )
 }
@@ -248,7 +265,7 @@ export function AppleTools({
   const generation = useRef(0)
   const initialized = useRef<number | undefined>(undefined)
   const log = useRef<React.ComponentRef<typeof ScrollView>>(null)
-  const online = profile.enabled === 'yes' && !!profile.model
+  const online = profile.support === 'rust' && profile.enabled === 'yes' && !!profile.model
   const available = ready && local !== undefined && (local || online)
   const { change, settings: theme } = useKit()
   const ask = usePrompt()
@@ -262,15 +279,13 @@ export function AppleTools({
   const [subMenu, anchor] = useState<'mode' | 'access' | 'model' | null>(null)
   const [unfold, expandDock] = useState(false)
   const [typing, focus] = useState(false)
-  const [editing, editBot] = useState(false)
-  const botBack = useRef<() => boolean>(null)
   const settingsPosition = useRef(0)
   const skillBack = useRef<() => boolean>(null)
   const [manual, choose] = useState<{ key: string; scope: string; id: string }>()
   const [draft, prepare] = useState<PhoneSkill>()
   const persona = modelScope(profile)
   const shelf = useAppleShelf(persona)
-  const { turns, update, scope, book, bot, prefs } = shelf
+  const { turns, update, scope, book, prefs } = shelf
   const [shortcutsOpen,showShortcuts] = useState(false)
   const [localActions,availability]=useState<SystemActions>({})
   useEffect(()=>{
@@ -282,6 +297,12 @@ export function AppleTools({
   },[])
   const registered = useMemo(() => shortcutList(prefs.shortcuts),[prefs.shortcuts])
   const {ready:shelfReady,commit} = shelf
+  const projectPicker = useRef<{ ticket: number; report: DraftListener } | undefined>(undefined)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   useEffect(()=>{
     if(!shelfReady)return
     return shortcutReturns.attach(receipt=>{
@@ -300,7 +321,10 @@ export function AppleTools({
   const pane = usePhonePane(screen === 'Home' && !subMenu && !menu && !unfold && !busy, () => {
     Keyboard.dismiss()
     expandDock(false)
-  }, pinned ? pinned + insets.left : 0)
+  }, pinned ? pinned + insets.left : 0, {
+    active: activeTab, select: target => switchTo(target),
+    enabled: !busy && !subMenu && !menu && !unfold && !typing && !keyboard && !configuring,
+  })
   const resetUI = () => {
     anchor(null)
     expandDock(false)
@@ -335,9 +359,16 @@ export function AppleTools({
   const switchTo = (target: PhonePage) => {
     go(target)
   }
-  const chooseSkill = (row?: PhoneSkill) => {
-    if (shelf.readonly || busy) return notice(t('请先新建对话', 'Start a new chat first'))
+  const pinSkill = (row?: PhoneSkill) => {
+    if (shelf.readonly || busy) {
+      notice(t('请先新建对话', 'Start a new chat first'))
+      return false
+    }
     choose(row ? { key: shelf.key, scope, id: row.id } : undefined)
+    return true
+  }
+  const chooseSkill = (row?: PhoneSkill) => {
+    if (!pinSkill(row)) return
     if (row?.starter && !text.trim()) edit(row.starter)
     go('Home')
     requestAnimationFrame(() => input.current?.focus())
@@ -365,7 +396,10 @@ export function AppleTools({
     )
   }
   const followMode = theme.followUp ?? 'queue'
-  const route = followUpRoute(shelf.key, scope, level)
+  const planner = applePlanner(profile)
+  // Bind queued messages to the active planning account without changing the
+  // chat history and skill book when a lightweight model is switched.
+  const route = followUpRoute(shelf.key, scope, level, planner?.role === 'light' ? planner.id : '')
   const liveRoute = useRef(route)
   liveRoute.current = route
   const [outbox] = useState(() => new AppleFollowUps())
@@ -422,6 +456,11 @@ export function AppleTools({
   }
   useEffect(() => {
     if (draftTicket === undefined || initialized.current === draftTicket) return
+    if (shelf.readonly && intentDrafts.pending(draftTicket)) {
+      shelf.start()
+      go('Home')
+      return
+    }
     initialized.current = draftTicket
     const incoming = intentDrafts.takeForDevice(draftTicket)
     if (!incoming) return notice(t('这条任务已过期，请重新起草。', 'This task expired. Please prepare it again.'))
@@ -436,6 +475,13 @@ export function AppleTools({
 
   useFocusEffect(
     useCallback(() => {
+      // Back from the chooser or an unmerged draft. Loaded and submitted
+      // cards have already released this callback.
+      const picker = projectPicker.current
+      if (picker) {
+        intentDrafts.cancel(picker.ticket)
+        if (projectPicker.current === picker) picker.report({ kind: 'cancelled' })
+      }
       let live = true,
         revision = 0
       const refresh = async () => {
@@ -487,7 +533,7 @@ export function AppleTools({
     if (pending.current === 'model') recover()
     finish(++generation.current)
   }
-  const pick = async (kind: 'image' | 'document') => {
+  const pick = async (kind: 'image' | 'document', fromShortcut = false) => {
     if (pending.current) return
     const id = start(kind)
     try {
@@ -513,7 +559,9 @@ export function AppleTools({
         body = await appleDevice.document(doc.assets[0].uri)
       }
       if (!body?.trim()) throw Error('empty')
-      if (id === generation.current) attach({ label, body, image: kind === 'image' })
+      if (id !== generation.current || liveRoute.current !== route) return
+      const result = { label, body, image: kind === 'image' }
+      attach(previous => fromShortcut && previous ? previous : result)
     } catch {
       if (generation.current === id)
         notice(
@@ -527,6 +575,16 @@ export function AppleTools({
     } finally {
       finish(id)
     }
+  }
+  const groups = useMemo(() => appleGroups(profile), [profile.catalog])
+  const reviewTarget = appleReviewProfile(profile)
+  const submissionTarget = (planning: boolean) => {
+    if (!online) return t('在设备上处理', 'On this device')
+    if (!planning || !planner || planner.shared) return provider
+    const group = groups.find(g => g.entries.some(entry => entry.id === planner.id))
+    const target = [planner.model, group?.name || group?.endpoint].filter(Boolean).join(' · ')
+    return provider + t(`\n规划模型 · ${target}（无上下文时可能接收本次文字和工具、技能摘要）`,
+      `\nPlanner · ${target} (may receive standalone requests and tool and skill descriptions)`)
   }
   const bottom = () => requestAnimationFrame(() => log.current?.scrollToEnd({ animated: !reduceMotion }))
   const submit = async (question: string, approved = false, revision?:AppleTurn, queued?:AppleLine, automatic = false) => {
@@ -542,10 +600,12 @@ export function AppleTools({
       settings()
       return
     }
+    const turn = revision?appleRevisionInput(turns,revision,scope):prepareAppleTurn(question, source, scope, current, turns)
+    if (!turn) return notice(t('内容太长，请缩短文字再发送。', 'Shorten the input and try again.'))
     if (!approved && (level === 'always' || (source && online) || (revision && usesAnswer(revision)))) {
       ask(
         online ? t('提交给模型？','Ask the model?') : t('在本机处理？','Process on this device?'),
-        (online ? provider : t('在设备上处理', 'On this device')) + (source ? ' · ' + source.label : '')+
+        submissionTarget(!source && !revision && !chosen && turn.input === question.trim()) + (source ? ' · ' + source.label : '')+
         (revision&&usesAnswer(revision)?t('\n只改写已有回答，不重复执行操作。','\nOnly the previous answer will be rewritten. No actions will run.'):''),
         [
           { text: t('取消', 'Cancel'), style: 'cancel' },
@@ -554,8 +614,6 @@ export function AppleTools({
       )
       return
     }
-    const turn = revision?appleRevisionInput(turns,revision,scope):prepareAppleTurn(question, source, scope, current, turns)
-    if (!turn) return notice(t('内容太长，请缩短文字再发送。', 'Shorten the input and try again.'))
     const id = start('model'),
       began = Date.now()
     const record = Math.max(began, (current?.id ?? 0) + 1)
@@ -590,18 +648,15 @@ export function AppleTools({
         const version = requestVersion
         // For an explicitly pinned chat profile the bridge checks both
         // profile IDs. One normal call handles planning and the answer.
-        const decision = model === 'planner' || model === 'classifier'
         const local = !revision && !source && !explicit ? localActions : {}
-        const policy = assistantPolicy(turn.mode, calendarAvailable, book, bot, explicit, online, prefs.memory, decision,
+        const policy = assistantPolicy(turn.mode, calendarAvailable, book, undefined, explicit, online, prefs.memory, planningOnly(model),
           !revision && !source ? registered : [],local,instruction,active.current?.spoken?.kind,
           source && !revision ? (source.image ? 'photo' : 'document') : undefined, repair, changed)
         excerpt=excerpt||policy.excerpt
-        const request = decision || (changed && repair) ? instruction
+        const input = changed && repair ? instruction
           : changed && !online ? localChangeInput(payload, instruction) : payload
-        const options = model === 'classifier'
-          ? deviceChoices(policy.choices, policy.shortcuts) : undefined
-        const response = online ? await appleDevice.online(request,
-          options ? JSON.stringify(options) : policy.system, model !== 'chat', expected) : undefined
+        const { text: request, system, decision, operation, options } = appleModelRequest(model, instruction, input, policy)
+        const response = online ? await appleDevice.online(request, system, decision, { ...expected, operation }) : undefined
         if (version !== requestVersion) throw Error('superseded')
         if (response) {
           const envelope = JSON.parse(response)
@@ -657,15 +712,11 @@ export function AppleTools({
           mode: turn.mode, attachment: !!source, revision: !!revision, manualSkill: !!chosen,
           spoken: !!active.current?.spoken, hasContext: changed || payload !== instruction,
         })
-        const separate = model === 'planner' || model === 'classifier'
-        const step = await appleModelStep(() => call(chosen, model), currentRequest, integrate,
-          separate ? () => {
-            if (!foreground()) throw Error('inactive')
-            return call(chosen, 'chat')
-          } : undefined, steering)
+        const step = await applePlanningStep(profile, model, route => call(chosen, route),
+          currentRequest, integrate, foreground, steering)
         if (!step || step.again) return step
         const first = step.value
-        const planned = separate && !step.usedFallback
+        const planned = step.planned
         let reply = first.reply
         let format = first.format
         const used = chosen || first.skill
@@ -712,7 +763,7 @@ export function AppleTools({
       while (response?.again && generation.current === id && AppState.currentState === 'active') response = await resolve()
       if (!response || response.again || generation.current !== id) return
       const { reply, used, format } = response
-      if(contextExcerpt)notice(t('上轮内容较长，已选取相关片段。','Used relevant parts of the long previous exchange.'))
+      if(contextExcerpt)notice(t('上下文较长，已选取相关片段。','Used relevant excerpts from the conversation.'))
       else if(excerpt)notice(t('本次使用了部分角色与记忆，原文已保留。','Used an excerpt of the role and memory. The originals are unchanged.'))
       const result = reply
       const completed = source && !result.actions.length ? withFormat([source.image ? 'photo' : 'document'],
@@ -758,7 +809,7 @@ export function AppleTools({
           e instanceof ModelIssue || e instanceof AppleLocalIssue
             ? e.label(t) + t('输入已保留。', ' Your input is saved.')
             : e instanceof Error && e.message === 'policy'
-            ? t('请缩短角色或技能说明。', 'Shorten the Bot or skill instructions.')
+            ? t('请缩短记忆或技能说明。', 'Shorten the memory or skill instructions.')
             : e instanceof Error && e.message === 'stale-place'
             ? t('未能从新要求核实地点。没有打开地图，输入已保留。', 'Could not verify the updated place. Maps stayed closed. Your input is saved.')
             : online
@@ -800,7 +851,7 @@ export function AppleTools({
     } else {
       if (!draftText) return
       if (level === 'always' && !approved) {
-        return ask(online ? t('提交给模型？','Ask the model?') : t('在本机处理？','Process on this device?'),online ? provider : t('在设备上处理','On this device'),[
+        return ask(online ? t('提交给模型？','Ask the model?') : t('在本机处理？','Process on this device?'), submissionTarget(true), [
           { text:t('取消','Cancel'), style:'cancel' },
           { text:t('继续','Continue'), onPress:()=>{
             if (request===active.current && editor.current.trim()===draftText) follow(op, line, true)
@@ -852,43 +903,72 @@ export function AppleTools({
       finish(id)
     }
   }
+  const voiceFromArchive = useRef<number | undefined>(undefined)
   useEffect(() => {
+    const token = awake ?? voiceTicket
+    const resume = token !== undefined && token === voiceFromArchive.current
+    voiceFromArchive.current = undefined
     if (
       !ready ||
       !shelf.ready ||
-      (awake ?? voiceTicket) === undefined ||
+      token === undefined ||
       AppState.currentState !== 'active' ||
-      !voiceLaunch.take((awake ?? voiceTicket)!)
+      (!resume && !voiceLaunch.take(token))
     )
       return
     if (!pending.current && !dirty && !lines.length && !menu && !configuring) {
       go('Home')
+      if (shelf.readonly) {
+        // Bind this one verified dictation to a fresh ordinary conversation.
+        voiceFromArchive.current = token
+        shelf.start()
+        return
+      }
       void listen()
     }
-  }, [ready, shelf.ready, voiceTicket, awake])
+  }, [ready, shelf.ready, shelf.readonly, voiceTicket, awake])
 
-  const handoff = (draft: string) => {
+  const handoff = (draft: string, report?: DraftListener) => {
     if (!hosts.length) return open({ name: 'pair' })
-    const value = intentDrafts.open({ action: 'new', draft })
-    if (value?.draftTicket === undefined)
+    const value = intentDrafts.open({ action: 'new', draft }, report)
+    if (value?.draftTicket === undefined) {
+      report?.({ kind: 'cancelled' })
       return notice(t('请选择不超过 12000 个字符的文字。', 'Use up to 12,000 characters.'))
+    }
+    if (report) projectPicker.current = { ticket: value.draftTicket, report }
     open({ name: 'choose', draftTicket: value.draftTicket })
   }
   const launch = async (turn: AppleTurn, item: AppleAction) => {
     if (
-      pending.current ||
+      shelf.readonly || pending.current ||
       turn.scope !== scope ||
       turn.applied.includes(item) ||
       !turn.reply.actions.includes(item)
     )
       return
     Keyboard.dismiss()
-    if (item.kind === 'project') {
-      handoff(turn.question)
-      return
-    }
     const id = start('event')
     try {
+      if (item.kind === 'project') {
+        if (AppState.currentState !== 'active' || route !== liveRoute.current) return
+        if (!hosts.length) return open({ name: 'pair' })
+        const key = { thread: shelf.key, scope, turn: turn.id, token: randomUUID() }
+        const at = Date.now()
+        if (!await commit(s => reserveProject(s, key, item, at))) return
+        const record = (phase: Exclude<ProjectReceipt['state'], 'choosing'>) => {
+          if (mounted.current) void commit(s => settleProject(s, key, phase, Date.now()))
+        }
+        if (id !== generation.current || route !== liveRoute.current || AppState.currentState !== 'active')
+          return record('cancelled')
+        const report: DraftListener = event => {
+          if (projectPicker.current?.report === report) projectPicker.current = undefined
+          if (event.kind !== 'sending') return record(event.kind)
+          record('checking')
+          watchProjectSend(mobile, event, at, record)
+        }
+        handoff(turn.question, report)
+        return
+      }
       if(item.kind==='reminder' || item.kind==='sms'){
         if(AppState.currentState!=='active' || route!==liveRoute.current)return
         if(item.kind==='reminder' && item.due*1000<=Date.now())
@@ -952,7 +1032,7 @@ export function AppleTools({
                       ...(v.activity || []),
                       { kind: map ? 'map' : 'calendar_saved', state: map ? 'sent' : 'done' },
                     ],
-                    procedure: v.applied.length + 1 === v.reply.actions.length ? [updateCode] : undefined,
+                    procedure: !v.project && v.applied.length + 1 === v.reply.actions.length ? [updateCode] : undefined,
                   },
             ),
           map ? undefined : [updateCode],
@@ -1017,7 +1097,7 @@ export function AppleTools({
       ],
     )
   }
-  const restart = () => replaceDraft(() => shelf.start(bot?.paused ? '' : bot?.id))
+  const restart = () => replaceDraft(() => shelf.start())
   const pickThread = (entry: AppleThread) => replaceDraft(() => shelf.open(entry))
   const manage = (entry: AppleThread) =>
     ask(entry.title, t('本机对话', 'On this device'), [
@@ -1038,6 +1118,7 @@ export function AppleTools({
       },
     ])
   const actions = (entry: AppleTurn, action: string, body: string) => {
+    if (shelf.readonly && action !== 'copy' && action !== 'share') return
     if (action === 'copy') void copy(body)
     if(action==='branch')return replaceDraft(()=>void shelf.revise(entry,'branch').then(ok=>{if(ok)bottom()}))
     if(action==='deleteTurn')return ask(t('删除这轮对话？','Delete this turn?'),
@@ -1045,7 +1126,7 @@ export function AppleTools({
       :t('只删除这一问一答，后面的消息保留。','Later messages will stay.'),
       [{text:t('取消','Cancel'),style:'cancel'},{text:t('删除','Delete'),style:'destructive',onPress:()=>void shelf.revise(entry,'deleteTurn')}])
     if(action==='regenerate'){
-      if(shelf.readonly||entry.scope!==scope)return notice(t('请先恢复原来的模型或 Bot','Restore the original model or Bot first'))
+      if(entry.scope!==scope)return notice(t('请先恢复原来的模型','Restore the original model first'))
       if(dirty)return notice(t('先处理输入框中的草稿','Finish the current draft first'))
       return void submit(entry.question||t('总结','Summarize'),false,entry)
     }
@@ -1064,14 +1145,6 @@ export function AppleTools({
     }
     if (action === 'skill' && entry.procedure) skills(skillDraft(entry.procedure, book))
   }
-  const runBot = async (op: string, row: BotWrite) => {
-    if (busy) return false
-    if (op === 'open' || op === 'new') {
-      replaceDraft(() => void shelf.run(op, row))
-      return true
-    }
-    return shelf.run(op, row)
-  }
   const connect = () => go('Workspace')
   const openDesktop = (target:ComputerLink) => {
     const next = resolvePhoneDestination(target, mobile.snapshot(), getComposeMemory())
@@ -1079,7 +1152,7 @@ export function AppleTools({
     else notice(t('请检查电脑连接','Check your computer connection'))
   }
   const copies=useDesktopCopies({
-    busy:!!busy || editing || !shelf.ready,
+    busy:!!busy || !shelf.ready,
     write:shelf.importCopy,
     connect,
     openChat:id=>{
@@ -1091,17 +1164,16 @@ export function AppleTools({
     connect,
     attach:(label,body)=>{
       if(source||busy)return notice(t('请先移除附件或等待任务完成','Remove the existing attachment or wait for completion.'))
+      if (shelf.readonly) shelf.start()
       attach({label,body,image:false})
       go('Home')
     },
-    bot:runBot,bots:prefs.bots,suspended:!!busy||editing||!shelf.ready,
     memory:prefs.memory||'',
     writeMemory:async(previous,next)=>!busy && await shelf.commit(s=>(s.memory||'')===previous?{...s,memory:next}:s)
   })
   const folder=prefs.folders?.find(f=>f.source===shelf.selectedFolder)
-  const homeTitle = shelf.thread?.title || folder?.name || bot?.name || t('新对话', 'New chat')
+  const homeTitle = shelf.thread?.title || folder?.name || t('新对话', 'New chat')
   const inChat = screen === 'Home'
-  const groups = useMemo(() => appleGroups(profile), [profile.catalog])
   const deviceName = local ? t('Apple 智能', 'Apple Intelligence') : t('本机工具', 'Device tools')
   const models = useMemo(() => ({
     ...appleModels(profile, groups, deviceName),
@@ -1111,7 +1183,8 @@ export function AppleTools({
     if (pending.current || assigning.current || profile.support !== 'rust') return
     if (models.assignments[action] === id) return configure(false)
     if (action !== 'light' && source) return notice(t('请先移除附件，再切换模型。', 'Remove the attachment before switching models.'))
-    if (action !== 'light' && outbox.lines.length) return notice(t('请先完成或清空排队消息。', 'Finish or clear queued messages first.'))
+    const switchesPlanner = action !== 'light' || (online && !models.legacyApple && !models.assignments.decision)
+    if (switchesPlanner && outbox.lines.length) return notice(t('请先完成或清空排队消息。', 'Finish or clear queued messages first.'))
     assigning.current = true
     try {
       const changed = await appleDevice.save({ action, id, revision: profile.revision || 'initial' })
@@ -1129,7 +1202,7 @@ export function AppleTools({
   }
   const modelRows: MenuChoice[] = [
     ...models.profiles
-      .filter((p) => !decisionOnly(p.model) && (p.endpoint !== 'device' || local))
+      .filter((p) => !(models.legacyApple && isLuna(p.model)) && (p.endpoint !== 'device' || local))
       .map((p) => ({
         key: p.id,
         title: p.model,
@@ -1158,10 +1231,11 @@ export function AppleTools({
   }
   const bottomInset = keyboard ? 0 : Math.max(insets.bottom - 10, 0)
   const canSend = !busy && !shelf.readonly && shelf.ready
-  const canSuggest = canSend && available && !keyboard && !typing && !configuring && !subMenu && !menu &&
-    !pane.visible && !unfold && !text && !source && !chosen && !lines.length
+  const canSuggest = canSend && available && !configuring && !subMenu && !menu &&
+    !text && !source && !chosen && !lines.length
+  const starterCovered = !!pane.visible || unfold
   const fillStarter = (value: string) => {
-    if (liveRoute.current !== route || editor.current || pending.current || AppState.currentState !== 'active') return
+    if (!canSuggest || starterCovered || keyboard || typing || liveRoute.current !== route || editor.current || pending.current || AppState.currentState !== 'active') return
     edit(value)
     requestAnimationFrame(() => input.current?.focus())
   }
@@ -1176,6 +1250,7 @@ export function AppleTools({
   }
   const menuView = !!subMenu
   const currentTasks = prefs.threads
+    .filter(th => !th.bot)
     .flatMap((th) =>
       th.turns
         .filter((rec) => rec.reply.actions.length > 0 || rec.activity?.length)
@@ -1194,7 +1269,7 @@ export function AppleTools({
       selected={shelf.key}
       keyboard={keyboard}
       busy={!!busy || !shelf.ready}
-      create={(group) => group ? replaceDraft(() => shelf.start('', group)) : restart()}
+      create={(group) => group ? replaceDraft(() => shelf.start(group)) : restart()}
       open={pickThread}
       manage={manage}
       importCopies={() => copies.open()}
@@ -1215,10 +1290,11 @@ export function AppleTools({
       more={[
         !standalone&&{icon:Monitor,label:t('返回电脑','Back to computer'),run:back},
         {icon:SquarePen,label:t('新建对话','New chat'),run:restart},
+        {icon:Monitor,label:t('工作台','Workspace'),run:()=>pane.open('right')},
         !!shelf.thread&&{icon:SquarePen,label:t('管理当前对话','Chat options'),run:()=>shelf.thread&&manage(shelf.thread)},
         !!output&&{icon:Copy,label:t('复制','Copy'),run:()=>void copy(output)},
         !!output&&{icon:Share2,label:t('分享','Share'),run:()=>void Share.share({message:output}).catch(()=>notice(t('无法分享','Unable to share')))},
-        (!standalone||!!hosts.length)&&{icon:Monitor,label:hosts.length?t('交给电脑','Continue on computer'):t('连接电脑','Connect a computer'),divider:true,
+        !shelf.readonly&&(!standalone||!!hosts.length)&&{icon:Monitor,label:hosts.length?t('交给电脑','Continue on computer'):t('连接电脑','Connect a computer'),divider:true,
           run:()=>output?handoff(output):open({name:hosts.length?'choose':'appleConnect'})},
         profile.support==='rust'&&{icon:online?Cloud:Smartphone,label:t('模型','Model'),detail:provider,run:settings},
         {icon:WandSparkles,label:t('Siri 与快捷指令','Siri and Shortcuts'),run:shortcuts},
@@ -1265,6 +1341,7 @@ export function AppleTools({
         <View style={{ flex:1, minWidth:0, overflow:'hidden' }} {...pane.handlers}>
         <Animated.View
           accessibilityElementsHidden={!!pane.visible}
+          pointerEvents={pane.visible ? 'none' : 'auto'}
           style={{
             flex: 1,
             backgroundColor: c.bg,
@@ -1275,7 +1352,9 @@ export function AppleTools({
             paddingBottom: bottomInset,
           }}
         >
-          <View style={{ width: '100%', maxWidth: screen === 'Bots' && editing ? 1040 : 760, alignSelf: 'center', flex: 1 }}>
+          <View style={{ width: '100%', maxWidth: 760, alignSelf: 'center', flex: 1 }}>
+            <ReservePaneSwipe.Provider value={pane.reserveSwipe}>
+            <Animated.View style={[{ flex: 1, zIndex: subMenu ? 26 : 0 }, pane.positions.page]}>
             {inChat ? (
               <View style={{ flex: 1,zIndex:subMenu?26:0 }}>
                 {header}
@@ -1288,13 +1367,13 @@ export function AppleTools({
                   {empty && busy !== 'model' ? (
                     <Start
                       keyboard={keyboard || typing}
-                      bot={bot?.name} mascot={bot?.mascot} portrait={bot?.portrait}
+                      covered={starterCovered}
                       starters={canSuggest ? {
-                        seed: appleStarters(scope, book, prefs.threads, shelf.who, shelf.selectedFolder,
+                        seed: appleStarters(scope, book, prefs.threads, '', shelf.selectedFolder,
                           zh, localActions.reminders, undefined, { profile, approval: level }),
                         fill: fillStarter,
                       }:undefined}
-                      project={canSuggest && folder && !bot && profile.enabled === 'yes' && profile.lightOff !== 'yes' ? {
+                      project={canSuggest && folder && profile.enabled === 'yes' && profile.lightOff !== 'yes' ? {
                         seed:localSeed({...folder,id:folder.source},prefs.threads,zh),
                         resume:id=>{const saved=prefs.threads.find(r=>r.id===id);if(saved)pickThread(saved)},
                         fill: fillStarter,
@@ -1325,13 +1404,14 @@ export function AppleTools({
                             completed: entry.procedure ? true : undefined,
                             procedure: entry.procedure,
                             marked: entry.marked,
-                            metrics:entry.metrics,servings:entry.servings,chartIndex:entry.chartIndex,chartTable:entry.chartTable,toolsExpanded:entry.toolsExpanded,toolDetails:entry.toolDetails,
+                            metrics:entry.metrics,servings:entry.servings,chartIndex:entry.chartIndex,chartTable:entry.chartTable,chartBase:entry.chartBase,toolsExpanded:entry.toolsExpanded,toolDetails:entry.toolDetails,
                           }}
                           click={(type, body) => actions(entry, type, body)}
                           running={false}
                           busy={!!busy}
-                          book={book}
-                          actions={['copy','regenerate','deleteTurn','branch', 'repeat', 'share', 'handoff', 'skill']}
+                          book={shelf.readonly ? undefined : book}
+                          actions={shelf.readonly ? ['copy','share'] :
+                            ['copy','regenerate','deleteTurn','branch', 'repeat', 'share', 'handoff', 'skill']}
                         >
                           {entry.reply.actions.map((item, i) => (
                             <ActionRow
@@ -1339,8 +1419,10 @@ export function AppleTools({
                               item={item}
                               applied={entry.applied.includes(item)}
                               receipt={entry.shortcut}
+                              project={entry.project}
                               reserved={!!entry.localRuns?.[i]}
                               disabled={!canSend || entry.scope !== scope ||
+                                (item.kind==='project' && !!entry.imported) ||
                                 (item.kind==='sms' && (!localActions.messages || !!entry.imported || !!entry.attachment)) ||
                                 (item.kind==='reminder' && (!localActions.reminders || !!entry.imported || !!entry.attachment)) ||
                                 (item.kind==='shortcut' &&
@@ -1351,7 +1433,7 @@ export function AppleTools({
                         </Message>
                       ))}
                       {busy === 'model' && working && current?.id!==working.id && (
-                        <Message mascot={bot?.mascot} portrait={bot?.portrait}
+                        <Message
                           turn={{ prompt: working.question || t('总结附件', 'Summarize attachment'), file: working.file }}
                           live={{ text: '', calls: [], stage: t('正在处理…', 'Working…') }}
                           busy
@@ -1363,7 +1445,8 @@ export function AppleTools({
                   )}
                 </View>
                 {shelf.readonly ? (
-                  <View style={{ padding: 22, paddingBottom: 82 }}>
+                  <View style={{ padding: 22, paddingBottom: 82, gap: 10 }}>
+                    <Txt kind="meta">{t('旧版本机 Bot 对话仅供查看。', 'This older on-device Bot chat is read-only.')}</Txt>
                     <Button label={t('新建对话', 'New chat')} onPress={restart} />
                   </View>
                 ) : (
@@ -1381,6 +1464,28 @@ export function AppleTools({
                       onPress={follow}
                     />
                     <Composer
+                      shortcuts={!canSend || !inChat ? undefined : {
+                        owner: JSON.stringify([route, book.revision]),
+                        apple: true,
+                        zh,
+                        book,
+                        commands: !source,
+                        references: !source,
+                        current: () => liveRoute.current === route && editor.current === text &&
+                          !pending.current && !assigning.current && mounted.current,
+                        choose: pinSkill,
+                        review: resources.showItem,
+                        open: command => {
+                          if (command === 'skills') {
+                            edit('')
+                            skills()
+                          }
+                        },
+                        attach: kind => {
+                          if (kind === 'library' || kind === 'project') resources.open(undefined, kind === 'project' ? 'file' : undefined)
+                          else void pick(kind, true)
+                        },
+                      }}
                       keyboard={keyboard}
                       inputRef={input}
                       state={{ active: waiting, prefs: { navSide: theme.navSide || 'left' } }}
@@ -1424,7 +1529,7 @@ export function AppleTools({
               </View>
             ) : (
               <>
-                {screen==='Workspace' || screen==='Bots'?null:activeTab && !editing ? (
+                {screen==='Workspace' || screen==='Bots'?null:activeTab ? (
                   <View style={row}>
                     <Txt
                       style={{
@@ -1457,13 +1562,14 @@ export function AppleTools({
                     key={scope}
                     book={book}
                     save={shelf.saveBook}
-                    online={online}
-                    review={body=>appleDevice.reviewSkill(JSON.stringify({...body,custom:book.custom,disabled:book.disabled}), body.model===false ? {support:profile.support} : profile)}
+                    online={reviewTarget.enabled === 'yes'}
+                    review={body=>appleDevice.reviewSkill(JSON.stringify({...body,custom:book.custom,disabled:book.disabled}),
+                      appleReviewProfile(profile, body.model !== false))}
                     active={chosen?.id}
                     choose={chooseSkill}
                     initial={draft}
                     back={skillBack}
-                    context={bot?.name || 'Kivio'}
+                    context="Kivio"
                   />
                 )}
                 {screen === 'Bots' && (
@@ -1492,6 +1598,8 @@ export function AppleTools({
                               icon={rec.applied.length ? Check : ListChecks}
                               title={rec.question || rec.attachment || t('任务', 'Task')}
                               sub={
+                                rec.project && rec.reply.actions.every(a => a.kind === 'project' || rec.applied.includes(a))
+                                  ? projectLabel(rec.project, t) :
                                 rec.reply.actions.length > rec.applied.length
                                   ? t('查看待确认操作', 'Review proposed actions')
                                   : rec.applied.length
@@ -1566,17 +1674,19 @@ export function AppleTools({
                 )}
               </>
             )}
+            </Animated.View>
             {!!activeTab && (
               <NavPill
                 active={activeTab}
                 open={unfold}
                 expand={expandDock}
                 select={switchTo}
-                hidden={typing || keyboard || editing || !!menu || menuView || !!pane.visible || !!busy}
+                hidden={typing || keyboard || !!menu || menuView || !!busy}
                 left={navOnLeft(theme.navSide)}
                 compose={activeTab==='Workspace'?()=>computerActions.current?.compose():restart}
               />
             )}
+            </ReservePaneSwipe.Provider>
           </View>
         </Animated.View>
         </View>

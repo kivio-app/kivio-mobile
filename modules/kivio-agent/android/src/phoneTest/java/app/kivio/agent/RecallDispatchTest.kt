@@ -1,6 +1,7 @@
 package app.kivio.agent
 
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,6 +10,20 @@ class RecallDispatchTest {
   private val atlas=MemoryShelf.Entry("note-atlas","QA Atlas project emblem","my QA Atlas project emblem is an amber kite.")
   private val chat=GoalPlan.decode("""{"tool":"chat"}""")
   private val read=GoalPlan.decode("""{"tool":"chat","value":"read_memory"}""")
+
+  @Test fun onlyTheOnlineOwnerPlansAStrongProjectMatch(){
+    val selector=JSONObject().put("id","selector")
+    val owner=JSONObject().put("id","chat")
+    val offline=JSONObject().put("id",OFFLINE)
+    val route=PlanProfiles(selector,owner,null,MemoryTurn.needsLookup(question,listOf(atlas)))
+    assertTrue(route.ownerFirst)
+    assertSame(owner,route.provider(route.first))
+    assertSame(owner,route.provider(route.retry))
+    assertThrows(PlanFailure::class.java){route.provider("selector")}
+    assertEquals("selector",PlanProfiles(selector,owner,null,false).first)
+    assertEquals(OFFLINE,PlanProfiles(offline,owner,null,true).first)
+    assertFalse(PlanProfiles(selector,offline,null,true).ownerFirst)
+  }
 
   @Test fun reopenedBookSuppliesTheFactBeforeADirectReplyCanClaimItIsMissing(){
     val prompt="Please remember for future chats that my QA Atlas project emblem is an amber kite."

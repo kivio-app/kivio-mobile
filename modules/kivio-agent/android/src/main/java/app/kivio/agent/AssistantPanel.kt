@@ -22,19 +22,6 @@ internal class VoiceMark(context:Context, private val accent:Int, private val on
   private val breathe=Runnable{animateMark()}
   private var phase=0f
   private var shown=false
-  private var photo:PortraitLayer?=null
-  private var drawing:WakeMascot?=null
-  private var picture=""
-  private var option=false
-  private fun syncPhoto(){photo?.show(picture,shown,0)}
-  fun choice(art:PhoneHost.WakeChoice){
-    option=true
-    drawing=WakeMascot.get(context,art.mascot)
-    picture=art.portrait
-    if(picture.isNotBlank() && photo==null)photo=PortraitLayer(this)
-    syncPhoto()
-    animateMark()
-  }
   override fun performClick():Boolean{
     if(shown && !speaking){
       if(ValueAnimator.areAnimatorsEnabled()){
@@ -91,7 +78,6 @@ internal class VoiceMark(context:Context, private val accent:Int, private val on
     super.onDetachedFromWindow()
   }
   private fun animateMark(){
-    syncPhoto()
     removeCallbacks(breathe)
     val previous=motion
     motion=null
@@ -100,7 +86,7 @@ internal class VoiceMark(context:Context, private val accent:Int, private val on
     invalidate()
     // One small look / blink, then give the surface and the model a rest.
     // Mic activity comes only from measured audio levels.
-    if(!shown || option || !isAttachedToWindow || !ValueAnimator.areAnimatorsEnabled())return
+    if(!shown || !isAttachedToWindow || !ValueAnimator.areAnimatorsEnabled())return
     val cycle=ValueAnimator.ofFloat(0f,1f).apply{
       duration=if(busy) 1360L else 1980L
       interpolator=android.view.animation.LinearInterpolator()
@@ -136,7 +122,6 @@ internal class VoiceMark(context:Context, private val accent:Int, private val on
   }
   private val mouth=VoiceMouth()
   override fun onDraw(c:Canvas) {
-    if(photo?.draw(c)==true)return
     val r=width/2f
     if(r<=0f)return
     val wave=kotlin.math.sin(phase*2*Math.PI).toFloat()
@@ -147,11 +132,6 @@ internal class VoiceMark(context:Context, private val accent:Int, private val on
     val lid=kotlin.math.abs(phase-.58f)
     val blink=(lid/.052f).coerceIn(.12f,1f)
     c.rotate(wave*3f,r,r)
-    drawing?.let{
-      it.draw(c,brush,r,-.13f*wave,blink)
-      c.restore()
-      return
-    }
     c.translate(r,r)
     c.scale(r/28.8f,r/28.8f)
     c.translate(-32f,-32f)
@@ -234,6 +214,9 @@ internal class VoiceButton(context:Context, var kind:String, private val ui:Shee
         c.drawArc(5f,5f,19f,19f,0f,180f,false,paint)
         line(12,19,12,22)
       }
+      "live" -> {
+        line(3,10,3,14);line(7,6,7,18);line(12,2,12,22);line(17,7,17,17);line(21,10,21,14)
+      }
       "send" -> {line(12,20,12,4);line(5,11,12,4);line(19,11,12,4)}
       "stop" -> {paint.style=Paint.Style.FILL;c.drawRoundRect(6f,6f,18f,18f,3f,3f,paint)}
       "close" -> {line(6,6,18,18);line(6,18,18,6)}
@@ -264,7 +247,9 @@ internal class AssistantPanel(context: Context, close:()->Unit) {
       if(room>0){
         val size=if(room>=ui.px(600))ui.px(520) else -1
         sheet.layoutParams?.width=size
-        val limit=((if(size>0)size else room-ui.px(24))*.37f).toInt().coerceAtLeast(ui.px(58))
+        val width=if(size>0)size else room-ui.px(24)
+        val reserved=ui.px(if(live.visibility==View.VISIBLE)221 else 177)
+        val limit=minOf((width*.37f).toInt(),width-reserved).coerceAtLeast(ui.px(35))
         if(name.maxWidth!=limit)name.maxWidth=limit
       }
       super.onMeasure(widthMeasureSpec,heightMeasureSpec)
@@ -356,6 +341,7 @@ internal class AssistantPanel(context: Context, close:()->Unit) {
   val editor=ui.field(ui.t("想让我做什么？","Ask Kivio…"))
   val guideMic=VoiceButton(context,"mic",ui).apply{visibility=View.GONE}
   val send=VoiceButton(context,"mic",ui)
+  val live=VoiceButton(context,"live",ui).apply{visibility=View.GONE}
   val expand=VoiceButton(context,"expand",ui)
   val action=ui.chip(""){}
   val remember=ui.chip(ui.t("始终允许此模型","Always for this model")){}
@@ -374,8 +360,6 @@ internal class AssistantPanel(context: Context, close:()->Unit) {
   }
   private val inputBar=ui.row()
   val name=ui.label("Kivio",17,ui.ink,true)
-  val picker=ScrollView(context).kivioBar(ui)
-  private val people=ui.column()
   var onExpand:()->Unit={}
   var onDrag:()->Unit={}
   private var tall=0
@@ -461,61 +445,11 @@ internal class AssistantPanel(context: Context, close:()->Unit) {
     bar
   }
 
-  fun role(title:String,canPick:Boolean){
-    name.text=title
-    name.background=if(canPick)ui.fill(ui.soft,Corners.PILL) else null
+  fun botShortcut(enabled:Boolean){
+    name.background=if(enabled)ui.fill(ui.soft,Corners.PILL) else null
     name.setPadding(ui.px(12),0,ui.px(12),0)
-    name.contentDescription=if(canPick)ui.t("切换唤醒助手，","Switch bot, ")+title else title
-    name.isEnabled=canPick
-  }
-  private var roleSlide:ValueAnimator?=null
-  private var roleOpen=false
-  fun hideRoles(animate:Boolean=true){
-    if(roleOpen || !animate)moveRoles(0,animate)
-  }
-  private fun moveRoles(target:Int,animate:Boolean=true) {
-    roleOpen=target>0
-    roleSlide?.cancel()
-    val start=if(picker.visibility==View.VISIBLE)picker.layoutParams.height.coerceAtLeast(0) else 0
-    fun render(height:Int,alpha:Float) {
-      picker.layoutParams=picker.layoutParams.apply{this.height=height}
-      picker.alpha=alpha
-      picker.visibility=if(!roleOpen && height==0)View.GONE else View.VISIBLE
-    }
-    val from=if(start==0)0f else picker.alpha
-    val end=if(roleOpen)1f else 0f
-    if(!animate || start==target || !ValueAnimator.areAnimatorsEnabled()){
-      render(target,end)
-      return
-    }
-    roleSlide=ValueAnimator.ofFloat(0f,1f).apply{
-      duration=if(roleOpen)238L else 164L
-      interpolator=android.view.animation.PathInterpolator(.24f,.66f,.2f,1f)
-      addUpdateListener{
-        val n=it.animatedValue as Float
-        render((start+(target-start)*n).toInt(),from+(end-from)*n)
-      }
-      start()
-    }
-  }
-  fun showRoles(roles:Map<String,PhoneHost.WakeChoice>,selected:String,select:(String)->Unit,manage:()->Unit)=with(ui){
-    if(roleOpen){hideRoles();return@with}
-    resizeTo(0)
-    people.removeAllViews()
-    picker.scrollTo(0,0)
-    for((id,bot) in roles){
-      val title=bot.name
-      val item=people.put(row().apply{background=fill(if(id==selected)soft else bg,Corners.FIELD)},46)
-      item.put(VoiceMark(context,blue,onBlue).apply{choice(bot)},26,26,start=12)
-      item.put(label(title,16,if(id==selected)blue else ink,true).apply{maxLines=1},44,0,1f,start=9)
-      if(id==selected)item.put(label("✓",17,blue,true),44,32)
-      item.setKivioClickListener{if(roleOpen){hideRoles();select(id)}}
-    }
-    people.put(label(ui.t("管理 Bots","Manage bots"),15,blue,true).apply{
-      setPadding(px(13),0,0,0)
-      setKivioClickListener{if(roleOpen){hideRoles(false);manage()}}
-    },46)
-    moveRoles(minOf(px(46*(roles.size+1)),px(230),(root.height/3).coerceAtLeast(px(92))))
+    name.contentDescription=if(enabled)ui.t("打开电脑上的 Bots","Open computer Bots") else "Kivio"
+    name.isEnabled=enabled
   }
   init {
     with(ui) {
@@ -554,11 +488,11 @@ internal class AssistantPanel(context: Context, close:()->Unit) {
       header.put(status,40,0,1f,start=8)
       status.maxLines=1
       status.ellipsize=android.text.TextUtils.TruncateAt.END
+      header.put(live,44,44)
+      live.update("live",t("开始连续对话","Start live conversation"))
+      if(android.os.Build.VERSION.SDK_INT>=26)live.tooltipText=live.contentDescription
       header.put(expand,44,44)
       expand.update("expand",t("打开对话","Open chat"))
-      picker.addView(people)
-      picker.visibility=View.GONE
-      details.put(picker,46)
       output.visibility=View.GONE
       resultScroll.addView(results)
       details.put(resultScroll,42,top=5)
@@ -571,7 +505,6 @@ internal class AssistantPanel(context: Context, close:()->Unit) {
         // Give the prompt the full sheet. Keep the grip and the existing
         // composer state, without presenting two microphones or task cards.
         normal.visibility=if(review.visibility==View.VISIBLE)View.GONE else View.VISIBLE
-        if(normal.visibility==View.GONE)hideRoles(false)
         if(tall>0)resizeTo(tall)
       }
       actions.visibility=View.GONE
@@ -615,7 +548,6 @@ internal class AssistantPanel(context: Context, close:()->Unit) {
     sheet.visibility=View.VISIBLE
     resize?.cancel()
     resizeTo(0)
-    hideRoles(false)
     root.animate().cancel()
     sheet.animate().cancel()
     sheet.requestFocus()

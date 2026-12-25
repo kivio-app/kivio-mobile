@@ -74,6 +74,11 @@ export type AppleThread = {
   folder?: string
   copied?: { source: string; version: string }
 }
+// Historical role metadata remains in the vault for titles and search. A
+// phone conversation always uses its original, role-free skill book.
+export function appleChatAccess(model: string, thread?: AppleThread) {
+  return { scope: JSON.stringify([model, '']), readonly: !!thread?.bot }
+}
 export type ApplePrefs = {
   /** Device-local, not copied into imported chats or shared with PC profiles. */
   shortcuts?: import('./appleShortcut').ShortcutBinding[]
@@ -104,6 +109,10 @@ export function restoreApplePrefs(raw: string | null): ApplePrefs {
     for (const turn of thread.turns) {
       const saved = new Set(turn.applied.map((x: unknown) => JSON.stringify(x)))
       turn.applied = turn.reply.actions.filter((a: unknown) => saved.has(JSON.stringify(a)))
+      // A navigation ticket and its listener are process-local. Never resume
+      // a pending send or infer delivery after relaunch.
+      if (turn.project?.state === 'choosing') turn.project.state = 'cancelled'
+      if (turn.project?.state === 'checking') turn.project.state = 'unknown'
     }
   return v
 }
@@ -114,10 +123,10 @@ export function upsertThread(
   bot: string,
   turns: AppleTurn[],
 ): AppleThread[] {
-  if (!turns.length) return threads
-  const title =
-    threads.find((t) => t.id === id)?.title || turns[0].question.slice(0, 38) || turns[0].attachment || 'Kivio'
-  return [{ ...threads.find((t) => t.id === id), id, bot, title, turns }, ...threads.filter((t) => t.id !== id)]
+  const existing = threads.find((t) => t.id === id)
+  if (!turns.length || bot || existing?.bot) return threads
+  const title = existing?.title || turns[0].question.slice(0, 38) || turns[0].attachment || 'Kivio'
+  return [{ ...existing, id, bot: '', title, turns }, ...threads.filter((t) => t.id !== id)]
 }
 
 /** The phone owns its copy. Subsequent imports cannot move a thread or

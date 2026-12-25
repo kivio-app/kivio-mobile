@@ -1,5 +1,6 @@
 import labels from '../../modules/kivio-agent/android/src/main/resources/phone-tools.json'
 import type { ToolEvent, Turn, Progress } from '../../modules/kivio-agent'
+import { cardLimit, visualBlock } from './phoneVisualBlock'
 
 export type Values = {
   type: 'line' | 'bar'
@@ -54,7 +55,7 @@ function only(value: unknown, keys: string[]): value is Record<string, unknown> 
   )
 }
 
-// A tiny declarative result format. A bad block remains ordinary Markdown.
+// A tiny declarative result format. A bad block stays isolated from prose.
 // Model output can never create a native receipt, link, script or action.
 // Tuple rows are compact on the wire. Older answers can still contain named rows.
 function decodeRows(type: unknown, rows: unknown[]): Record<string, unknown>[] | undefined {
@@ -81,7 +82,7 @@ function decodeRows(type: unknown, rows: unknown[]): Record<string, unknown>[] |
   return result
 }
 export function decodeVisual(source: string): Visual | undefined {
-  if (source.length > 6100) return
+  if (source.length > cardLimit) return
   try {
     const x: unknown = JSON.parse(source)
     if (
@@ -213,27 +214,47 @@ export function describeVisual(v: Visual, marked: readonly number[] = [], servin
     ),
   ].join('\n')
 }
+// Some models use "table" as the card type instead of a chart view.
+// Reuse native Markdown tables and the existing column selection controls.
+function asTable(source: string) {
+  if (source.length > cardLimit) return
+  let x: unknown
+  try { x = JSON.parse(source) } catch { return }
+  if (!only(x, ['type', 'title', 'columns', 'headers', 'rows', 'items']) || x.type !== 'table' ||
+      ('columns' in x) === ('headers' in x) || ('rows' in x) === ('items' in x)) return
+  const fields = x.columns ?? x.headers, rows = x.rows ?? x.items
+  const label = (s: unknown, limit: number, empty = false): s is string =>
+    clean(s, limit, empty) && !/[|\x60]|\]\s*\(/.test(s)
+  if (x.title !== undefined && !label(x.title, 64)) return
+  if (!Array.isArray(fields) || fields.length < 2 || fields.length > 12 ||
+      !fields.every(c => label(c, 160)) || !Array.isArray(rows) || !rows.length || rows.length > 58) return
+  const line = (row: unknown[]) => '| ' + row.map(c => String(c ?? '').trim()).join(' | ') + ' |'
+  const output = [line(fields), line(fields.map(() => '---'))]
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== fields.length || !row.every(c =>
+      c === null || typeof c === 'boolean' || (typeof c === 'number' && Math.abs(c) <= Number.MAX_SAFE_INTEGER) ||
+      label(c, 160, true))) return
+    output.push(line(row))
+  }
+  return (x.title ? '**' + x.title.trim() + '**\n\n' : '') + output.join('\n')
+}
+
 export function present(
   raw: string,
   streaming = false,
   marked?: readonly number[],
   servings?: number,
 ): Presentation {
-  const fallback = { body: raw, plain: raw }
-  const start = /(?:^|\n)[ \t]*```kivio[ \t]*(?:\r?\n|$)/.exec(raw)
-  if (!start) return fallback
-  const before = raw.slice(0, start.index)
-  if ((before.match(/^[ \t]*```/gm)?.length ?? 0) % 2 !== 0) return fallback
-  const rest = raw.slice(start.index + start[0].length)
-  const end = /\r?\n[ \t]*```[ \t]*(?:\r?\n|$)/.exec(rest)
-  const intro = before.trimEnd()
-  if (!end) return streaming && rest.length <= 6100 ? { body: intro, plain: intro, loading: true } : fallback
-  const tail = rest.slice(end.index + end[0].length)
-  const after = tail.trim()
-  if (after && !after.startsWith('未获取 · ') && !/^[ \t]*\r?\n/.test(tail)) return fallback
-  if (/^[ \t]*```kivio[ \t]*(?:\r?\n|$)/m.test(after)) return fallback
-  const visual = decodeVisual(rest.slice(0, end.index))
-  if (!visual) return fallback
+  const block = visualBlock(raw, streaming)
+  if (!block) return { body: raw, plain: raw }
+  if (block.loading) return { body: block.before, plain: block.before, loading: true }
+  const { before: intro, payload, after } = block
+  const visual = decodeVisual(payload)
+  if (!visual) {
+    const table = asTable(payload)
+    const body = table ? [intro, table, after].filter(Boolean).join('\n\n') : block.isolated
+    return { body, plain: body }
+  }
   return {
     body: intro,
     ...(after ? { suffix: after } : {}),
@@ -258,6 +279,23 @@ function difference(value: number, previous: number) {
   const digits = String(delta < 0 ? -delta : delta).padStart(scale + 1, '0')
   const amount = scale ? (digits.slice(0, -scale) + '.' + digits.slice(-scale)).replace(/\.?0+$/, '') : digits
   return (delta > 0 ? '+' : '-') + (amount.length > 40 ? String(Number(amount)) : amount)
+}
+
+// A baseline is always a deliberate selection in this chart. Don't turn
+// temperatures, percentage points or a crossing of zero into a growth rate.
+export function compareValues(chart: Values, selected: number, baseline: number) {
+  if (!Number.isInteger(selected) || !Number.isInteger(baseline)) return
+  const point = chart.items[selected], origin = chart.items[baseline]
+  if (!point || !origin || !Number.isFinite(point.value) || !Number.isFinite(origin.value)) return
+  const delta = difference(point.value, origin.value)
+  const unit = chart.unit.trim()
+  const points = /^(%|％|percent|百分比)$/i.test(unit)
+  const relative = !points && !/[‰℃℉°]|温度|摄氏|华氏|celsius|fahrenheit|degrees?|^([CF]|度|pH|dB|pp)$/i.test(unit) &&
+    origin.value > 0 && point.value >= 0 && selected !== baseline
+  const rate = relative ? Number(delta) / origin.value * 100 : NaN
+  const percent = !Number.isFinite(rate) || rate === 0 ? undefined :
+    (rate > 0 ? '+' : '-') + (Math.abs(rate) < 0.01 ? String(Number(Math.abs(rate).toPrecision(2))) : String(Number(Math.abs(rate).toFixed(2)))) + '%'
+  return { label: origin.label, value: origin.value, delta, points, percent }
 }
 
 // Show changes only for an ordered series. Adjacent categories aren't time periods.
@@ -308,15 +346,36 @@ export function messageOutcome(turn: Turn): Turn['messageOutcome'] {
 /** Retry starts the original task again. Even a stale button from a
  * previous setup attempt must not replay a possible message submission. */
 export function canRetryTask(turn: Turn): boolean {
-  return !!turn.retryTask && !!turn.reported && !turn.completed && !turn.messageOutcome &&
+  return !!turn.retryTask && !!turn.reported && !turn.completed && !turn.messageOutcome && !turn.art &&
     !turn.activity?.some(e => e.kind === 'compose_text' || e.kind === 'submit_text' || e.kind === 'message_verified')
+}
+
+// The device report ends only the inspection. The attached image card
+// owns consent, progress, cancellation and delivery for the same turn.
+export function imageAfterInspection(turn: Turn): boolean {
+  return !!turn.art && !!turn.task && turn.reported === true && turn.privateResult === true
 }
 
 /** A failed attempt stays visible in the timeline after recovery. Only a
  * final native result with all requested steps verified supersedes it. */
 export function incompleteTask(turn: Turn, events: ToolEvent[]): boolean {
-  if (turn.error || turn.completed === false) return true
+  if (turn.error) return true
   if (turn.reported && turn.checklist?.some(goal => goal.state !== 'done')) return true
+  if (imageAfterInspection(turn) && turn.art) {
+    if (messageOutcome(turn) || turn.messageOutcome) return true
+    switch (turn.art.status) {
+      case 'review': return !turn.art.ticket?.trim()
+      case 'running':
+      case 'cancelled': return false
+      case 'done': return turn.completed !== true
+      default: return true
+    }
+  }
+  // Image requests stay uncompleted until the ticket is approved and all
+  // images are stored. Pending consent and generation are not failures.
+  const imagePending = !turn.reported && !turn.task && !turn.messageOutcome && !turn.checklist?.length &&
+    (turn.art?.status === 'running' || (turn.art?.status === 'review' && !!turn.art.ticket?.trim()))
+  if (turn.completed === false && !imagePending) return true
   if (turn.reported && turn.completed === true) return false
   return events.some(event =>
     event.state === 'failed' ||

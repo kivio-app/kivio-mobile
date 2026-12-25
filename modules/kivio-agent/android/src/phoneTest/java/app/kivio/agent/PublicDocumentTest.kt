@@ -6,6 +6,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -40,7 +41,8 @@ class PublicDocumentTest {
   private val github="""{"tag_name":"v0.2.52","draft":false,"prerelease":false,
     "published_at":"2025-12-20T08:00:00Z","html_url":"$release","body":"Release changelog."}"""
 
-  private data class Reply(val body:String,val type:String="text/html",val code:Int=200)
+  private data class Reply(val body:String,val type:String="text/html",val code:Int=200,
+                           val locations:List<String> = listOf("https://private.invalid/elsewhere"))
   private fun lookup(first:String=search,request:PublicLookup.Query=query,budget:Long=4000,discoveryDelay:Long=0,
                      read:(String)->Reply):Pair<PublicPage,List<String>>{
     val calls=CopyOnWriteArrayList<String>()
@@ -55,7 +57,7 @@ class PublicDocumentTest {
         Reply(first)
       }else read(url)
       Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(reply.code).message("fixture")
-        .header("Location","https://private.invalid/elsewhere")
+        .apply{reply.locations.forEach{addHeader("Location",it)}}
         .header("Set-Cookie","ignored=1")
         .body(reply.body.toResponseBody(reply.type.toMediaType())).build()
     }.build()
@@ -63,6 +65,62 @@ class PublicDocumentTest {
       val page=PublicLookup(client,budget).collect(listOf(request)).single()
       return page to calls.toList()
     }finally{client.dispatcher.executorService.shutdownNow();client.connectionPool.evictAll()}
+  }
+
+  @Test fun onlyAnExactTrailingSlashIsAcceptedBeforeParsingTheDestination(){
+    val source="https://publisher.dev/notes"
+    val url=source.toHttpUrl()
+    for(location in listOf("$source/","/notes/"))
+      assertEquals("$source/",PublicDocument.directoryUrl(url,location)?.toString())
+    for(bad in listOf(null,"","/","notes/","/notes//","/other/","/notes/?utm_source=m","/notes/#top",
+        "/./notes/","/%6eotes/","//publisher.dev/notes/","http://publisher.dev/notes/",
+        "https://@publisher.dev/notes/","https://a@publisher.dev/notes/","https://publisher.dev:443/notes/",
+        "https://other.dev/notes/","https://sub.publisher.dev/notes/","https://publisher.dev/private/../notes/"))
+      assertNull(bad,PublicDocument.directoryUrl(url,bad))
+    for(bad in listOf("$source/","$source?page=2","$source#frag","http://publisher.dev/notes",
+        "https://a@publisher.dev/notes","https://localhost/notes","https://publisher.dev/login",
+        "https://publisher.dev/a//notes","https://publisher.dev/%6eotes")){
+      val from=bad.toHttpUrl()
+      assertNull(bad,PublicDocument.directoryUrl(from,from.encodedPath+"/"))
+    }
+  }
+
+  @Test fun aDirectoryReadHasOneHopAndKeepsTheOriginalReceipt(){
+    val initial=notes.dropLast(1)
+    for(code in listOf(301,302,307,308)){
+      val (answer,calls)=lookup(row(initial)){url->
+        if(url==initial)Reply("ignored",code=code,locations=listOf(if(code==301)notes else "/release-notes/"))
+        else Reply(page)
+      }
+      assertEquals(listOf(initial,notes),calls.drop(1))
+      assertTrue(answer.render(500),answer.verified)
+      assertEquals(initial,answer.hits.single().url)
+    }
+    for(locations in listOf(emptyList(),listOf(notes,notes),listOf("https://other.dev/release-notes/"),listOf(notes))){
+      val (answer,calls)=lookup(row(initial)){url->
+        Reply(page,code=301,locations=if(url==initial)locations else listOf(initial))
+      }
+      assertEquals(if(locations==listOf(notes))listOf(initial,notes) else listOf(initial),calls.drop(1))
+      assertFalse(answer.verified)
+    }
+  }
+
+  @Test fun directoryNormalisationResolvesThePublishersRelativeLinkFromTheRealPage(){
+    val initial="https://aurora.dev/en"
+    val index="$initial/changelog"
+    val request=PublicLookup.Query("网页","Aurora latest version",true)
+    val (answer,calls)=lookup(row(initial,"Aurora"),request){url->
+      when(url){
+        initial->Reply("",code=301,locations=listOf("/en/"))
+        "$initial/"->Reply("""<title>Aurora</title><main>Aurora browser for desktop.</main>
+          <a href="changelog">Release notes</a>""")
+        index->Reply(page.replace("Ardia","Aurora"))
+        else->error("Unexpected URL")
+      }
+    }
+    assertEquals(listOf(initial,"$initial/",index),calls.drop(1))
+    assertTrue(answer.render(500),answer.verified)
+    assertEquals(index,answer.hits.single().url)
   }
 
   @Test fun officialIndexAndApiBeatAnOldSnippetAndCarryOriginalLinks(){

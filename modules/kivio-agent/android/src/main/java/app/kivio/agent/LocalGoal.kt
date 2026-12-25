@@ -205,6 +205,27 @@ internal object LocalGoal {
   private val appNames=listOf("时钟","文件","计算器","浏览器","相册","微信","音乐","便签","地图","天气",
     "邮件","日历","社交应用","相机","短信","联系人","视频")
   private val appLabel=Regex("""(?:\p{L}|[\p{L}\p{N} ._+-]{2,42})""")
+  // After the intent model chose action, a single quoted launcher may be
+  // enough for a second, small decision. A positive answer must also account
+  // for the entire utterance. Never discard an extra clause or infer a label
+  // from a category. All other goals retain the full planner and its reviews.
+  private val launchReview=LocalQuestion(
+    "用户只要求立即把一个应用打开到前台，选择打开。后台、查内容、执行其他操作、否定和提问都选其他。",
+    listOf("请在后台打开相册" to "其他","打开画板" to "打开",
+      "How do I open the app?" to "其他","Open Sketch" to "打开"),
+    "root ::= \"打开\" | \"其他\"","")
+  private val launchPhrase=Regex("""(?:(?:请)?(?:帮我)?(?:打开|启动)\s*|(?:please +)?(?:open|launch) +)""",
+    RegexOption.IGNORE_CASE)
+  fun reviewedLauncher(goal:String,labels:List<String>,choose:(LocalQuestion)->String):GoalPlan?{
+    val text=goal.trim().removeSuffix("。").removeSuffix(".")
+    if(text.length !in 3..64)return null
+    val label=labels.singleOrNull{it.isNotBlank() && text.endsWith(it,true) && appLabel.matches(it)}
+      ?:return null
+    val lead=text.dropLast(label.length)
+    if(!launchPhrase.matches(lead))return null
+    if(choose(launchReview.copy(input=goal))!="打开")return null
+    return GoalPlan(listOf(GoalStep("open",label,surface="visible")))
+  }
   private fun mentioned(goal:String,label:String):Boolean {
     if(label.length!=1)return goal.contains(label,true)
     // A one-letter launcher name is valid, but an embedded character in a

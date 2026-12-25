@@ -10,6 +10,7 @@ import {
   detent,
   direction,
   dismissDuration,
+  heldSegment,
   moved,
   pluralEn,
   project,
@@ -18,6 +19,21 @@ import {
   shouldDismiss,
   shouldDismissToast,
 } from './motion'
+
+test('held segments select the actual item, even in RTL, and ignore gutters or removed stops',()=>{
+  const boxes=[{x:94,y:4,width:108,height:44},{x:4,y:4,width:90,height:44}]
+  assert.equal(heldSegment(boxes,2,94,26),0)
+  assert.equal(heldSegment(boxes,2,93,26),1)
+  assert.equal(heldSegment(boxes,1,93,26),-1)
+  assert.equal(heldSegment(boxes,2,101,48),-1)
+  assert.equal(heldSegment(boxes,2,3,10),-1)
+  assert.equal(heldSegment(boxes,2,202,31),-1)
+  assert.equal(heldSegment(boxes,2,NaN,31,1),1)
+  assert.equal(heldSegment(boxes,2,94,Infinity,1),1)
+  assert.equal(heldSegment(boxes,2,202,31,1),-1)
+  assert.equal(heldSegment(boxes,2,94,26,1),0)
+  assert.equal(heldSegment([{...boxes[0],y:48},boxes[0]],2,108,90),0)
+})
 
 function device(key: string): Host {
   return {

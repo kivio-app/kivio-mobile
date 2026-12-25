@@ -39,7 +39,12 @@ class HostedSearchReplyTest {
     val article=page.copy(hits=listOf(doc.receipt()))
     for(english in listOf(true,false)){
       val req=JSONObject().put("provider",JSONObject()).put("prompt","Read the report.")
+        .put("instructions","Respond directly.").put("context",JSONObject().put("document","old device data"))
       val result=HostedSearchReply(article,english).resolvePublic(req,{true}){input->
+        val policy=input.getString("instructions")
+        assertTrue(policy.startsWith("Respond directly."))
+        assertTrue((if(english)"selected passages" else "按需选段") in policy)
+        assertFalse("old device data" in input.toString() || "Middle event" in policy)
         val text=input.getJSONObject("context").getString("document")
         assertTrue(text.length<=7000 && text.endsWith(link))
         assertTrue("Opening" in text && "Middle event occurred." in text && "Closing statement." in text)

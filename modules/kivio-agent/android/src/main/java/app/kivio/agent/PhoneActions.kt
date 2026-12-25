@@ -133,7 +133,8 @@ internal object PhoneActions {
   }
 
   fun setupIntent(context:Context, token:String):Intent {
-    check(PhoneHost.get(context).setupFor(token)!=null){"EXPIRED_PHONE_SETUP"}
+    val ticket=checkNotNull(PhoneHost.get(context).setupFor(token)){"EXPIRED_PHONE_SETUP"}.first
+    AssistantTasks.prepareVisible(ticket)
     return Intent().setClassName(context,"app.kivio.agent.BackgroundActivity").putExtra("setupTurn",token)
   }
 

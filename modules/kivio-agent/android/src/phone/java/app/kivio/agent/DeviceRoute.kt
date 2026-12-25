@@ -98,7 +98,7 @@ internal object DeviceRoute {
 
   fun direct(prompt:String, plan:GoalPlan, apps:List<TargetApp>, setup:SetupStep,
              controls:SetupStep=SetupStep.CONTROLS,reader:ScreenSharing?=null,
-             preference:String="auto",english:Boolean=false):JSONObject? {
+             preference:String="auto",english:Boolean=false,primaryApp:String?=null):JSONObject? {
     if(plan.device.isEmpty())return null
     fun t(zh:String,en:String)=if(english)en else zh
     fun open(app:TargetApp)=t("打开 ","Open ")+app.title
@@ -113,7 +113,12 @@ internal object DeviceRoute {
     if(plan.device.any{it.surface=="visible"} && plan.device.any{it.surface=="background"})
       return answer(t("这组步骤要求不同的屏幕，请分开执行。未切换前台应用。","These steps use different displays. Run them separately. No apps were switched."))
     val requested=plan.device.firstOrNull{it.surface=="visible"||it.surface=="background"}?.surface.orEmpty()
-    val entry=entry(requested,preference,setup)
+    // A launch on another display can move an existing task, or be rejected as ACTIVE.
+    // Only offer to continue an ordinary read in place. A named display always wins.
+    val inPlace=preference=="auto" && requested.isEmpty() && controls==SetupStep.READY &&
+      primaryApp!=null && reader!=null && only?.tool=="phone" && only.value=="inspect" &&
+      only.lookup==null && TaskRouter.bind(only.target,apps,prompt)?.packageId==primaryApp
+    val entry=if(inPlace)Entry.OFFER else entry(requested,preference,setup)
     onScreen(plan,prompt,apps,controls,reader,entry,english)?.let{answer->
       if(entry==Entry.OFFER && only?.tool=="calculate"){
         CalculatorGoal.formula(only.value)?.let{calc->

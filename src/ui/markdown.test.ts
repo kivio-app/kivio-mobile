@@ -92,6 +92,25 @@ test('a table between sentences matches the voice panel and survives incremental
   }
 })
 
+test('tables without outer pipes retain their header as a partial rule becomes a separator', () => {
+  const text = '说明\n\n项目 | 结果\n--- | ---:\n速度 | 42'
+  for (const streaming of [true, false]) {
+    const reader = createReader()
+    for (let i = 1; i <= text.length; i++) {
+      const prefix = text.slice(0, i)
+      const blocks = reader(prefix, streaming)
+      assert.deepEqual(blocks, createReader()(prefix, streaming))
+      if (streaming && prefix.includes('\n---')) assert.equal(blocks.at(-1)?.kind, 'table')
+    }
+    assert.deepEqual(reader(text, false).map(b => b.kind), ['text', 'table'])
+  }
+  const reader = createReader()
+  const rule = 'a|b\n---'
+  reader(rule, true)
+  assert.deepEqual(reader(rule, false).map(b => b.kind), ['text', 'hr'])
+  assert.deepEqual(reader(rule + '\n正文', true).map(b => b.kind), ['text', 'hr', 'text'])
+})
+
 test('tables handle escaped pipes and fall back cleanly for malformed rows; links accept safe HTTP/HTTPS with parens', () => {
   assert.deepEqual(tableRows('| a | b |\n| --- | :---: |\n| 10 | 20 |'), [
     ['a', 'b'],

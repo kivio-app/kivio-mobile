@@ -1,5 +1,5 @@
 import { corners } from './corners'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ActivityIndicator, AppState, Platform, View, Text, StyleSheet } from 'react-native'
 import { ArrowUpLeft, ChevronRight, History, RefreshCw, Sparkles, X } from 'lucide-react-native'
 import { MotionPress } from './pressMotion'
@@ -8,10 +8,12 @@ import { bindBrief, clearBriefs, loadStarters, type Binding } from './briefServi
 import { type Brief, type ProjectSeed } from './projectBrief'
 import { starterList, type StarterSeed } from './starterPrompts'
 import { useAppActive } from './motionClock'
+import { currentStarterCopy } from './starterMotion'
 
 type Show = {
   source: string
   revision?: string
+  request?: string
   input: string
   binding: Binding
   copy?: Brief
@@ -34,28 +36,33 @@ function useForeground(enabled: boolean) {
   return active && focused && AppState.currentState === 'active'
 }
 
-export function useStarterPrompts(seed?: StarterSeed) {
+export function useStarterPrompts(seed?: StarterSeed, paused = false) {
   const { preferencesReady } = useKit()
   const active = useForeground(!!seed && preferencesReady)
-  const [result, show] = useState<{ key: string; prompts: string[] }>()
+  const [result, show] = useState<{ key: string; input: string; prompts: string[] }>()
   const key = active ? seed?.request?.key : undefined
   const input = active ? seed?.request?.input : undefined
+  const resolved = currentStarterCopy(result, key, input)
+  // A drawer or IME may cover the card without invalidating its scope.
+  // Keep finished copy, but cancel pending timers before another frame.
   useEffect(() => {
-    show(undefined)
-    if (!key || !input) return
+    if (!resolved) show(undefined)
+  }, [key, input, resolved])
+  useLayoutEffect(() => {
+    if (paused || resolved || !key || !input) return
     let live = true
     const timer = setTimeout(() => {
       void loadStarters(key, input, () => live).then((prompts) => {
-        if (live && prompts && AppState.currentState === 'active') show({ key, prompts })
+        if (live && prompts && AppState.currentState === 'active') show({ key, input, prompts })
       }).catch(() => {})
     }, 650)
     return () => {
       live = false
       clearTimeout(timer)
     }
-  }, [key, input])
+  }, [key, input, paused, resolved])
   if (!active || !seed) return
-  return starterList(seed, key && result?.key === key ? result.prompts : undefined)
+  return starterList(seed, resolved)
 }
 
 export function StarterList({ prompts, fill, compact }: {
@@ -96,7 +103,7 @@ export function StarterList({ prompts, fill, compact }: {
 
 // A loading list, hidden tab or keyboard transition never starts a request.
 // Explicit consent is scoped to one project, on one host, for one model.
-function useBrief(seed: ProjectSeed | undefined, cachedOnly: boolean, foreground: boolean) {
+function useBrief(seed: ProjectSeed | undefined, cachedOnly: boolean, foreground: boolean, paused = false) {
   const { settings, change, preferencesReady, feedback, notice, t } = useKit()
   const [state, show] = useState<Show>()
   const [trigger, refresh] = useState(0)
@@ -108,12 +115,16 @@ function useBrief(seed: ProjectSeed | undefined, cachedOnly: boolean, foreground
   const grants = settings.briefGrants
   // A tap on a phone project applies to that visible card only. Do not
   // reuse it as a manual refresh after switching projects or locking.
-  useEffect(() => () => {
-    if (revision !== undefined) force.current = ''
-  }, [revision, request, source, foreground])
-  useEffect(() => {
+  useLayoutEffect(() => () => {
+    force.current = ''
+  }, [revision, request, source, foreground, paused])
+  useLayoutEffect(() => {
     if (!preferencesReady || !foreground || !source || !input || (cachedOnly && !grants?.length)) {
       show(undefined)
+      return
+    }
+    if (paused) {
+      show(old => old?.source === source && old.input === input && old.revision === revision && old.request === request ? old : undefined)
       return
     }
     let live = true
@@ -125,7 +136,7 @@ function useBrief(seed: ProjectSeed | undefined, cachedOnly: boolean, foreground
         show(undefined)
         return
       }
-      const base = { binding, input, source, revision }
+      const base = { binding, input, source, revision, request }
       if (!grants?.includes(binding.scope)) {
         show(!cachedOnly ? { ...base, phase: 'offer' } : undefined)
         return
@@ -169,19 +180,20 @@ function useBrief(seed: ProjectSeed | undefined, cachedOnly: boolean, foreground
       live = false
       clearTimeout(timer)
     }
-  }, [grants, preferencesReady, foreground, source, input, revision, request, cachedOnly, trigger])
-  if (!state || state.source !== source || state.input !== input || state.revision !== revision || !foreground || !preferencesReady) return
+  }, [grants, preferencesReady, foreground, source, input, revision, request, cachedOnly, trigger, paused])
+  if (!state || state.source !== source || state.input !== input || state.revision !== revision || state.request !== request || !foreground || !preferencesReady) return
   const { scope } = state.binding
   const allowed = !!grants?.includes(scope)
   if (!allowed && state.phase !== 'offer') return
   const activate = () => {
-    if (cachedOnly || state.phase === 'working' || AppState.currentState !== 'active') return
+    if (paused || cachedOnly || state.phase === 'working' || AppState.currentState !== 'active') return
     feedback('select')
     force.current = scope
     if (!allowed) change({ briefGrants: [scope, ...(grants || [])].slice(0, 32) })
     refresh((n) => n + 1)
   }
   const disable = () => {
+    if (paused || AppState.currentState !== 'active') return
     feedback('select')
     force.current = ''
     change({ briefGrants: grants?.filter((k) => k !== scope) })
@@ -300,10 +312,11 @@ export function useProjectCard(
   compact = false,
   children?: ReactNode,
   resume?: (id: string) => void,
+  paused = false,
 ) {
-  const foreground = useForeground(!!seed)
-  const current = useBrief(seed, false, foreground)
-  const { t, c, feedback, reduceMotion } = useKit()
+  const { t, c, feedback, reduceMotion, preferencesReady } = useKit()
+  const foreground = useForeground(!!seed && preferencesReady)
+  const current = useBrief(seed, false, foreground, paused)
   // Existing chats can fill empty space while waiting or when fewer than
   // three questions are useful. Keep them separate from editable prompts.
   const phone = foreground ? seed?.phone : undefined

@@ -1,5 +1,7 @@
 //! The answering model may finish the turn immediately or request native
-//! work. Neither proposal executes a command, owns a display or reads data.
+//! work. No proposal executes a command, reads data or submits a paid request.
+mod image;
+
 use super::{
     AgentRunHandle, AgentSessionConfig, ModelCall, PolicyFuture, RunSnapshot, RuntimeMessage,
     SessionPolicy,
@@ -30,7 +32,11 @@ pub(super) struct Dialogue {
     system: String,
     // Only an isolated first turn may propose arguments. On a restored chat,
     // the model may request work, but cannot use old text as tool arguments.
-    pub(super) context: Option<String>,
+    context: Option<String>,
+    // Recomputed by Android for each turn. Never derive this capability from
+    // user text, the context string, previous messages or the selected model.
+    #[serde(default, rename = "imageStudio")]
+    image_studio: bool,
     // Set exclusively by the SDK's capability classifier. This flag must
     // never come from a prompt, a saved snapshot or the caller's JSON.
     #[serde(skip)]
@@ -38,6 +44,13 @@ pub(super) struct Dialogue {
 }
 
 impl Dialogue {
+    pub(super) fn tools(&self) -> ProposalTools {
+        ProposalTools {
+            isolated: self.context.is_some(),
+            image_studio: self.image_studio,
+        }
+    }
+
     pub(super) fn valid(&self, input: &super::Input) -> bool {
         !input.text_only
             && !input.chat_only
@@ -106,22 +119,31 @@ impl SessionPolicy for Dialogue {
 
 const TASK: &str = "propose_tasks";
 const CONTINUE: &str = "request_current_task";
+const IMAGE: &str = "generate_image";
+
+#[derive(Clone, Copy)]
+pub(super) struct ProposalTools {
+    isolated: bool,
+    image_studio: bool,
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct Proposal {
     steps: Vec<Step>,
     #[serde(flatten)]
-    _options: BTreeMap<String, Value>,
+    options: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct Step {
     tool: String,
     #[serde(flatten)]
-    _args: BTreeMap<String, Value>,
+    args: BTreeMap<String, Value>,
 }
 
-struct Propose;
+struct Propose {
+    image_studio: bool,
+}
 impl StaticTool for Propose {
     type Args = Proposal;
     type Output = String;
@@ -136,6 +158,42 @@ impl StaticTool for Propose {
                 || proposal.steps.iter().any(|s| s.tool.trim().is_empty())
             {
                 return Err("Invalid proposal");
+            }
+            if let Some(step) = proposal
+                .steps
+                .iter()
+                .find(|s| s.tool.trim().eq_ignore_ascii_case(IMAGE))
+            {
+                // Older providers may still use the general step format.
+                // It cannot widen the image tool's scope or combine effects.
+                if !self.image_studio
+                    || proposal.steps.len() != 1
+                    || proposal
+                        .options
+                        .iter()
+                        .any(|(key, value)| match key.as_str() {
+                            "skill" | "format" | "continues" => false,
+                            "deliverable" => value != "image",
+                            _ => true,
+                        })
+                {
+                    return Err("Invalid image proposal");
+                }
+                let mut args = step.args.clone();
+                if args.remove("deliverable").is_some_and(|v| v != "image") {
+                    return Err("Invalid image delivery");
+                }
+                for (key, alias) in [("objective", "prompt"), ("value", "size"), ("count", "n")] {
+                    if let Some(value) = args.remove(alias) {
+                        if args.get(key).is_some_and(|other| other != &value) {
+                            return Err("Conflicting image arguments");
+                        }
+                        args.insert(key.to_owned(), value);
+                    }
+                }
+                let request: image::Request =
+                    serde_json::from_value(json!(args)).map_err(|_| "Invalid image arguments")?;
+                request.validate()?;
             }
             Ok(ToolOutput::text(
                 "Pending native validation. No operation performed.",
@@ -158,48 +216,87 @@ impl StaticTool for Ask {
     }
 }
 
-pub(super) fn register(
-    config: &mut AgentSessionConfig,
-    isolated: bool,
-) -> Result<(), &'static str> {
-    use super::tools::{definition, Allow};
-    if isolated {
-        config.tools.register_static(
-            definition(TASK, "Propose all steps of this request together for validation. Do not report execution."),
-            Propose, Arc::new(Allow(TASK)))
-    } else {
-        config.tools.register_static(
-            definition(CONTINUE, "Request tools for this user turn only. No arguments or effects."),
-            Ask, Arc::new(Allow(CONTINUE)))
-    }.map_err(|_| "无法初始化任务提议")
-}
+impl ProposalTools {
+    pub(super) fn register(self, config: &mut AgentSessionConfig) -> Result<(), &'static str> {
+        use super::tools::{definition, Allow};
+        let general = if self.isolated {
+            let description = "Propose all steps of this request together for validation. Do not report execution.";
+            config.tools.register_static(
+                definition(TASK, description),
+                Propose {
+                    image_studio: self.image_studio,
+                },
+                Arc::new(Allow(TASK)),
+            )
+        } else {
+            let description = "Request tools for this user turn only. No arguments or effects.";
+            config.tools.register_static(
+                definition(CONTINUE, description),
+                Ask,
+                Arc::new(Allow(CONTINUE)),
+            )
+        };
+        general.map_err(|_| "无法初始化任务提议")?;
+        if self.image_studio {
+            let auth = Arc::new(Allow(IMAGE));
+            let image = if self.isolated {
+                let description =
+                    "Propose creating or editing images with the configured image model. \
+                    Call alone when the user requests actual images. Kivio will ask for approval \
+                    before any charges. Do not claim generation.";
+                config
+                    .tools
+                    .register_static(definition(IMAGE, description), image::Propose, auth)
+            } else {
+                let description = "Request image creation or editing for this turn. Call alone with {}. \
+                    Kivio will resolve the current request and ask for approval before any charges. \
+                    Do not claim generation.";
+                config
+                    .tools
+                    .register_static(definition(IMAGE, description), Ask, auth)
+            };
+            image.map_err(|_| "无法初始化图片提议")?;
+        }
+        Ok(())
+    }
 
-// Only a single, completely emitted, validated SDK tool call can produce a
-// proposal. Assistant prose, including quoted JSON, remains ordinary text.
-pub(super) fn handoff(result: &AgentRunResult, isolated: bool) -> Option<Value> {
-    if result.status == AgentRunStatus::Completed {
-        match result.tool_records.as_slice() {
+    // Only a single, completely emitted, validated SDK tool call can produce a
+    // proposal. Assistant prose, including quoted JSON, remains ordinary text.
+    pub(super) fn handoff(self, result: &AgentRunResult) -> Option<Value> {
+        let fallback = || Some(json!({"needsPlan":true,"requestedTools":false}));
+        if result.status != AgentRunStatus::Completed {
+            return fallback();
+        }
+        let task = match result.tool_records.as_slice() {
             [] if !result.content.trim().is_empty() => return None,
             [task]
-                if isolated
-                    && task.name == TASK
-                    && task.arguments.len() <= 24576
-                    && task.status == AgentToolStatus::Success
-                    && task.error.is_none() =>
+                if task.status == AgentToolStatus::Success
+                    && task.error.is_none()
+                    && task.arguments.len() <= 24576 =>
             {
+                task
+            }
+            _ => return fallback(),
+        };
+        if self.isolated {
+            if task.name == TASK {
                 return Some(json!({"proposal":task.arguments}));
             }
-            [task]
-                if !isolated
-                    && task.name == CONTINUE
-                    && task.status == AgentToolStatus::Success
-                    && task.error.is_none()
-                    && serde_json::from_str::<super::tools::Empty>(&task.arguments).is_ok() =>
-            {
+            if self.image_studio && task.name == IMAGE {
+                // Only the typed local executor can supply this value.
+                if let Some(Value::Object(mut step)) = task.structured_content.clone() {
+                    step.insert("tool".into(), json!(IMAGE));
+                    return Some(json!({"proposal": Value::Object(step).to_string()}));
+                }
+            }
+        } else if serde_json::from_str::<super::tools::Empty>(&task.arguments).is_ok() {
+            if task.name == CONTINUE {
                 return Some(json!({"needsPlan":true,"requestedTools":true}));
             }
-            _ => (),
+            if self.image_studio && task.name == IMAGE {
+                return Some(json!({"needsPlan":true,"requestedTools":true,"requestedImage":true}));
+            }
         }
+        fallback()
     }
-    Some(json!({"needsPlan":true,"requestedTools":false}))
 }

@@ -27,8 +27,71 @@ internal data class OverlayReply(
   }
   fun copyText(state:DisplayState)=MobilePresentation.Result(raw,visual,after).plain(state.marked,state.servings)
 
-  data class Link(val start: Int, val end: Int, val url: String)
+  data class Link(val start: Int, val end: Int, val url: String, val footnote:Boolean=false)
   data class Content(val text: String, val links: List<Link>)
+
+  // Follow the native citation order for the entire answer, including tables
+  // and text after a card. A printed "[1]" in model text is never a link.
+  fun footnotes()=sources.mapNotNull{(url,label)->
+    val number=numbered.matchEntire(label)?.groupValues?.get(1)?.toIntOrNull()?:return@mapNotNull null
+    number to Source(url,label)
+  }.sortedBy{it.first}.map{it.second}
+
+  fun directSource(url:String)=sources[url]?.let(numbered::matches)==true
+
+  // Replace an entire recognized list. Between sections, keep a single
+  // group of superscripts next to the claims. The footer owns the full list.
+  fun visibleProse(value:String):String {
+    if(sources.isEmpty() || '\n' !in value)return value
+    val rows=value.lines()
+    val result=mutableListOf<String>()
+    var i=0
+    var block=""
+    var changed=false
+    while(i<rows.size){
+      val line=rows[i++]
+      val fence=blockMarker.find(line)?.groupValues?.get(1)
+      if(fence!=null || block.isNotEmpty()){
+        if(block.isEmpty())block=fence.orEmpty()
+        else if(fence!=null && fence.first()==block.first() && fence.length>=block.length && line.trim()==fence)block=""
+        result.add(line)
+        continue
+      }
+      if(result.isEmpty() || !sourceHeading.matches(line.trim())){
+        result.add(line)
+        continue
+      }
+      val known=linkedSetOf<String>()
+      var end=i
+      var next=i
+      while(next<rows.size){
+        val row=rows[next].trim()
+        if(row.isBlank()){next++;continue}
+        val item=url.matchEntire(row.replaceFirst(itemPrefix,""))?:break
+        if(item.value.startsWith('!') || item.value.startsWith('\u0060'))break
+        val address=item.groupValues[2].ifBlank{item.value.removeSurrounding("<",">")}
+        if(!directSource(address))break
+        known.add(address)
+        end=++next
+      }
+      val following=rows.getOrNull(next)?.trim()
+      if(known.isEmpty() || following!=null && (itemPrefix.containsMatchIn(following) ||
+          next==end && !following.startsWith('#') && !(following.startsWith("**") && following.endsWith("**")))){
+        result.add(line)
+        continue
+      }
+      while(result.lastOrNull()?.isBlank()==true)result.removeAt(result.lastIndex)
+      if(result.isEmpty())return value
+      if(following!=null){
+        val group=known.joinToString(""){"<$it>"}
+        if('|' in result.last() || blockMarker.containsMatchIn(result.last()))result.add(group)
+        else result[result.lastIndex]+=group
+      }
+      changed=true
+      i=if(following==null)rows.size else end
+    }
+    return if(changed)result.joinToString("\n") else value
+  }
 
   fun compact(limit: Int = 8000): Content {
     val text = raw.take(limit + 1)
@@ -38,22 +101,28 @@ internal data class OverlayReply(
     fun append(s: String) { content.append(s.replace("**", "")) }
     for (match in url.findAll(text)) {
       if (match.range.last >= limit) break
+      if(match.value.startsWith('`') || match.value.startsWith('!') ||
+         text.getOrNull(match.range.first-1)=='\\')continue
       append(text.substring(cursor, match.range.first))
       val label = match.groupValues[1]
       val token = match.groupValues[2].ifEmpty { match.value }
-      val address = if (label.isNotEmpty()) token else token.trimEnd('.', ',', ';', ':', '!', ')', ']')
+      val address = if (label.isNotEmpty()) token else if(token.startsWith('<'))token.drop(1).dropLast(1)
+        else token.trimEnd('.', ',', ';', ':', '!', ')', ']')
       val trusted = sources[address]
       if (trusted == null) {
         if (label.isNotEmpty()) append(label + "\n")
         content.append(token)
       } else {
-        if (label.isNotEmpty() && label != address && !label.startsWith("https://") && label != trusted) {
+        val footnote=directSource(address)
+        if (label.isNotEmpty() && label != address && !label.startsWith("https://") && label != trusted &&
+            !(footnote && referenceLabel.matches(label))) {
           append(label + " ")
         }
+        if(footnote && links.lastOrNull()?.end==content.length)content.append('\u2009')
         val start = content.length
-        content.append(trusted).append(" ↗")
-        links.add(Link(start, content.length, address))
-        content.append(token.substring(address.length))
+        if(footnote)content.append(trusted.substringBefore(' ')) else content.append(trusted).append(" ↗")
+        links.add(Link(start, content.length, address,footnote))
+        if(!token.startsWith('<'))content.append(token.substring(address.length))
       }
       cursor = match.range.last + 1
     }
@@ -196,12 +265,24 @@ internal data class OverlayReply(
         turn.optInt("servings",0).takeIf{card?.type=="recipe" && it in 1..99}?:card?.count?:0,
         runCatching{TableMetrics.validated(view,turn.optJSONObject("metrics"))}.getOrDefault(emptyMap()))
       val rows=entries(turn,english=english)
-      return OverlayReply(view.body,sources,card,view.suffix,state,
+      // Batch history has no live shortcut cache. Restore this record's
+      // validated evidence only, including the authoritative empty list.
+      val links=when{
+        turn.has("error") || turn.optBoolean("privateResult")->emptyMap()
+        turn.has("citations")->SourceCitations.shortcuts(turn)
+        else->sources
+      }
+      return OverlayReply(view.body,links,card,view.suffix,state,
         record.takeIf{it.isNotBlank()}?.let{Owner(chat,it)}, rows,
         turn.optJSONObject("skill")?.optString("name").orEmpty(),
         if(turn.has("completed"))turn.optBoolean("completed") else null,speed=ReplyMeter.label(turn),
         checklist=checklist(turn),messageOutcome=messageOutcome(turn,rows))
     }
-    private val url = Regex("""\[([^\]\n]{1,180})\]\((https://[^\s)]{1,500})\)|https://[^\s<>"|。；，、！：）】」』]+""")
+    private val numbered=Regex("""\[([1-9][0-9]?)\] [a-zA-Z0-9.-]+""")
+    private val referenceLabel=Regex("""\^?\d{1,3}""")
+    private val itemPrefix=Regex("""^(?:[-*+]|\d+[.)、]|\[\d{1,3}\])\s+""")
+    private val blockMarker=Regex("""^ {0,3}(\x60{3,}|~{3,})""")
+    private val sourceHeading=Regex("""(?:#{1,6}\s*)?(?:\*\*)?(?:sources?|references?|参考来源|参考资料|来源|资料来源|来源链接|参考链接|出处)[:：]?(?:\*\*)?[:：]?""",RegexOption.IGNORE_CASE)
+    private val url = Regex("""`+[^`\n]*`+|!?\[([^\]\n]{1,180})\]\((https://[^\s)]{1,500})\)|<https://[^\s<>]+>|https://[^\s<>"`|。；，、！：）】」』]+""")
   }
 }
