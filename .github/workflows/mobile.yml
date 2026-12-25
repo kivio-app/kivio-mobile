@@ -59,7 +59,7 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          targets: x86_64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: modules/kivio-agent/rust -> modules/kivio-agent/rust/target/apple
@@ -82,6 +82,7 @@ jobs:
       - name: Build simulator app and check embedded widget and JS
         env:
           KIVIO_IOS_AGENT: 'required'
+          KIVIO_IOS_SIMULATOR_ONLY: '1'
         run: bash scripts/ios.sh simulator-build
       - name: Launch and verify iPhone
         timeout-minutes: 30

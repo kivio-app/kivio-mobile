@@ -6,9 +6,18 @@ mode=${KIVIO_IOS_AGENT:-auto}
 case "$mode" in auto|required|off) ;; *) echo 'KIVIO_IOS_AGENT must be auto, required or off' >&2; exit 2 ;; esac
 if [[ $mode == off ]]; then exit 0; fi
 device_only=${KIVIO_IOS_DEVICE_ONLY:-0}
+simulator_only=${KIVIO_IOS_SIMULATOR_ONLY:-0}
 if [[ $device_only == 1 ]]; then
   targets=(aarch64-apple-ios)
   need_msg="Kivio iOS agent needs Rust target. Run rustup target add aarch64-apple-ios"
+elif [[ $simulator_only == 1 ]]; then
+  if [[ $(uname -m) == arm64 ]]; then
+    sim_target=aarch64-apple-ios-sim
+  else
+    sim_target=x86_64-apple-ios
+  fi
+  targets=("$sim_target")
+  need_msg="Kivio iOS agent needs Rust simulator target. Run rustup target add $sim_target"
 else
   targets=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
   need_msg="Kivio iOS agent needs Rust targets. Run rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios"
@@ -24,7 +33,9 @@ installed=$(rustup target list --installed)
 for target in "${targets[@]}"; do
   grep -qx "$target" <<<"$installed" || missing
 done
-xcrun --sdk iphoneos --show-sdk-path >/dev/null
+if [[ $simulator_only != 1 ]]; then
+  xcrun --sdk iphoneos --show-sdk-path >/dev/null
+fi
 if [[ $device_only != 1 ]]; then
   xcrun --sdk iphonesimulator --show-sdk-path >/dev/null
 fi
@@ -55,6 +66,10 @@ done
 if [[ $device_only == 1 ]]; then
   xcodebuild -create-xcframework \
     -library "$(library aarch64-apple-ios)" -headers "$headers" \
+    -output "$stage/KivioPhoneAgent.xcframework"
+elif [[ $simulator_only == 1 ]]; then
+  xcodebuild -create-xcframework \
+    -library "$(library "$sim_target")" -headers "$headers" \
     -output "$stage/KivioPhoneAgent.xcframework"
 else
   xcrun lipo -create "$(library aarch64-apple-ios-sim)" "$(library x86_64-apple-ios)" -output "$stage/libkivio_phone.a"

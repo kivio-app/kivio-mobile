@@ -50,9 +50,9 @@ name="artifacts/Kivio-$(node -p 'require("./app.config").version')-$KIVIO_BUILD.
 pkg=$(node -p 'require("./app.config").android.package')
 if [ -n "${KIVIO_TEST_CERT:-}" ]; then
   name="artifacts/lab-only-$KIVIO_BUILD.apk"
-  aapt dump badging "$src" | grep -Fq "package: name='app.kivio.mobile.lab.integration'" || exit 1
+  aapt dump badging "$src" | grep -F "package: name='app.kivio.mobile.lab.integration'" >/dev/null || exit 1
 else
-  aapt dump badging "$src" | grep -Fq "package: name='$pkg'"
+  aapt dump badging "$src" | grep -F "package: name='$pkg'" >/dev/null
   if unzip -Z1 "$src" | grep 'kivio_lab\|kivio_network'; then exit 1; fi
   if aapt dump xmltree "$src" AndroidManifest.xml | grep -E 'android:(networkSecurityConfig|debuggable).*0x[1-9a-f]'; then exit 1; fi
 fi

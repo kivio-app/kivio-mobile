@@ -64,7 +64,12 @@ if [ "$mode" = unsigned-ipa ]; then
   ls -lh "$ipa"
   exit
 fi
-xcodebuild -quiet "${base[@]}" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+if [[ ${KIVIO_IOS_SIMULATOR_ONLY:-0} == 1 ]]; then
+  xcodebuild -quiet "${base[@]}" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build
+else
+  xcodebuild -quiet "${base[@]}" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+fi
 app="$PWD/artifacts/DerivedData/Build/Products/Release-iphonesimulator/Kivio.app"
 test -d "$app/PlugIns/KivioWidgets.appex"
 test -s "$app/main.jsbundle"
