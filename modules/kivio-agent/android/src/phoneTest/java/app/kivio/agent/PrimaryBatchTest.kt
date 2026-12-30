@@ -37,9 +37,9 @@ class PrimaryBatchTest {
   @Test fun twoExplicitKeysCanUseOneReadAndOneReviewWithStableHandles(){
     val result=run{menu->
       assertEquals(listOf(listOf(first.url,second.url)),batches)
-      assertTrue(menu.getBoolean("selectionOnly"))
-      assertEquals(0,menu.getInt("remaining"))
-      assertFalse(ModelResearch.ruleFor(menu).contains(WebTools.SEARCH))
+      assertFalse(menu.optBoolean("selectionOnly"))
+      assertEquals(AgentContext.MAX_REPLANS-1,menu.getInt("remaining"))
+      assertTrue(ModelResearch.ruleFor(menu).contains(WebTools.SEARCH))
       val items=menu.getJSONArray("objectives")
       assertEquals(3,items.getJSONObject(0).getInt("source_id"))
       assertEquals("2023-02-16",items.getJSONObject(0).getJSONObject("checked").getString("release date"))
@@ -134,8 +134,12 @@ class PrimaryBatchTest {
 
   @Test fun malformedOutputCanRecoverOnlyByExplicitlySelectingAlreadyReadSources(){
     val result=run{p->
-      assertTrue(p.getBoolean("selectionOnly"))
-      if(p.has("candidate"))"not a tool" else """{"use":[3,1]}"""
+      assertFalse(p.optBoolean("selectionOnly"))
+      if(!p.has("feedback"))"not a tool" else {
+        assertTrue(p.has("candidate"))
+        assertEquals("rejected",p.getJSONArray("attempts").getJSONObject(2).getString("tool"))
+        """{"use":[3,1]}"""
+      }
     }
     assertTrue(GoalEvidence(goal).apply{add(result)}.coverage().complete)
     assertEquals(1,batches.size)
@@ -143,24 +147,20 @@ class PrimaryBatchTest {
   }
 
   @Test fun anotherMalformedReplyCannotAuthorizeTheProposal(){
-    val page=run{p->assertTrue(p.getBoolean("selectionOnly"));"not a tool"}
+    val page=run{p->assertFalse(p.optBoolean("selectionOnly"));"not a tool"}
     assertFalse(page.verified)
     assertEquals(1,batches.size)
     assertEquals(2,packets.size)
   }
 
-  @Test fun aRealDeclineGivesBackTheToolsInsteadOfApprovingOrCorrectingIt(){
-    assertThrows(CancellationException::class.java){
-      run{p->
-        if(packets.size==1)assertTrue(p.has("candidate"))
-        else{
-          assertFalse(p.optBoolean("selectionOnly"))
-          live=false
-        }
-        "{}"
-      }
+  @Test fun aDeclineEndsTheSessionWithoutEndorsingTheSuggestion(){
+    val result=run{p->
+      assertTrue(p.has("candidate") && p.getBoolean("canQuery"))
+      "{}"
     }
-    assertEquals(2,packets.size)
+    assertFalse(result.verified || result.selectedByModel)
+    assertTrue(result.reviewClosed)
+    assertEquals(1,packets.size)
     assertEquals(1,batches.size)
   }
 

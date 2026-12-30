@@ -386,17 +386,29 @@ internal object MemoryShelf {
       items.put(id,next)
       also.forEach{items.remove(it)}
     }
-    fun containsBody(text:String)=entries().any{norm(it.body)==norm(text)}
-    fun overlapsTitle(title:String)=entries().any{norm(it.title)==norm(title)}
-    fun apply(edit:Edit,now:Long):Boolean{
+    fun apply(edit:Edit,now:Long)=update(edit,now)==MemoryReceipt.SAVED
+
+    // Resolve the target before deduplication. A matching body elsewhere
+    // cannot acknowledge a correction or bring back a deleted entry.
+    fun update(edit:Edit,now:Long):MemoryReceipt{
       val rows=entries()
-      if(rows.any{norm(it.body)==norm(edit.body)})return false
-      val same=rows.singleOrNull{norm(it.title)==norm(edit.title)}
-      val prev=if(edit.replaces==null)null else rows.singleOrNull{it.id==edit.replaces}?:return false
-      if(same!=null && same!=prev || prev==null && rows.size>=64)return false
-      if(prev!=null && same==null && sharedSubject(prev,edit.body,edit.topic,rows)!=edit.title)return false
+      val prev=edit.replaces?.let{id->rows.singleOrNull{it.id==id}?:return MemoryReceipt.REJECTED}
+      val title=norm(edit.title)
+      val same=rows.singleOrNull{norm(it.title)==title}
+      if(prev!=null && same!=null && prev!=same)return MemoryReceipt.REJECTED
+      if(prev!=null && same==null && sharedSubject(prev,edit.body,edit.topic,rows)!=edit.title)
+        return MemoryReceipt.REJECTED
+      val body=norm(edit.body)
+      val duplicate=rows.firstOrNull{norm(it.body)==body}
+      if(duplicate!=null){
+        val target=prev?:same
+        if(target==null || target==duplicate)return MemoryReceipt.PRESENT
+        return if(same!=null)MemoryReceipt.CONFLICT else MemoryReceipt.REJECTED
+      }
+      if(same!=null && prev==null)return MemoryReceipt.CONFLICT
+      if(prev==null && rows.size>=64)return MemoryReceipt.REJECTED
       approved(if(prev!=null && edit.topic.isEmpty())edit.copy(topic=prev.topic)else edit,emptyList(),now)
-      return true
+      return MemoryReceipt.SAVED
     }
   }
 }
@@ -469,7 +481,9 @@ remember:[[回答偏好项,值,逐字依据,2]]，仅限明确的长期偏好。
          step.value !in listOf("","read_memory","update_memory_and_reply") || !current())return emptyList()
       if(plan.recall!=null && plan.recall.length()>0){
         val indexed=directory.map{if(it.id in excluded)it.copy(body="") else it}
-        return MemoryShelf.read(indexed,plan.recall).filter{it.isNotBlank()}
+        return AgentTiming.lookup(CallTiming.Kind.READ_MEMORY){
+          MemoryShelf.read(indexed,plan.recall).filter{it.isNotBlank()}
+        }
       }
       if(step.value=="update_memory_and_reply" || plan.note!=null || plan.remember!=null)return emptyList()
       return matchingExcerpts(prompt,step,directory,excluded)
@@ -544,12 +558,11 @@ internal enum class MemoryReceipt(private val zh:String,private val en:String){
       var changed=applied
       var rejected=hints.size-applied
       var conflict=false
-      for(edit in notes){
-        if(next.archive.apply(edit,now))changed++
-        else if(!next.archive.containsBody(edit.body)){
-          rejected++
-          if(edit.replaces==null && next.archive.overlapsTitle(edit.title))conflict=true
-        }
+      for(edit in notes)when(next.archive.update(edit,now)){
+        SAVED->changed++
+        PRESENT->Unit
+        CONFLICT->{rejected++;conflict=true}
+        else->rejected++
       }
       if(changed==0 && conflict)return CONFLICT
       if(changed==0)return if(rejected==0)PRESENT else REJECTED

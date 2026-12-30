@@ -72,6 +72,29 @@ class LocalGoalTest {
     assertTrue(runCatching{LocalGoal.decode("打开计算器",q,apps){"查阅"}}.isFailure)
   }
 
+  @Test fun onlyConfirmedAppReadsReachTheReadOnlyBranchAfterEncoding(){
+    val goal="阅读器里找资料"
+    fun planned(vararg answers:String):GoalStep{
+      val choices=answers.iterator()
+      val plan=LocalPlanner.plan(goal,false,{listOf("阅读器")},{_,_->}){choices.next()}
+      assertFalse(choices.hasNext())
+      return GoalPlan.decode(plan.encode()).steps.single()
+    }
+    val read=GoalStep("phone","阅读器","inspect",goal,surface="background")
+    for(step in listOf(planned("操作","查看阅读器","查阅"),
+        planned("操作","打开阅读器","查阅","应用"),
+        planned("操作","查询手机状态","应用","查阅"))){
+      assertEquals(read,AppReading.branch(listOf(step)))
+    }
+    for(step in listOf(planned("操作","查看阅读器","不执行"),
+        planned("操作","打开阅读器","查阅","本机"),
+        planned("操作","打开阅读器","前台"),
+        planned("操作","操作阅读器"),planned("操作","在后台操作阅读器"))){
+      assertNull(AppReading.branch(listOf(step)))
+      assertEquals("",step.value)
+    }
+  }
+
   @Test fun ambiguousReadingsRequireIndependentAppAndActionChoices(){
     val q="请查一下 Clips 频道今天的内容"
     val labels=LocalGoal.vocabulary(q,listOf("Clips","Movie"))

@@ -119,6 +119,16 @@ internal object DeviceRoute {
       primaryApp!=null && reader!=null && only?.tool=="phone" && only.value=="inspect" &&
       only.lookup==null && TaskRouter.bind(only.target,apps,prompt)?.packageId==primaryApp
     val entry=if(inPlace)Entry.OFFER else entry(requested,preference,setup)
+    when(requested){
+      "background"->AgentTiming.ROUTE_ISOLATED
+      "visible"->AgentTiming.ROUTE_PRIMARY
+      else->AgentTiming.ROUTE_DEFAULT
+    }.mark()
+    when(entry){
+      Entry.OFFER->AgentTiming.ROUTE_OFFER
+      Entry.VISIBLE->AgentTiming.ROUTE_VISIBLE
+      Entry.BACKGROUND->AgentTiming.ROUTE_BACKGROUND
+    }.mark()
     onScreen(plan,prompt,apps,controls,reader,entry,english)?.let{answer->
       if(entry==Entry.OFFER && only?.tool=="calculate"){
         CalculatorGoal.formula(only.value)?.let{calc->

@@ -22,7 +22,7 @@ class DialogueLearningTest {
     assertEquals(q,rows.getJSONObject(2).getString("prompt"))
     assertEquals(a,rows.getJSONObject(2).getString("text"))
     assertEquals("甲乙丙",rows.getJSONObject(1).getString("text"))
-    assertTrue("…" in rows.getJSONObject(0).getString("text"))
+    assertEquals("资料".repeat(8000),rows.getJSONObject(0).getString("text"))
     assertTrue(MemoryShelf.bytes(rows.toString())<=RecentDialogue.MAX_BYTES)
   }
 
@@ -72,6 +72,7 @@ class DialogueLearningTest {
 
   @Test fun editCannotBypassClarificationPrivateReceiptIncompleteContextOrExecution(){
     val request=input("改成三点")
+    request.getJSONObject("provider").put("contextWindowTokens",8192)
     for(row in listOf(pair("a","选哪一项？"),pair("b","结论").put("privateResult",true),
       pair("上次","材料".repeat(8000)),pair("搜索","结果").put("procedure",JSONArray().put("search")))){
       val prior=RecentDialogue.project(request,JSONArray().put(row),false)
@@ -91,7 +92,7 @@ class DialogueLearningTest {
       val turn=input(request)
       val recent=RecentDialogue.project(turn,JSONArray().put(pair("说明方法",answer)),false)!!
       assertTrue(recent.replyWindow>0)
-      assertTrue(request,DialogueTurn.preferOwner(request,recent,true))
+      assertTrue(request,DialogueTurn.ownsInput(turn,recent))
       val plain=DialogueTurn.plainRequest(turn,recent)!!
       assertTrue(plain.getBoolean("text_only") && plain.getBoolean("chat_only"))
       assertEquals(answer,plain.getJSONArray("imported").getJSONObject(0).getString("text"))

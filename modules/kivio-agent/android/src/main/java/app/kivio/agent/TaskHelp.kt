@@ -11,12 +11,14 @@ internal data class TaskHelp(
   val hint:String="",
   val retry:Boolean=false,
   val choices:List<FriendChoice> = emptyList(),
-  val answerOnly:Boolean=false
+  val answerOnly:Boolean=false,
+  val appSlot:Boolean=false
 ) {
   init {
     require(title.isNotBlank() && choices.size<=5 && (!retry || choices.isEmpty()))
     require(choices.map{it.name}.distinct().size==choices.size)
     require(!answerOnly || choices.size>=2)
+    require(!appSlot || !answerOnly && !retry)
   }
   fun supplement(index:Int,words:String?):String? {
     if(index==ReviewSpec.DECLINE)return null
@@ -28,9 +30,10 @@ internal data class TaskHelp(
   fun pick(owner:TurnQuestion,words:String?):Pick?=when {
     answerOnly->Pick(owner,true)
     words==null && choices.isNotEmpty()->Pick(owner,false)
+    appSlot && owner.appSlot && owner.pendingApp!=null && choices.any{it.name==words?.trim()}->Pick(owner,false)
     else->null
   }
-  class Pick(val owner:TurnQuestion,private val answerOnly:Boolean){
+  class Pick(val owner:TurnQuestion,private val answerOnly:Boolean,val app:AppContinuation?=owner.pendingApp){
     fun limit(reply:String)=if(answerOnly || owner.limit?.answerOnly==true)Limit() else Limit(reply)
     fun accepts(plan:GoalPlan,reply:String,resolve:(String)->String?)=limit(reply).accepts(plan,resolve)
   }
@@ -54,7 +57,7 @@ internal data class TaskHelp(
         val name=choices.single().name
         if(english)"Continue in $name?" else "用「$name」继续吗？"
       }else question
-      return TaskHelp(title,hint=if(english)"App name" else "补充应用名称",choices=choices)
+      return TaskHelp(title,hint=if(english)"App name" else "补充应用名称",choices=choices,appSlot=true)
     }
     fun planning(failure:PlanFailure,english:Boolean):TaskHelp?{
       if(failure is PlanFailure.InterruptedAnswer || failure.kind in setOf("cancelled","locked"))return null

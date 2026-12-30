@@ -39,7 +39,7 @@ XML
 "$tools/aapt2" compile --dir "$sandbox/res" -o "$sandbox/res.zip"
 src="$module/android/src/main/java/app/kivio/transport"
 java -Xmx640m -cp "$lib/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath "$sdk:$classes" \
-  -d "$sandbox/fixture.jar" "$src"/{ProofKey,PrivateFiles,Wire,Accounts,Stream,PushCrypto,PushRelay,UnifiedPush}.kt "$here"/Fixture.kt
+  -d "$sandbox/fixture.jar" "$src"/{ProofKey,PrivateFiles,Wire,Accounts,Stream,PushCrypto,PushRelay,UnifiedPush,LanAddress,LanPeer,ResumePool}.kt "$here"/Fixture.kt
 "$tools/d8" --min-api 26 --lib "$sdk" --output "$sandbox/dex" "$sandbox/fixture.jar" \
   "$lib/kotlin-stdlib-2.3.0.jar" "$deps/okhttp-4.12.0.jar" "$deps/okio-jvm-3.6.0.jar"
 installLab() {

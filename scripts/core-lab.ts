@@ -35,6 +35,8 @@ async function main() {
   }
   const files = new Map<string, string>()
   const sockets = new Map<string, WebSocket>()
+  let suppressA = false
+  let missedFrames = 0
   const workspaceEvents: string[] = []
   let broadcast: (event: TransportEvent) => void = () => {}
   let loseCreate = false,
@@ -88,6 +90,10 @@ async function main() {
               socket.send(JSON.stringify({ type: 'listen', event }))
             resolve()
           } else {
+            if (id === 'A' && suppressA) {
+              missedFrames++
+              return
+            }
             if (id === 'A' && frame.type === 'workspace_activity') workspaceEvents.push(frame.state)
             broadcast({ id, generation, frame })
           }
@@ -99,6 +105,13 @@ async function main() {
     },
     async disconnect(id) {
       sockets.get(id)?.close()
+    },
+    async checkConnection(id) {
+      const socket = sockets.get(id)
+      assert.equal(socket?.readyState, WebSocket.OPEN)
+      const descriptor = await server(id).descriptor()
+      assert.equal(descriptor.environmentId, server(id).environmentId)
+      assert.equal(socket, sockets.get(id))
     },
     async shell(id) {
       return server(id).call('/api/v1/shell')
@@ -401,6 +414,26 @@ async function main() {
   )
   const question = server('A').conversationId
   await mobile.open('A', question)
+  // Simulate notifications lost in transit without closing the socket. A
+  // desktop-originated message must arrive once via the focused cursor.
+  mobile.setActive(true, true, 'wifi')
+  const beforeHandoff = sockets.get('A')
+  const marker = 'LAB_HANDOFF_' + randomUUID()
+  const occurrences = () => host('A').chats[question].messages.filter(m => m.content === marker).length
+  suppressA = true
+  try {
+    await server('A').send(marker)
+    await wait('frame intercepted on the old route', () => missedFrames > 0)
+    assert.equal(occurrences(), 0)
+  } finally {
+    suppressA = false
+  }
+  mobile.setActive(true, true, 'cellular')
+  await wait('cursor repaired after handoff', () => occurrences() > 0, 5000)
+  assert.equal(occurrences(), 1)
+  assert.equal(sockets.get('A'), beforeHandoff)
+  assert.equal(host('B').chats[b]?.messages.some(m => m.content === marker) ?? false, false)
+  console.log('PASS live route handoff, missed desktop message recovered once on the same socket and correct host')
   const answering = server('A').send('LAB_ASK')
   await wait('pending question', () => host('A').pending.find((r) => r.questions?.length), 20000)
   const pending = host('A').pending.find((p) => p.questions?.length)!
@@ -547,10 +580,12 @@ async function main() {
   })) as { sessionId: string }
   const terminal = { sessionId, workdir }
   await dock('dock_terminal_resize', { ...terminal, cols: 88, rows: 30 })
-  await dock('dock_terminal_write', { ...terminal, data: 'printf "MOBILE-%s\\n" OK\r' })
+  // Match the host shell. The command echo alone must not contain the expected result.
+  const command = process.platform === 'win32' ? '"MOBILE-" + "OK"\r' : 'printf "MOBILE-%s\\n" OK\r'
+  await dock('dock_terminal_write', { ...terminal, data: command })
   let output = '',
     cursor = 0
-  for (let i = 0; i < 20 && !output.includes('MOBILE-OK'); i++) {
+  for (let i = 0; i < 80 && !output.includes('MOBILE-OK'); i++) {
     const page = (await dock('dock_terminal_read', { ...terminal, cursor })) as {
       data: string
       cursor: number

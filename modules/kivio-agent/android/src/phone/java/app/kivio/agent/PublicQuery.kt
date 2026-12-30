@@ -31,9 +31,19 @@ internal object PublicQuery {
 
   // Used only for repeat detection. Keep the actual spelling for receipts,
   // ownership of an editor and verification of a result heading.
+  // A token-leading minus changes the request. A hyphen inside a name
+  // is still a separator. Preserve the former as a mathematical minus.
+  private val exclusion=Regex("""(?<![^\s\p{Z}])-(?=[\p{L}\p{N}_"])""")
   private val separators=Regex("""[\s\p{Z}\p{P}]+""")
   fun attemptKey(value:String)=Normalizer.normalize(value,Normalizer.Form.NFKC)
-    .lowercase().replace(separators,"").ifEmpty{key(value)}
+    .lowercase().replace(exclusion,"−").replace(separators,"").ifEmpty{key(value)}
+
+  enum class Refusal(val hint:String,val timing:AgentTiming){
+    UNAVAILABLE("search route no longer available on this page",AgentTiming.QUERY_UNAVAILABLE),
+    REPEATED("query already tried. Review the prior results or change the query",AgentTiming.QUERY_REPEATED),
+    CURRENT("this query is already open. Inspect the current results",AgentTiming.QUERY_CURRENT),
+    OUT_OF_SCOPE("use public terms from the requested subject without private data or links",AgentTiming.QUERY_SCOPE)
+  }
 
   private val operator=Regex("""(?i)(?<![a-z0-9_])-?[a-z_]+[:：]\S+""")
   private val tokens=Regex("""[\p{L}\p{M}\p{N}_+-]+""")

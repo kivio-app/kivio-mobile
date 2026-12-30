@@ -72,6 +72,9 @@ internal object VisibleNavigation {
   private const val COUNT="""[0-9]{1,4}\+?"""
   private const val STATUS="""(?:unread(?: messages?| notifications?)?|new (?:messages?|notifications?)|(?:条|个)?\s*(?:未读(?:消息|通知)?|新消息|新通知))"""
   private val badge=Regex("""^(?:[\s,，·•:：]+$COUNT(?:\s*$STATUS)?|\s*[(（]$COUNT(?:\s*$STATUS)?[)）])$""")
+  // Accessibility tab position is metadata. Strip only a complete bounded
+  // ordinal, never arbitrary text after a comma.
+  private val ordinal=Regex("""[,，]\s*(?:第\s*(\d{1,3})\s*个选项卡[,，]\s*共\s*(\d{1,3})\s*个选项卡|tab\s+(\d{1,3})\s+of\s+(\d{1,3}))$""")
   private val messaging=setOf("消息","消息中心","私信","收件箱","聊天","对话","messages","direct messages","inbox","chats","conversations")
   fun messageSection(label:String)=sectionName(label.trim().lowercase()) in messaging
   private fun caption(node:Control,app:String):String? {
@@ -85,6 +88,10 @@ internal object VisibleNavigation {
   }
   private fun sectionName(raw:String):String? {
     if(raw in names || raw in find)return raw
+    ordinal.find(raw)?.let{suffix->
+      val (i,n)=suffix.groupValues.drop(1).mapNotNull{it.toIntOrNull()}
+      if(i in 1..n)return raw.take(suffix.range.first).trimEnd().takeIf{it in sections || it in find}
+    }
     val split=raw.indexOfFirst{it.isDigit() || it=='(' || it=='（'}
     if(split<1)return null
     val base=raw.take(split).trimEnd(' ', ',', '，', '·', '•', ':', '：')

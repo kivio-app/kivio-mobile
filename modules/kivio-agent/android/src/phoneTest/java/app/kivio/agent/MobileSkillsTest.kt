@@ -205,6 +205,25 @@ class MobileSkillsTest {
     assertFalse(MobileSkills.menu(book,"",false).toString().contains(id))
     assertEquals(id,MobileSkills.menu(book,id,false).getJSONObject(0).getString("id"))
   }
+  @Test fun learnedGuidesCannotBypassTheAutomaticReuseChecksDuringDiscovery(){
+    val method=listOf("search","inspect")
+    val book=MobileSkills.learn(MobileSkills.learn(fresh(),method)!!,method)!!
+    val id=book.getJSONArray("custom").getJSONObject(0).getString("id")
+    for(change in listOf("remember","auto","review","unverified","forgotten","edited")){
+      val altered=JSONObject(book.toString())
+      val pattern=altered.getJSONArray("patterns").getJSONObject(0)
+      when(change){
+        "remember","auto"->altered.put(change,false)
+        "review"->pattern.put("review",true)
+        "unverified"->pattern.put("count",1)
+        "forgotten"->altered.put("patterns",JSONArray())
+        "edited"->altered.getJSONArray("custom").getJSONObject(0).put("brief","personal wording")
+      }
+      assertNull(change,MobileSkills.reusable(altered,method))
+      assertFalse(change,id in MobileSkills.menu(altered,"").toString())
+      assertEquals(id,MobileSkills.menu(altered,id).getJSONObject(0).getString("id"))
+    }
+  }
   @Test fun activityIsBoundedAndSourceLabelsDoNotLeakQueries(){
     val events=RunTrace()
     repeat(38){events.add("tap",count=it)}

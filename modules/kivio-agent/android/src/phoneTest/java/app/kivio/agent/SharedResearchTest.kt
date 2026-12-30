@@ -223,7 +223,12 @@ class SharedResearchTest {
     val reader=object:Reader(){
       override fun review(input:String):String{
         val row=JSONObject(input).getJSONArray("sources").getJSONObject(0)
-        return if(row.has("body"))"""{"use":[1]}""" else if(row.getBoolean("canRead"))"""{"read":[1]}""" else "{}"
+        return when{
+          row.has("body")->"""{"use":[1]}"""
+          row.getBoolean("canRead")->"""{"tool":"read_source","source_id":1,"mode":"original"}"""
+          row.optBoolean("canExtract")->"""{"tool":"read_source","source_id":1,"mode":"extract"}"""
+          else->"{}"
+        }
       }
       override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>):PublicPage{
         reads++

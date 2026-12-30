@@ -11,8 +11,6 @@ internal object LocalPlanner {
     // turn sequencing. Old tool arguments and approvals never enter its input.
     if(afterCompletion)progress("正在处理下一条消息","Planning the next request")
     else progress("正在本机规划任务","Planning on device")
-    if(!steering && DialogueTurn.explanation(goal.trim()))
-      return GoalPlan(listOf(GoalStep("chat")))
     val intent=select(LocalIntent.question(goal,steering))
     // The transcript may resolve an elliptical question. It must never
     // become input to a device tool. This gate can only veto a reading.

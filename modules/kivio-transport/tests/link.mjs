@@ -53,7 +53,7 @@ let java
 process.on('exit', () => {
   java?.kill('SIGKILL')
   server.kill('SIGKILL')
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
 for (let i = 0; i < 120; i++) {
@@ -194,5 +194,12 @@ if (delivered) {
 }
 console.log('PASS independent Host model calls Alpha=1 Beta=1')
 hostAdapter.close()
+// Wait for the relay to release its SQLite files and working directory.
+// On Windows a successful kill can return before those handles close.
+if (server.exitCode === null && server.signalCode === null) {
+  const exited = once(server, 'exit')
+  server.kill('SIGKILL')
+  await exited
+}
 cleanup()
 process.exit(0)

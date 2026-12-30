@@ -29,14 +29,16 @@ internal class VisibleReader(
   private val access=TaskAccess(service)
   private val app=goal.app
   private val scope=listOf(app)
-  private val subject=research.sources.subject?.takeIf{
-    !multipleGoals && goal.inspect && goal.lookup==null && SearchSubject.bind(it,ticket.profile,request,app)!=null
-  }
+  private val boundTarget=research.sources.subject?.takeIf{
+    !multipleGoals && goal.inspect && goal.lookup==null
+  }?.let{SearchSubject.bind(it,ticket.profile,request,app)}
+  private val subject=research.sources.subject?.takeIf{boundTarget!=null}
   private val main=Handler(Looper.getMainLooper())
   private val proof=TaskEvidence().apply{
     val objective=if(goal.lookup==null)PostEvidence.objective(app,goal.objective,request) else goal.objective
     start(listOf(TaskEvidence.Item(app,objective,lookup=goal.lookup,coverage=goal.coverage,request=request,
-      scope=goal.objective.takeIf{multipleGoals})),host.readUpdate(report,request))
+      scope=goal.objective.takeIf{multipleGoals})),host.readUpdate(report,request),
+      boundTarget?.takeUnless{it.playback})
   }
   private var named:LookupRun?=null
   fun bindLookup(run:LookupRun,page:ObservedPage):Boolean{
@@ -84,7 +86,7 @@ internal class VisibleReader(
   private var retryAt=0L
   private data class Reply(val page:ObservedPage, val decision:Decision?, val visual:String, val failure:Throwable?,
                            val sameFrameWithoutReader:Boolean=false,val missingCapture:Boolean=false,val pixelsUsed:Boolean=false,
-                           val publicReading:Boolean=false)
+                           val publicReading:Boolean=false,val turn:LookupTurn?=null,val read:PublicReadSession?=null)
   val busy get()=planner!=null || android.os.SystemClock.elapsedRealtime()<retryAt
   // A retry timer, a reply waiting for validation, an explicit screenshot,
   // and an outstanding action all still require a normal full observation.
@@ -123,7 +125,8 @@ internal class VisibleReader(
     staleBeforeDispatch=0
     treeAction=false
     settle.reset(d.type)
-    nextReadMs=if(d.smallScroll && page.nodes.any{it.id==d.id && it.shortSwipe})StripSwipe.settleFor(d.amount)
+    nextReadMs=if(d.type=="scroll" && page.nodes.any{it.id==d.id && it.listSwipe})ListSwipe.settle
+      else if(d.smallScroll && page.nodes.any{it.id==d.id && it.shortSwipe})StripSwipe.settleFor(d.amount)
       else if(post(page))when(d.type){"type"->100L;"tap"->110L;"scroll"->140L;else->240L} else 240L
     val scroll=readScroll(page,d)
     watch.accept(VisibleNavigation.routeState(page,d,request,query,scroll),d,scroll,page)
@@ -214,6 +217,7 @@ internal class VisibleReader(
     if(busy)return Outcome.Wait
     playback?.takeIf{it.attempted}?.let{media->
       val now=android.os.SystemClock.elapsedRealtime()
+      media.observeAudio(runCatching{service.getSystemService(android.media.AudioManager::class.java).isMusicActive}.getOrDefault(false))
       if(proof.verifyPlayback(app,page,now)){
         events.observed("tap",app.title,true)
         return Outcome.Done(media.result(service.englishUi()))
@@ -289,7 +293,9 @@ internal class VisibleReader(
           reentry.clear()
           settle.reset(seek=true)
         }
-        else if(!pageProgress.unchanged(waiting.page,waiting.step,page,retained) &&
+        else if(!(named==null && goal.inspect && !waiting.uncertain && permit() && host.ownsLookup(report) &&
+            !research.interrupted && pageProgress.reobserveScroll(waiting.page,waiting.step,page)) &&
+          !pageProgress.unchanged(waiting.page,waiting.step,page,retained) &&
           !(post(page) && VisiblePostSettle.stableRoute(waiting.page,page,waiting.step,request,query) &&
             pageProgress.stalledEntry(page,waiting.step,request))){
           if(elapsed<2400L)return Outcome.Wait
@@ -309,7 +315,8 @@ internal class VisibleReader(
           "scroll"->waiting.page.nodes.singleOrNull{it.id==waiting.step.id}?.kind
           else->null
         }
-        if(move!=null)host.readMove(report,app.packageId,move)
+        if(move!=null)host.readMove(report,app.packageId,move,
+          if(move=="tap")waiting.page.nodes.navigationAnchors()[waiting.step.id] else null)
       }
       if(!changed && !newContent)events.retry(if(pressed)"no_results" else "no_change")
       if(changed || newContent)pageProgress.progressed(waiting.page,waiting.step,page,
@@ -345,14 +352,36 @@ internal class VisibleReader(
         last=null
         return Outcome.Wait
       }
+      if(!recheck && named==null && proof.awaitingPost(app) && permit() && host.ownsLookup(report) && !research.interrupted){
+        pageProgress.observeResults(reply.page,page,request,service.englishUi(),events)
+        reply.read?.observe(reply.page,page)
+        if(proposed?.type!="done")proof.record(app,reply.page,page)
+      }
+      val turn=reply.turn
+      fun recover(reason:LookupProgress.GapReason):Outcome?{
+        val owned=turn!=null && named==null && !recheck && goal.inspect && permit() &&
+          host.ownsLookup(report) && !research.interrupted
+        val next=pageProgress.recoverRead(turn,boundTarget,request,reply.page,page,reason,proof,events,owned){
+          !reply.pixelsUsed && cleanImage(page)
+        }?:return null
+        if(next.route==PageProgress.Recovery.UNVERIFIED)return Outcome.Stop(
+          playback?.missing(service.englishUi())?:proof.unverified(service.englishUi()))
+        imageNext=next.route==PageProgress.Recovery.IMAGE
+        last=if(imageNext)page.actionState else null
+        record(next.hint)
+        return Outcome.Wait
+      }
       if(proposed==null){
         if(reply.failure is PageProgress.Rejected){
+          recover(LookupProgress.GapReason.REJECTED)?.let{return it}
           if(!pageProgress.repair(reply.failure))return Outcome.Stop(pageProgress.rejectionMessage(service.englishUi()),
             true,missingPost=post(page))
           events.retry("unverified")
           last=null
           return Outcome.Wait
         }
+        if(turn!=null && reply.failure is DecisionError && reply.failure.retryable &&
+           !pageProgress.lookup.retryModel(turn,page))return Outcome.Stop(reply.failure.message?:"模型请求失败，未继续操作。")
         val wait=observationDelay(reply.failure,failures,readOnly=named==null && !recheck && !reply.pixelsUsed &&
           !page.hasDraft && !page.hasEditor && proof.stableReadScope(app,reply.page,page))
         if(wait!=null || (reply.failure==null && failures==0)){
@@ -371,6 +400,13 @@ internal class VisibleReader(
       val ordinary=named==null && !recheck && (treeOnly || reply.publicReading)
       val verbatim=if(ordinary)proof.verbatimRead(app,before,page,proposed) else null
       val d=verbatim?:proposed
+      if(turn!=null && d.type in setOf("tap","scroll","type") &&
+         (recheck || !pageProgress.lookup.claim(turn,boundTarget,request,before,page,d))){
+        if(!pageProgress.retry())return retryLimit()
+        events.retry("stale_content")
+        last=null
+        return Outcome.Wait
+      }
       val movingRoute=treeOnly && page.actionState!=before.actionState && stableRoute(before,page,d)
       val changed=!page.stillApplies(before,d) || page.actionState!=before.actionState && !movingRoute
       // Automatic OCR can accompany an answer proved entirely by native
@@ -392,6 +428,7 @@ internal class VisibleReader(
       }
       if(named!=null && d.type in setOf("type","tap","open"))return Outcome.Stop("只允许查看已核对的条目。")
       playback?.takeIf{d.type=="done"}?.let{media->
+        recover(LookupProgress.GapReason.MISSING_EVIDENCE)?.let{return it}
         if(!pageProgress.inconclusive(proof.review()))return Outcome.Stop(media.missing(service.englishUi()))
         events.retry("unverified")
         record(MediaPlayback.HINT)
@@ -407,12 +444,9 @@ internal class VisibleReader(
         return Outcome.Wait
       }
       stale=0
-      if(named==null && proof.awaitingPost(app) && page.window==before.window){
-        pageProgress.searches.observe(page,request,service.englishUi(),before)
-        events.postPage(before,page)
-      }
       if(named!=null && d.type=="done")proof.acceptLookup(app,before,page,d,reply.visual)
-      else if(named==null && (d.checks.isNotEmpty() || proof.surveyPending || pageProgress.points.active()))
+      else if(named==null && (d.checks.isNotEmpty() || proof.surveyPending || pageProgress.points.active() ||
+          !recheck && reply.read!=null && d.type=="done" && permit() && host.ownsLookup(report) && !research.interrupted))
         proof.acceptDecision(app,before,page,d,memory.read(scope,before),if(verbatim==null)reply.visual else "",pageProgress.points)
       when(d.type) {
         "done"->{
@@ -421,15 +455,21 @@ internal class VisibleReader(
             events.verifiedRead(d.requestsImage,d.imageBrief)
             return Outcome.Done(proof.verifiedAnswer(d.value,service.englishUi()))
           }
+          if(!recheck && reply.read!=null && permit() && host.ownsLookup(report) && !research.interrupted &&
+              reply.read.propose(d,page)){
+            last=null
+            return Outcome.Wait
+          }
           if(d.reason=="vision"){
             val english=service.englishUi()
             val note=proof.provisionalImage(d,reply.sameFrameWithoutReader,english)
             if(note!=null)return Outcome.Stop(note)
           }
+          recover(LookupProgress.GapReason.MISSING_EVIDENCE)?.let{return it}
           if(!pageProgress.inconclusive(review))return Outcome.Stop(proof.unverified(service.englishUi()),
             missingPost=proof.awaitingPost(app) && PostNavigation.safe(page))
           events.retry("unverified")
-          record(if(proof.surveyPending)"请根据 evidenceGap 补齐独立来源。换词、查看其他结果或更正无依据的推断。"
+          record(proof.targetGap()?:if(proof.surveyPending)"请根据 evidenceGap 补齐独立来源。换词、查看其他结果或更正无依据的推断。"
             else "缺少可核实的依据，请引用当前可见的条目或实际文字。")
         }
         "ask"->{
@@ -437,6 +477,7 @@ internal class VisibleReader(
           // Recheck eligibility against the current page before requesting pixels.
           val readOnlyFrame=goal.inspect && named==null && !proof.awaitingPost(app) &&
             !page.hasEditor && !page.hasDraft && cleanImage(page)
+          pageProgress.lookupGap(d)?.let{gap->recover(gap)?.let{return it}}
           when(pageProgress.resolveAsk(d,readOnlyFrame)){
             PageProgress.Recovery.IMAGE->{
               last=page.actionState
@@ -491,7 +532,7 @@ internal class VisibleReader(
             return Outcome.Stop("没有找到可安全操作的控件。")
           }
           memory.remember(app,before)
-          proof.record(app,before,page)
+          if(!proof.awaitingPost(app))proof.record(app,before,page)
           treeAction=treeOnly
           return Outcome.Act(d)
         }
@@ -523,7 +564,6 @@ internal class VisibleReader(
     playback?.let{media->
       if(proof.verifyPlayback(app,page,android.os.SystemClock.elapsedRealtime()))
         return Outcome.Done(media.result(service.englishUi()))
-      media.single(page)?.let{return Outcome.Act(it)}
     }
     val moving=movingRead || named==null && (publicPost && settle.moving || stale>0 || staleBeforeDispatch>0 ||
       !publicPost && failures>0)
@@ -551,6 +591,8 @@ internal class VisibleReader(
     if(profile.optString("id")!=ticket.profile || !permit())return Outcome.Stop("读取授权已改变。")
     val canLook=cleanImage(page)
     if(named==null && proof.awaitingPost(app))query=query?.afterResults(page,request)
+    val preferScreen=canLook && ticket.profile!=OFFLINE && named==null && !page.hasDraft && !page.blocked &&
+      (subject!=null || goal.inspect)
     val capture=imageNext
     if(capture && !canLook)return Outcome.Stop("无法安全查看当前画面。")
     val client=AgentPlanner(link={ModelLink.current(service)}).apply{if(ticket.profile==OFFLINE)onDevice(host)}
@@ -558,12 +600,14 @@ internal class VisibleReader(
     val horizontal=named==null && goal.inspect && page.nodes.any{it.horizontalScroll} &&
       proof.stableReadScope(app,page,page)
     val media=playback?.offered(page).orEmpty()
-    val controls=pageProgress.options(page).filter{it in live && (horizontal || !it.horizontalScroll)}
+    val alternate=subject!=null && pageProgress.lookup.alternatives(page)
+    val controls=pageProgress.options(page).filter{it in live && (horizontal || !it.horizontalScroll) &&
+      (!alternate || !it.scrollDirection)}
       .mapNotNull{if(it in media)it else VisibleNavigation.offered(page,it,request,query)}
     // A changing feed can invalidate a screenshot between capture and OCR.
     // Keep explicit image requests exact. Prefer the current accessible
     // controls for navigation when the feed is the only moving part.
-    val treeOnly=!capture && (moving && (named==null && !proof.awaitingPost(app) ||
+    val treeOnly=!capture && !preferScreen && (moving && (named==null && !proof.awaitingPost(app) ||
       controls.any{VisibleNavigation.priority(page.app,it)>0}) ||
       named==null && proof.stableReadScope(app,page,page) && NativeRead.structured(page))
     val exposed=page.copy(nodes=if(named!=null)controls.filter{it.kind in setOf("up","down")}
@@ -576,6 +620,8 @@ internal class VisibleReader(
     planner=client
     val trail=pageProgress
     val postGoal=request.takeIf{named==null && ticket.profile!=OFFLINE && proof.awaitingPost(app) && PostNavigation.supports(page)}
+    if(postGoal!=null && permit() && host.ownsLookup(report) && !research.interrupted)
+      client.publicRead=proof.publicRead(app,request)
     trail.versionHint=if(named==null && proof.awaitingPost(app))research.postHint(page.app) else null
     trail.postQuery=if(named==null && proof.awaitingPost(app))research.postQuery(page.app) else null
     thread(name="kivio-visible-read"){
@@ -588,7 +634,7 @@ internal class VisibleReader(
             return@runCatching Reply(page,null,"",DecisionError("未取得当前应用的可靠画面。"),missingCapture=true)
           val initial=PublicPostFrame.inspect(page,postGoal,pixels?.let{
             if(named!=null)ScreenReading.read(it,page.viewport) else trail.frames.read(page,it)
-          },capture)
+          },capture || preferScreen && pixels!=null)
           val frameView=if(initial.blocked==FrameProtection.CAPTION && pixels!=null &&
               Build.VERSION.SDK_INT>=34 && postFrameRetry.begin(page,postGoal)){
             // Local-only, once per task. Never substitute a display capture
@@ -603,11 +649,11 @@ internal class VisibleReader(
           if(frameView.blocked!=null)throw DecisionError("画面含有受保护内容")
           val reading=frameView.reading
           check(planner===client && (pixels==null || validNow(client,page)))
-          val image=frameView.image(pixels?.takeIf{capture})
+          val image=frameView.image(pixels?.takeIf{capture || preferScreen})
           val d=client.decide(profile,request,scope,app,exposed,trace,canLook && !frameView.nativeOnly,
             image,prior,
             mapOf(app to goal.objective),requirements,references,foreground=true,reading=reading,trail=trail,
-            readHint=host.readHint(report,app.packageId),subject=subject){withImage->
+            readHint={host.readHint(report,app.packageId,exposed.nodes.navigationAnchors())},subject=subject,bound=boundTarget,observed=page){withImage->
             check(planner===client && (!withImage || validNow(client,page)))
             main.post{if(planner===client)receipt=TaskRead(events,app.title,withImage)}
           }
@@ -629,13 +675,14 @@ internal class VisibleReader(
               }finally{check?.recycle()}
             }else ""
           }else ""
-          Reply(page,d,text,null,missing,pixelsUsed=pixels!=null && !frameView.nativeOnly,publicReading=reading?.privateImage==false)
+          Reply(page,d,text,null,missing,pixelsUsed=pixels!=null && !frameView.nativeOnly,publicReading=reading?.privateImage==false,
+            read=client.publicRead.takeIf{reading?.privateImage!=true})
         } finally{pixels?.recycle()}
       }.getOrElse{e->Reply(page,null,"",e.takeIf{it is DecisionError || it is PageProgress.Rejected})}
       main.post{
         if(planner===client){
           receipt?.finish(reply.decision!=null,reply.failure)
-          received=reply
+          received=reply.copy(turn=client.lookupTurn)
           planner=null
           ready()
         }

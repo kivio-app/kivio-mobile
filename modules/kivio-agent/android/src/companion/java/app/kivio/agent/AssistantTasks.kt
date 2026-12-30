@@ -16,7 +16,9 @@ internal object AssistantTasks {
   fun options(c:Context,names:List<String>)=emptyList<String>()
   fun appMatches(c:Context,names:List<String>)=emptyMap<String,List<String>>()
   fun confirmedApp(c:Context,name:String):String?=null
-  fun readApps(c:Context)=emptyList<Pair<String,String>>()
+  fun mentionsCapability(text:String,target:String)=false
+  fun readCapability(c:Context,name:String,id:String):String?=null
+  fun readApps(c:Context,prompt:String="")=emptyList<Pair<String,String>>()
   fun readApp(c:Context,target:String,prompt:String):String?=null
   fun permitsOpen(c:Context,packageId:String,edits:List<String>)=false
   fun appLabels(c:Context)=emptyList<String>()

@@ -19,7 +19,7 @@ internal object PostEvidence {
   private val relative=Regex("""刚刚|昨天|今天|\b(?:just now|yesterday)\b|(?<![\da-z_.])(\d{1,6})\s*(秒前|分钟前|小时前|天前|日前|周前|个月前|月前|年前|(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b|(?:mo|[hdmswy])(?![a-z\d]))""",RegexOption.IGNORE_CASE)
   // Some UIs omit 前 in the author header. Never search for a bare
   // duration inside prose, a translated body or an unrelated row.
-  private val compactAge=Regex("""(\d{1,6})\s*(小时|分钟|秒)""")
+  private val compactAge=Regex("""(\d{1,6})\s*(小时|分钟|秒|天)""")
   private fun ageField(value:String)=relative.matchEntire(value)?:compactAge.matchEntire(value)
   private fun ageIn(raw:String):MatchResult? {
     ageField(raw)?.let{return it}
@@ -171,7 +171,46 @@ internal object PostEvidence {
 
   fun passages(page:ObservedPage,goal:String,visual:String="")=evidence(page,goal,visual).keys.toList()
   data class Source(val posted:String,val author:String="")
+  // Larger, independently retained references need the whole public body
+  // and its own byline. A clipped label or a search result is not a key.
+  fun bound(text:String,source:Source)=text.length in 2..2048 &&
+    source.author.isNotBlank() && source.posted.isNotBlank() &&
+    "[号码已隐藏]" !in text && ScreenPrivacy.scrub(text)==text && !PublicWeb.privateScope(text)
+
+  fun confirmed(goal:String,before:ObservedPage,now:ObservedPage,visual:String=""):Map<String,Source>{
+    val first=sources(before,goal,visual)
+    if(before===now)return first
+    val second=sources(now,goal,visual)
+    return first.filter{(text,source)->second[text]==source &&
+      (source.author.isBlank() || source.author.startsWith('@') ||
+        clippedByline(before,text)==clippedByline(now,text))}
+  }
   private val handle=Regex("""(?<![\w@])@[\w]{1,32}\b""")
+  private val clippedHandle=Regex("""@[a-zA-Z0-9_]{1,32}(?:…+|\.{3})""")
+  private fun clippedByline(page:ObservedPage,body:String)=page.rows.singleOrNull{body in it}
+    ?.takeWhile{it!=body}
+  // An ellipsis is not part of a verified username. Only a complete,
+  // explicitly requested display name can own this one visible card.
+  // Never borrow it for a profile, a search selector or a neighbouring row.
+  private fun namedCard(page:ObservedPage,goal:String,body:String,topic:PublicWeb.Topic):Source?{
+    if('@' in goal || PostAuthor.selector.containsMatchIn(goal) ||
+        !PostExcerpt.publicHeaders(page) || !PostNavigation.readable(page))return null
+    val row=page.rows.singleOrNull{body in it}?:return null
+    if(row.any{it !in page.text} || row.sumOf{word->word.count{it=='@'}}!=1)return null
+    val header=row.takeWhile{it!=body}.flatMap{it.split('·','•')}.map{it.trim()}
+    val name=header.firstOrNull()?:return null
+    if(header.size !in 2..3 || name.length !in 2..80 || '…' in name || "..." in name ||
+       PostAttempts.requestedTerm(name,page.app,goal)==null)return null
+    val short=clippedHandle.find(header[1])?.takeIf{it.range.first==0}?:return null
+    if(page.rows.any{other->other!==row && other.firstOrNull()==name &&
+        other.any{field->'@' in field && !field.startsWith(short.value)}})return null
+    val rest=header[1].drop(short.value.length)
+    val age=if(header.size==3 && rest.isEmpty())header[2]
+      else if(header.size==2 && rest.firstOrNull()?.isWhitespace()==true)rest.trim() else return null
+    if(ageField(age)==null || row.dropWhile{it!=body}.any{timeField(it)!=null} ||
+       !topic.matches(row.joinToString(" · ")) || ui.matches(body))return null
+    return stamp(age,LocalDate.now())?.takeIf{it.isNotBlank()}?.let{Source(it,name)}
+  }
   private val clock=Regex("""(?i)(?:上午|下午)?\s*\d{1,2}[:：]\d{2}(?:\s*[ap]m)?""")
   private val views=Regex("""(?i)\d[\d.,]*\s*[kmb万亿]?\s*(?:次浏览|次查看|views?)""")
   private val ui=Regex("""(?i)(?:翻译(?:帖子|推文|原文)?|查看原文|显示原文|.*(?:提供翻译|翻译自.+)|translate(?: post| tweet)?|translated (?:by|from).*|show original|show more|查看更多|相关推荐|为你推荐|相关帖子)""")
@@ -288,6 +327,12 @@ internal object PostEvidence {
       if(cards.isEmpty() && suspect)continue
       val contexts=cards.map{it.joinToString(" · ")}.ifEmpty{listOf(line)}
       if(contexts.any{unrelated.containsMatchIn(it)})continue
+      if(contexts.any{clippedHandle.containsMatchIn(it)}){
+        out.remove(line)
+        if(!survey && contexts.none{it.count{c->c=='@'}>1})
+          namedCard(page,goal,line,topic)?.let{out[line]=it}
+        continue
+      }
       // A first-person experience can name the subject without repeating
       // its category. Only a survey with a separate relevance review may
       // consider such a candidate. Exact post/date lookups remain strict.
@@ -298,7 +343,12 @@ internal object PostEvidence {
       val times=if(today==null)emptyList() else relevant.map{stamp(it,today)}.filter{it!=""}.distinct()
       if(times.size>1 || null in times || dated && times.isEmpty())continue
       val owners=relevant.flatMap{handle.findAll(it).map{match->match.value}}.distinct()
-      if(line !in out)out[line]=Source(times.singleOrNull().orEmpty(),owners.singleOrNull().orEmpty())
+      // A request for multiple posts need not say "latest". Keep a
+      // verifiable byline even when recency is not a selection criterion.
+      val posted=if(today==null && !survey && owners.size==1)
+        relevant.map{stamp(it,LocalDate.now())}.distinct().singleOrNull()
+      else times.singleOrNull()
+      if(line !in out)out[line]=Source(posted.orEmpty(),owners.singleOrNull().orEmpty())
     }
     return out
   }

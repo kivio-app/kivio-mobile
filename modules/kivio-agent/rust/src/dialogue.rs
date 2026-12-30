@@ -1,6 +1,7 @@
 //! The answering model may finish the turn immediately or request native
 //! work. No proposal executes a command, reads data or submits a paid request.
 mod image;
+pub(super) mod web;
 
 use super::{
     AgentRunHandle, AgentSessionConfig, ModelCall, PolicyFuture, RunSnapshot, RuntimeMessage,
@@ -12,7 +13,7 @@ use kivio_agent_sdk::{
         session::{ToolsRejected, TurnDecision},
         types::{AgentRunResult, AgentRunStatus},
     },
-    model::{ModelArtifact, ModelRole},
+    model::{ModelArtifact, ModelError, ModelErrorKind, ModelRole},
     tools::{StaticTool, ToolFuture, ToolOutput},
 };
 use schemars::JsonSchema;
@@ -26,21 +27,55 @@ use std::{
     },
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Dialogue {
     system: String,
-    // Only an isolated first turn may propose arguments. On a restored chat,
-    // the model may request work, but cannot use old text as tool arguments.
+    // Only an isolated first turn may propose general task arguments.
     context: Option<String>,
     // Recomputed by Android for each turn. Never derive this capability from
     // user text, the context string, previous messages or the selected model.
     #[serde(default, rename = "imageStudio")]
     image_studio: bool,
+    // A restored chat may propose a public lookup only when the host opts in
+    // for this turn. Its transcript grants no access to other tools.
+    #[serde(default, rename = "webSearch")]
+    web_search: bool,
     // Set exclusively by the SDK's capability classifier. This flag must
     // never come from a prompt, a saved snapshot or the caller's JSON.
     #[serde(skip)]
     pub(super) rejected: Arc<AtomicBool>,
+}
+
+/// Only an explicit remedy in the provider's HTTP error can change the next
+/// proposal. Never inspect assistant prose, a prompt, or a stream fragment.
+/// Nothing from the diagnostic is forwarded to the Android host.
+pub(super) fn requires_plain_tools(error: &ModelError) -> bool {
+    if error.kind != ModelErrorKind::InvalidRequest || !matches!(error.status, Some(400 | 422)) {
+        return false;
+    }
+    let Some((_, body)) = error.message.split_once(": ") else {
+        return false;
+    };
+    let Ok(envelope) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(message) = envelope["error"]["message"].as_str() else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    let words: Vec<_> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.contains(&"tools")
+        && words.windows(4).any(|part| {
+            matches!(
+                part,
+                ["set", "reasoning_effort", "to", "none"]
+                    | ["reasoning_effort", "must", "be", "none"]
+            )
+        })
 }
 
 impl Dialogue {
@@ -48,6 +83,7 @@ impl Dialogue {
         ProposalTools {
             isolated: self.context.is_some(),
             image_studio: self.image_studio,
+            web_search: self.web_search,
         }
     }
 
@@ -125,6 +161,7 @@ const IMAGE: &str = "generate_image";
 pub(super) struct ProposalTools {
     isolated: bool,
     image_studio: bool,
+    web_search: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -267,6 +304,16 @@ impl ProposalTools {
             )
         };
         general.map_err(|_| "无法初始化任务提议")?;
+        if self.web_search {
+            config
+                .tools
+                .register_static(
+                    definition(web::NAME, web::DESCRIPTION),
+                    web::Propose,
+                    Arc::new(Allow(web::NAME)),
+                )
+                .map_err(|_| "无法初始化公开检索提议")?;
+        }
         if self.image_studio {
             let auth = Arc::new(Allow(IMAGE));
             let image = if self.isolated {
@@ -308,6 +355,17 @@ impl ProposalTools {
             }
             _ => return fallback(),
         };
+        if self.web_search && task.name == web::NAME {
+            // Only replay the call that actually produced this SDK record.
+            // The host will replace the provisional output with its real result.
+            let Some(proposal @ Value::Object(_)) = &task.structured_content else {
+                return fallback();
+            };
+            let Some(call) = web::opening(result, &task.id) else {
+                return fallback();
+            };
+            return Some(json!({"webProposal":proposal.to_string(),"webCall":call}));
+        }
         if self.isolated {
             if task.name == TASK {
                 // Strip JSON nulls from step objects and top-level options so

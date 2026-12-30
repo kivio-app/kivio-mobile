@@ -300,4 +300,67 @@ class SwitchReadingTest {
     assertFalse(single.wraps(5,1,listOf("Next row"),true))
     assertEquals(listOf(sync),single.readings())
   }
+
+  @Test fun unnamedRowStatesAreObservableWithoutKnowingTheLabelsBeforehand(){
+    val scan=SwitchReading.Scan()
+    scan.add(5,emptyList(),false,night.bounds,night.key)
+    scan.wraps(5,0,listOf("North gallery","Weekly","Expand"),true)
+    scan.add(6,emptyList(),true,sync.bounds,sync.key)
+    scan.wraps(6,1,listOf("South gallery","Monthly","Expand"),true)
+    val rows=scan.readings()
+    val positions=listOf(ScreenLine("North gallery",12,28,200,76),ScreenLine("Weekly",12,78,200,99),
+      ScreenLine("South gallery",12,110,200,150),ScreenLine("Monthly",12,155,200,179))
+    val p=page(*rows.toTypedArray()).copy(text=positions.map{it.text}+"Gallery schedule",
+      positions=positions+ScreenLine("Gallery schedule",10,204,196,268))
+    val question="查看这一页各项的开关状态"
+    val task=proof(p,question)
+    val options=task.references(app,p,emptyList()).filter{it.switches.isNotEmpty()}
+    assertEquals(listOf("North gallery" to false,"South gallery" to true),
+      options.flatMap{it.switches}.map{it.label to it.on})
+    val offered=task.plannerReferences(app,p,emptyList(),p)
+    assertTrue(offered.any{it.quote=="Gallery schedule"})
+    assertEquals(options,offered.filter{it.switches.isNotEmpty()})
+    val d=Decision("done",value="model guess",checks=options)
+    assertFalse(task.stableReadResult(app,p,p.copy(switches=emptyList()),d))
+    task.acceptDecision(app,p,p,d)
+    val result=task.directResult(true).orEmpty()
+    assertTrue(result.contains("North gallery · Off") && result.contains("South gallery · On"))
+    val conflict=p.copy(positions=positions+ScreenLine("Weekly",14,34,186,73))
+    assertFalse(proof(conflict,question).references(app,conflict,emptyList()).any{it.switches.any{r->r.label=="North gallery"}})
+    assertTrue(proof(p,"把标题列出来").references(app,p,emptyList()).none{it.switches.isNotEmpty()})
+  }
+
+  @Test fun anIndependentlyClickableTitleCanLabelAReadOnlyStateWithoutBecomingATapAlias(){
+    val header=ScreenLine("Other item",10,27,175,70)
+    val title=ScreenLine("North hall",12,28,169,72)
+    val positions=listOf(header,title,ScreenLine("Weekly",12,88,180,118))
+    val labels=listOf("Hall details","Weekly")
+    val scan=SwitchReading.Scan()
+    scan.add(1,emptyList(),false,night.bounds,night.key)
+    assertTrue(scan.wraps(1,0,labels,true,positions,1))
+    assertFalse(title.text in labels)
+    val p=page(*scan.readings().toTypedArray()).copy(positions=positions,text=positions.map{it.text},
+      nodes=listOf(Control(1,title.text,"TextView","item",false,"12 28 169 72","tap")))
+    val evidence=proof(p,"查看这一页各项的开关状态")
+    val ref=evidence.plannerReferences(app,p,emptyList(),p).single{it.switches.isNotEmpty()}
+    assertEquals(listOf("North hall" to false),ref.switches.map{it.label to it.on})
+    assertTrue(evidence.stableReadResult(app,p,p,Decision("done",value="off",checks=listOf(ref))))
+  }
+
+  @Test fun flattenedListsRequireUniqueAssociationsInBothDirections(){
+    val lines=listOf(ScreenLine("Atlas",12,28,200,76),ScreenLine("Help",10,80,140,98),
+      ScreenLine("Orion",12,110,198,154))
+    fun observe(second:ScreenLine,labels:List<ScreenLine>):List<Pair<String,Boolean?>>{
+      val scan=SwitchReading.Scan()
+      scan.add(1,emptyList(),false,night.bounds,night.key)
+      scan.add(1,emptyList(),true,second,night.key)
+      scan.wraps(1,0,listOf("Help"),false,labels)
+      val p=page(*scan.readings().toTypedArray()).copy(positions=labels,text=labels.map{it.text})
+      return proof(p,"查看各项开关状态").plannerReferences(app,p,emptyList(),p)
+        .flatMap{it.switches}.map{it.label to it.on}
+    }
+    assertEquals(listOf("Atlas" to false,"Orion" to true),observe(sync.bounds,lines))
+    assertTrue(observe(night.bounds,lines).isEmpty())
+    assertEquals(listOf("Orion" to true),observe(sync.bounds,lines+ScreenLine("Beta",16,29,186,69)))
+  }
 }

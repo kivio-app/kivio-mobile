@@ -24,10 +24,8 @@ class LocalIntentTest {
       assertEquals(text,2,plan(text).size)
     }
     for(text in listOf("How can I open Notes","请解释如何使用时钟","怎么打开相册")){
-      assertTrue(plan(text).isEmpty())
+      assertEquals(text,text,plan(text).first())
     }
-    assertFalse(DialogueTurn.explanation("解释一下，然后帮我打开相机"))
-    assertFalse(DialogueTurn.explanation("How do I change it and check the screen"))
   }
 
   @Test fun aSingleExactLauncherNeedsTwoModelDecisionsAndNoOtherToolQuestions(){

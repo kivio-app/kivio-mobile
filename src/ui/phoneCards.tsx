@@ -5,7 +5,7 @@ import React, { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Animated, Linking, StyleSheet, Text, View, useWindowDimensions } from 'react-native'
 import { LivingBot } from './botMotion'
 import { PhoneDisclosure } from './phoneDisclosure'
-import { workDisclosure } from './phoneWork'
+import { searchHistoryTitle, workDisclosure } from './phoneWork'
 import { chartFit } from './chartLayout'
 import { PhoneTrend } from './phoneTrend'
 import {
@@ -263,17 +263,15 @@ export function ToolCards({ turn, live, activity, paused, running, save, saved, 
   const { open, label } = workDisclosure({
     busy, paused, stage, replying, groups, manual, saved: turn.toolsExpanded,
   }, t)
-  const webOnly = groups.some(g => g.phase === 'search') &&
-    groups.every(g => g.phase === 'search' || g.phase === 'plan' || g.phase === 'retry' || g.phase === 'verify')
-  const incomplete = webOnly ? t('部分资料未核实', 'Some details unverified') : t('有步骤未完成', 'Incomplete')
+  const searchTitle = !busy && !outcome && !paused ? searchHistoryTitle(turn, receipts, t) : ''
   const status = outcome === 'unverified' ? t('发送结果待核实', 'Send unconfirmed')
     : outcome === 'failed' ? t('应用提示发送失败', 'App reported a send failure')
-    : label || (bad ? incomplete
+    : label || searchTitle || (bad ? t('有步骤未完成', 'Incomplete')
     : inspected ? t('查阅记录', 'Reading activity')
     : basis || (showCompletion ? t('任务完成', 'Completed') : t('操作记录', 'Activity')))
   const title = [
     status,
-    !inspected && goals && goals.length > 1 && t('目标 ', 'Goals ') + goals.filter(g => g.state === 'done').length + '/' + goals.length,
+    !searchTitle && !inspected && goals && goals.length > 1 && t('目标 ', 'Goals ') + goals.filter(g => g.state === 'done').length + '/' + goals.length,
     total > 0 && (!busy || !open) && t(total + ' 步', total + (total === 1 ? ' step' : ' steps')),
     retries > 0 && t('重试 ' + retries + ' 次', retries + (retries === 1 ? ' retry' : ' retries')),
   ].filter(Boolean).join(' · ')
@@ -319,7 +317,8 @@ export function ToolCards({ turn, live, activity, paused, running, save, saved, 
               style={({ pressed }) => [row, { flexShrink: 1, gap: 9, minHeight: 44, opacity: pressed ? 0.55 : 1 }]}
             >
               <View style={{ width: 22, alignItems: 'center' }}>
-                {bad ? <CircleAlert size={16} color={c.warning} />
+                {searchTitle ? <Globe size={16} color={c.muted} />
+                  : bad ? <CircleAlert size={16} color={c.warning} />
                   : indicator ?? <ListChecks size={17} color={c.muted} />}
               </View>
               <View style={{ flexShrink: 1 }}>
@@ -355,7 +354,7 @@ export function ToolCards({ turn, live, activity, paused, running, save, saved, 
           )}
         </View>
       )}
-      {!open && missing.length > 0 && (
+      {!open && !searchTitle && missing.length > 0 && (
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: false }}
           onPress={() => { press(); choose(true); onView?.({ toolsExpanded: true }) }}
           style={{ paddingVertical: 9, paddingHorizontal: 12, gap: 4, backgroundColor: c.surface, borderRadius: corners.field }}>

@@ -21,6 +21,18 @@ class AppNamesTest {
   private fun candidates(name:String,vararg apps:TargetApp)=AppNames.candidates(name,apps.toList(),::romanize)
   private fun verified(name:String,app:TargetApp=weather)=AppNames.corroborated(name,app,::romanize)
 
+  @Test fun overlappingLauncherWordsAreOnlyProposalsUntilAFullNameIsChosen(){
+    val company=TargetApp("org.example.home","North")
+    val reader=TargetApp("org.example.reader","Wind Reader")
+    val apps=listOf(company,reader)
+    val request="在 North Wind 查看今天的文章"
+    assertNull(TaskRouter.bind("North",apps,request))
+    assertEquals(listOf(reader),candidates("North Wind",company,reader))
+    assertEquals(reader,TaskRouter.bind(reader.title,apps,guidedPrompt(request,reader.title)))
+    assertEquals(company,TaskRouter.bind("North",apps,"打开 North"))
+    assertEquals(company,TaskRouter.bind("North",apps,"在 North 查看 Wind Reader"))
+  }
+
   @Test fun completeBrandCategoryAndPackageSegmentAgreeAcrossLanguages(){
     for(name in listOf("Moji Weather","MOJI天气","MojiWeather","Mo Ji Weather")){
       assertEquals(name,listOf(weather),candidates(name,other,calendar,weather,note))

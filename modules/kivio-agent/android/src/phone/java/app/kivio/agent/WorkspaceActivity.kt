@@ -15,13 +15,18 @@ import android.widget.*
 internal fun Context.launchers():List<TargetApp> {
   val intent=Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
   // The platform default can have a vendor-specific name or a localized label.
-  val calculator=runCatching{
-    packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALCULATOR),
+  fun preferred(category:String)=runCatching{
+    packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(category),
       android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
   }.getOrNull()
+  val calculator=preferred(Intent.CATEGORY_APP_CALCULATOR)
+  val music=preferred(Intent.CATEGORY_APP_MUSIC)
   return packageManager.queryIntentActivities(intent,0)
     .filter { it.activityInfo.exported && it.activityInfo.packageName != packageName && it.activityInfo.applicationInfo.uid%100000>=10000 }
-    .map {TargetApp(it.activityInfo.packageName,it.loadLabel(packageManager).toString(),it.activityInfo.packageName==calculator)}
+    .map {
+      val id=it.activityInfo.packageName
+      TargetApp(id,it.loadLabel(packageManager).toString(),id==calculator,id==music)
+    }
     .distinctBy { it.packageId }.sortedBy { it.title }
 }
 

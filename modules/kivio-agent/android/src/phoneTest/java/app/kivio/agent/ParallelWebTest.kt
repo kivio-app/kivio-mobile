@@ -1,5 +1,11 @@
 package app.kivio.agent
 
+import java.util.concurrent.CopyOnWriteArrayList
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -20,6 +26,48 @@ class ParallelWebTest {
   private fun response(vararg rows:JSONObject)=JSONObject().put("extract_id","extract_1")
     .put("errors",JSONArray()).put("results",JSONArray(rows.toList()))
   private fun rpc(vararg rows:JSONObject)=packet(response(*rows)).toString()
+
+  @Test fun onePublicRequestServesIndependentQuestionsWithoutSharingTheirScope(){
+    val calls=CopyOnWriteArrayList<Request>()
+    val second="https://archive.dev/records"
+    val excluded="https://outside.dev/records"
+    val results=JSONArray().put(row()).put(row(second)).put(row(excluded))
+    val raw=packet(JSONObject().put("search_id","search_1").put("results",results)).toString()
+    val client=OkHttpClient.Builder().addInterceptor{chain->
+      calls.add(chain.request())
+      Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200)
+        .message("fixture").body(raw.toResponseBody()).build()
+    }.build()
+    val route=SearchRoute.indexes(SearchRoute.Engine.PARALLEL,SearchRoute.Engine.BING)
+    val words="Mira release"
+    fun scoped(host:String)=PublicSearch.planned(
+      GoalStep("search","网页",words,"local review $host",requiredSite=host),"核实公开发行资料")
+    val a=scoped("docs.mira.dev")
+    val b=scoped("archive.dev")
+    try{
+      val lookup=PublicLookup(client,5000,route)
+      val pages=lookup.discover(listOf(a,b,a.copy(objective="separate local review")))
+      assertEquals(listOf(url,second,url),pages.map{it.hits.single().url})
+      assertEquals(listOf(a.text,b.text,a.text),pages.map{it.term})
+      assertEquals(1,calls.size)
+      assertNull(route.discovered(excluded))
+      assertNull(route.indexed(excluded))
+      for(q in listOf(a,b))assertEquals(SearchRoute.Engine.BING,route.unusedIndex(q))
+      val args=JSONObject(okio.Buffer().also{calls.single().body!!.writeTo(it)}.readUtf8())
+        .getJSONObject("params").getJSONObject("arguments")
+      assertEquals(words,args.getString("objective"))
+      assertEquals(words,args.getJSONArray("search_queries").getString(0))
+      val review=PublicLookup(client,5000,route)
+      assertEquals(second,review.discover(listOf(b)).single().hits.single().url)
+      assertTrue(review.discover(listOf(a.copy(siteDenied=true))).single().hits.isEmpty())
+      assertEquals(1,calls.size)
+      route.stop(SearchRoute.PARALLEL_HOST,PublicLookup.Failure.CHALLENGE)
+      assertTrue(review.discover(listOf(a)).single().hits.isEmpty())
+      assertEquals(1,calls.size)
+      assertEquals(url,PublicLookup(client,5000,SearchRoute.global()).discover(listOf(a)).single().hits.single().url)
+      assertEquals(2,calls.size)
+    }finally{client.dispatcher.executorService.shutdownNow();client.connectionPool.evictAll()}
+  }
 
   @Test fun searchKeepsOnlyBoundedUniquePublicPreviews(){
     val rows=JSONArray().put(row()).put(row()).put(row("http://mira.dev/"))

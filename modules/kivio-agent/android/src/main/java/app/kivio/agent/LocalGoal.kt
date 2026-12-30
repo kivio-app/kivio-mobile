@@ -413,7 +413,7 @@ internal object LocalGoal {
         when(val surface=checkSurface()){
           "查阅"->{
             require(named)
-            one(app(name,false,"background"))
+            one(app(name,false,"background").copy(value="inspect"))
           }
           "前台","后台"->if(read)one(GoalStep("ask",value=if(english)"What should I look for in $name?" else "想让我在 ${name} 里查看什么？"))
             else one(app(name,true,if(surface=="前台")"visible" else "background"))

@@ -21,6 +21,63 @@ internal object AppNames {
   private val plain=Regex("""[a-zA-Z\p{IsHan} ]+""")
   private val packageName=Regex("""[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+""")
   private val generic=setOf("android","mobile","apps","free","best","system","local","today","daily","live","global")
+  private val compound=Regex("""(?<![a-z0-9_.@#-])([a-z]{4,32})[ \u3000]+("""+
+    categories.joinToString("|"){it.first}+""")(?![a-z0-9_-])""",RegexOption.IGNORE_CASE)
+
+  /** A launcher can omit the publisher or translate the product category.
+   * A package fragment alone is never sufficient to establish an alias. */
+  fun qualified(app:TargetApp,name:String):Boolean{
+    val hit=compound.matchEntire(name)?:return false
+    val brand=hit.groupValues[1].lowercase()
+    if(brand in generic || app.packageId.split('.').getOrNull(1)!=brand)return false
+    val category=parse(name)?.category?:return false
+    if(!TaskRouter.knownHandler(category,app))return false
+    val title=parse(app.title)?:return false
+    return title.category==category && title.edition.isEmpty() &&
+      (title.brand.isEmpty() || title.brand==brand)
+  }
+
+  // An installed one-word title can also be the publisher part of a
+  // longer name. A second launcher overlapping the remaining word makes
+  // the short title ambiguous, not permission to open either package.
+  private val paired=Regex("""(?<![a-zA-Z0-9_.@#-])([A-Z][a-zA-Z0-9]{2,30}) +([A-Z][a-zA-Z0-9]{2,30})(?![a-zA-Z0-9_-])""")
+  private fun overlap(hit:MatchResult,apps:List<TargetApp>):List<TargetApp>{
+    if(compound.matches(hit.value) || apps.none{it.title.equals(hit.groupValues[1],true)})return emptyList()
+    val prefix=hit.groupValues[2]+" "
+    return apps.filter{it.title.startsWith(prefix,true)}
+  }
+
+  fun compounds(prompt:String,apps:List<TargetApp>):List<String>{
+    val text=AgentContext.appText(prompt)
+    val pairedTitles=paired.findAll(text).filter{overlap(it,apps).isNotEmpty()}
+    val qualifiedTitles=compound.findAll(text).filter{hit->
+      val prefix=hit.groupValues[1]
+      // A full launcher name takes precedence. Otherwise a category can
+      // itself be the requested operation, with its object following it.
+      // Do not veto an exact launcher match on that inferred name alone.
+      if(apps.any{it.title.equals(hit.value,true) || qualified(it,hit.value)})return@filter true
+      val operation=parse(hit.groupValues[2])?.category=="search" &&
+        text.substring(hit.range.last+1).trimStart().firstOrNull()?.isLetterOrDigit()==true
+      !operation && apps.any{it.title.equals(prefix,true)}
+    }
+    return (qualifiedTitles+pairedTitles).map{it.value}.distinctBy{it.lowercase()}.take(2).toList()
+  }
+
+  fun abbreviated(full:String,wanted:String):Boolean{
+    if(full.equals(wanted,true))return false
+    val category=parse(full)?.category
+    return AgentContext.namedApp(full,wanted) || category!=null &&
+      categories.any{it.second==category && it.first.equals(wanted,true)}
+  }
+  // Existing publisher and edition evidence vetoes a proposed capability.
+  // Never use these fragments to infer a capability from the user's text.
+  fun conflicts(name:String,labels:List<String>):Boolean{
+    val parsed=parse(name)?:return true
+    if(parsed.edition.isNotEmpty())return true
+    val category=parsed.category?:return false
+    return labels.none{parse(it)?.category==category} ||
+      parsed.brand !in generic && letters.matches(parsed.brand)
+  }
   private data class Name(val full:String,val brand:String,val category:String?,val edition:String)
   private fun parse(raw:String):Name?{
     if(raw.length !in 2..48 || !LookupTarget.accepts(raw) || packageName.matches(raw) ||
@@ -56,6 +113,7 @@ internal object AppNames {
    * packages. No fuzzy match, prefix or shortened version authorizes a launch. */
   fun candidates(name:String,apps:List<TargetApp>,romanize:(String)->String):List<TargetApp>{
     val wanted=parse(name)?:return emptyList()
+    val overlaps=paired.findAll(name).flatMap{overlap(it,apps)}.distinct().toList()
     val cache=mutableMapOf<String,String>()
     fun sound(s:String)=cache.getOrPut(s){spelling(s,romanize)}
     fun same(a:String,b:String)=a==b || sound(a).let{it.isNotEmpty() && it==sound(b)}
@@ -63,6 +121,7 @@ internal object AppNames {
       val actual=parse(app.title)?:return null
       if(name.equals(app.title,true))return 0
       if(actual.full==wanted.full)return 1
+      if(app in overlaps)return 4
       if(wanted.brand.isBlank())return null
       if(wanted.category!=null){
         if(wanted.category!=actual.category || !same(wanted.brand,actual.brand))return null

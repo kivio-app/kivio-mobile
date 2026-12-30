@@ -61,7 +61,7 @@ internal class WakeConversation {
        window.target.profile!=current.profile)return forget()
     if(history(window,current,last)==null)forget()
     dialogue.put(pair)
-    while(dialogue.length()>16 || MemoryShelf.bytes(dialogue.toString())>RecentDialogue.MAX_BYTES)dialogue.remove(0)
+    while(dialogue.length()>16 || MemoryShelf.bytes(dialogue.toString())>24_000)dialogue.remove(0)
     previous=record
     owner=current
   }

@@ -71,7 +71,23 @@ class ReleaseGapTest {
       val packet=JSONObject(input)
       reviews.add(packet)
       if(modelRead && reviews.size==1)return """{"tool":"read_source","source_ids":[1,2]}"""
-      return if(decline)"{}" else packet.optJSONObject("candidate")?.toString()?: """{"use":[1]}"""
+      assertFalse(packet.optBoolean("selectionOnly"))
+      if(decline)return "{}"
+      packet.optJSONObject("candidate")?.let{return it.toString()}
+      val rows=packet.getJSONArray("sources")
+      val sources=(0 until rows.length()).map{rows.getJSONObject(it)}
+      if(sources.any{it.optString("lastReadIssue")=="DOCUMENT_RESTRICTED"})return "{}"
+      val copy=sources.firstOrNull{it.optBoolean("canExtract")}
+      if(copy!=null)return JSONObject().put("tool","read_source").put("source_id",copy.getInt("id"))
+        .put("mode","extract").toString()
+      packet.optJSONArray("suggestedReads")?.let{ids->
+        return if(ids.length()==1)JSONObject().put("tool","read_source").put("source_id",ids.getInt(0)).toString()
+          else JSONObject().put("tool","read_source").put("source_ids",ids).toString()
+      }
+      if(packet.has("suggestedQuery"))return JSONObject().put("tool","search_web")
+        .put("query",packet.getString("suggestedQuery")).toString()
+      if(packet.optBoolean("canSwitchIndex"))return """{"tool":"search_web","fallback":true}"""
+      return "{}"
     }
     fun run(remaining:Int=AgentContext.MAX_REPLANS):PublicPage{
       val rows=listOf(if(modelRead)a.copy(label="First release") else a,b.copy(label="Exa · "+b.label))+
@@ -86,7 +102,7 @@ class ReleaseGapTest {
     }
   }
 
-  @Test fun aRefinementMayEchoOnlyTheSamePublicSiteAndGroundedKeys(){
+  @Test fun anAlternativeQueryCanFindAnArchiveButDoesNotChangeTheRequestedVersions(){
     val packet=JSONObject().put("canQuery",true).put("remaining",1)
       .put("sources",org.json.JSONArray()).put("site",site).put("originalQuery",q.text)
     val owner=ModelResearch.Budget(listOf(q),goal.replace("Northwood","North.wood")).Objective(q)
@@ -98,14 +114,22 @@ class ReleaseGapTest {
     val words="Northwood 1.4.1 history"
     assertEquals(words,decode("site:$site $words"))
     assertEquals("\"v1.4.1\"",decode("site:$site \"v1.4.1\""))
-    assertNull(decode("site:$site 1.4.2"))
-    assertNull(decode("site:$site 1.4.1 other"))
+    for(terms in listOf("1.4.2","1.4.1 other","Northwood 1.4.2 history","Another 1.4.1 history")){
+      assertEquals(terms,decode(terms))
+      assertEquals(terms,decode("site:$site $terms"))
+    }
     assertEquals(words,decode("North.wood 1.4.1 history site:$site"))
     assertNull(decode("site:another.dev $words"))
     assertNull(decode("site:$site site:$site $words"))
     assertNull(decode("site:$site $words",true))
-    assertNull(decode("site:$site Northwood 1.4.2 history"))
-    assertNull(decode("site:$site Another 1.4.1 history"))
+    val different=c.copy(label="Northwood 1.4.2",url="https://$site/log/v1.4.2",
+      body="Northwood 1.4.2 released on 2021-08-06.")
+    fun coverage(last:PublicHit)=GoalCoverage.public(goal,listOf(a,last).map{
+      PublicPage(q.source,it.label,listOf(it),selectedByModel=true,requiredSite=site)
+    })
+    assertEquals(setOf("1.4.1"),coverage(different).missing.map{it.version}.toSet())
+    assertFalse(coverage(a).complete)
+    assertTrue(coverage(c.copy(label="Northwood 1.4.1")).complete)
     assertNull(decode("site:$site Northwood 1.4.1 https://another.dev"))
     assertNull(decode("site:$site Northwood 1.4.1 me@example.org"))
   }
@@ -134,8 +158,10 @@ class ReleaseGapTest {
     assertTrue(r.terms.isEmpty() && r.copies.isEmpty())
     assertTrue(GoalEvidence(goal).apply{add(selected)}.coverage().complete)
     assertEquals(setOf(a.url,c.url),selected.hits.map{it.url}.toSet())
-    assertEquals(3,r.reviews.single().getJSONArray("sources").length())
-    assertEquals(1,r.reviews.size)
+    assertEquals(3,r.reviews.last().getJSONArray("sources").let{rows->
+      (0 until rows.length()).count{rows.getJSONObject(it).has("body")}
+    })
+    assertEquals(2,r.reviews.size)
   }
   @Test fun oneNarrowQueryCanOnlyUseApprovedWordsAndOneNewReceipt(){
     val r=Reader()
@@ -143,13 +169,13 @@ class ReleaseGapTest {
     assertEquals(listOf("site:$site Northwood \"1.4.1\" release date"),r.terms)
     assertEquals(listOf(listOf(a.url,b.url),listOf(c.url)),r.reads)
     assertTrue(GoalEvidence(goal).apply{add(selected)}.coverage().complete)
-    assertEquals(1,r.reviews.size)
+    assertEquals(3,r.reviews.size)
   }
   @Test fun reviewerAndInitialReaderResolveTheSameMissingFieldBeforeSelecting(){
     val r=Reader(existing=true,modelRead=true)
     val selected=r.run()
     assertEquals(listOf(listOf(a.url,b.url),listOf(c.url)),r.reads)
-    assertEquals(2,r.reviews.size)
+    assertEquals(3,r.reviews.size)
     assertTrue(r.terms.isEmpty())
     assertTrue(GoalEvidence(goal).apply{add(selected)}.coverage().complete)
   }
@@ -215,7 +241,9 @@ class ReleaseGapTest {
       assertEquals(listOf(false),r.switched)
       assertEquals(setOf(a.url,c.url),selected.hits.map{it.url}.toSet())
       assertTrue(GoalEvidence(goal).apply{add(selected)}.coverage().complete)
-      assertEquals(1,r.reviews.size)
+      assertEquals(3,r.reviews.size)
+      assertEquals(2,r.reviews[1].getJSONArray("suggestedReads").length())
+      assertTrue(r.reviews.last().has("candidate"))
     }
   }
   @Test fun repeatedOrIrrelevantHitsUseOnlyTheSamePublicWordsOnOneUnusedIndex(){
@@ -305,6 +333,7 @@ class ReleaseGapTest {
     assertTrue(r.terms.isEmpty() && r.copies.isEmpty())
     val declined=Reader(decline=true)
     assertFalse(declined.run().verified)
-    assertEquals(1,declined.terms.size)
+    assertTrue(declined.terms.isEmpty())
+    assertEquals(1,declined.reviews.size)
   }
 }

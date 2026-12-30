@@ -114,6 +114,60 @@ internal data class TaskSources private constructor(
     return (rows+listOf(supplement,device,note)).filter{it.isNotBlank()}.distinct().joinToString("\n\n")
   }
 
+  // Evidence has a lifetime independent of task success. A mixed read
+  // is not a phone receipt and cannot be joined again or authorize actions.
+  class JoinedRead(val displayed:String,val answer:String,val complete:Boolean,val usesDevice:Boolean,
+                   private val states:List<String>):RunTrace.ReadEvidence {
+    fun matches(row:JSONObject,steps:JSONArray)=row.opt("text")==displayed &&
+      steps.length()==states.size && states.indices.all{i->steps.optJSONObject(i)?.opt("state")==states[i]}
+  }
+  private fun Row.visibleText(english:Boolean)=RecentDialogue.safeQuestion(summary(english).lineSequence()
+    .filterNot{it==url || it.trim().startsWith("https://")}.joinToString("\n"))
+
+  // The host has already isolated one inspection and independent public reads.
+  // Project each completed result from the same material used for display.
+  // Neither failed output nor the raw search packet is a source of facts.
+  fun joinRead(proof:RunTrace.ReadEvidence?,device:String,english:Boolean,deviceDone:Boolean,
+               deviceSteps:JSONArray):JoinedRead?{
+    if(deferred || proof is JoinedRead || deviceSteps.length()!=1)return null
+    val step=deviceSteps.optJSONObject(0)?:return null
+    val state=step.optString("state")
+    if(state !in setOf("done","pending","active") || (state=="done")!=deviceDone)return null
+    val complete=verified && deviceDone
+    if(complete && (pages.isEmpty() || gap.isNotBlank() || pages.any{!it.done}))return null
+    val parts=mutableListOf<String>()
+    for(row in pages){
+      if(!row.done)continue
+      val excerpt=row.visibleText(english)
+      if(excerpt==null){
+        if(complete)return null
+        continue
+      }
+      if(excerpt !in parts)parts+=excerpt
+    }
+    if(deviceDone){
+      if(proof !is RunTrace.VerifiedRead || device.isBlank())return null
+      parts+=RecentDialogue.readText(MobilePresentation.present(device).body)?.value?:return null
+    }
+    if(parts.isEmpty())return null
+    if(!complete)parts.add(0,when {
+      deviceDone && english->"Only verified results follow. Public research was incomplete."
+      deviceDone->"仅保留已核实的结果，公开资料未全部查到。"
+      english->"Only verified public results follow. The device observation was not verified."
+      else->"仅保留已核实的公开资料，手机查阅未完成。"
+    })
+    var room=RecentDialogue.SAFE_TEXT_LIMIT-2*(parts.size-1)
+    if(room<parts.size)return null
+    val answer=if(parts.sumOf{it.length}<=room)parts.joinToString("\n\n") else parts.mapIndexed{i,part->
+      val excerpt=RecentDialogue.excerpt(part,room/(parts.size-i))
+      room-=excerpt.length
+      excerpt
+    }.joinToString("\n\n")
+    val expected=steps(JSONArray().put(step),english)
+    return JoinedRead(report(device,english),answer,complete,deviceDone,
+      List(expected.length()){expected.getJSONObject(it).getString("state")})
+  }
+
   // For an already synthesized answer, never append the same evidence twice.
   fun finish(device:String,english:Boolean)=if(verified)device else report(device,english)
 
@@ -186,6 +240,21 @@ internal data class TaskSources private constructor(
         }
         if(candidate!=null)return Row(page.source,page.term,false,compact(page.reason),
           ResearchReview.excerpt(candidate.snippet.removePrefix("Exa 摘要 · "),220),candidate.url)
+      }
+      // Retain the actual decision from the review. A page can have several
+      // hits, and the selected passage need not be in the first window.
+      if(page.verified && page.selectedByModel && !versionOnly){
+        val selected=page.hits.mapNotNull{hit->
+          val link=SourceCitations.link(page.source,hit)?.getString("url")?:return@mapNotNull null
+          val read=hit.passages?:return@mapNotNull null
+          val quotes=read.selected(hit)
+          if(quotes.isEmpty())null else quotes.joinToString(" … ") to link
+        }.distinct()
+        if(selected.isNotEmpty()){
+          val (last,link)=selected.last()
+          val brief=(selected.dropLast(1).map{(text,url)->"$text\n$url"}+last).joinToString("\n")
+          return Row(page.source,page.term,true,"",brief,link)
+        }
       }
       val hit=page.hits.firstOrNull{it.currentVersion!=null && it.currentVersion in ReleaseEvidence.versions(it.body)}
         ?:page.hits.firstOrNull{it.body.isNotBlank()}?:page.hits.firstOrNull()

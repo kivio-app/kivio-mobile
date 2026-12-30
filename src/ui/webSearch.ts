@@ -30,6 +30,7 @@ export function webSearchChoices(view: View, t: Translate) {
     { value: 'auto', title: t('自动', 'Automatic'), sub: t('Parallel 优先，按需换源', 'Parallel first, with fallbacks') },
     { value: 'cn', title: t('国内搜索', 'Mainland China'), sub: t('优先使用必应国内版', 'Bing China first') },
     { value: 'global', title: t('全球搜索', 'Global search'), sub: t('优先使用 Parallel', 'Parallel first') },
+    { value: 'exa', title: t('Exa 优先', 'Exa first'), sub: t('按需改用 Parallel 或必应国内版', 'Fall back to Parallel or Bing China as needed') },
   ]
   const services = (view.webServices || []).flatMap(({ profile, engine }) => {
     const item = view.profiles.find((p) => p.id === profile)

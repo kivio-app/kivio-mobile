@@ -26,7 +26,7 @@ class ModelPacketTest {
     }
     val result=ModelResearch(query,engine,budget,{true}){_,_->}
       .run(PublicPage(query.source,query.text,hits))
-    assertEquals(0,budget.remaining())
+    assertEquals("Local reads do not consume network calls",tools,budget.remaining())
     return result
   }
 
@@ -35,7 +35,8 @@ class ModelPacketTest {
     var calls=0
     val answer=review(docs){packet->
       calls++
-      assertTrue(packet.getBoolean("selectionOnly"))
+      assertEquals(0,packet.getInt("remaining"))
+      assertFalse(packet.getBoolean("canQuery"))
       val sources=packet.getJSONArray("sources")
       assertEquals(docs.size,sources.length())
       var total=0
@@ -73,17 +74,19 @@ class ModelPacketTest {
       assertFalse("真实但未展示" in packet.getJSONArray("sources").getJSONObject(0).getString("body"))
       """{"use":[{"id":1,"quote":"真实但未展示"}]}"""
     }
-    assertTrue(result.verified)
-    assertTrue(result.hits.single().passages?.saved.isNullOrEmpty())
+    assertFalse(result.verified || result.selectedByModel)
+    assertTrue(result.hits.all{it.passages?.saved.isNullOrEmpty()})
   }
 
   @Test fun theLastLocalReadKeepsItsQuoteAndTailWithoutShowingAnUnseenPassage(){
-    val doc=article(1).copy(body="甲".repeat(1450)+"已查看的结论"+"乙".repeat(1500),
+    val doc=article(1).copy(body="已查看的结论"+"甲".repeat(1450)+"乙".repeat(1500),
       remainingText="跳过的章节".padEnd(2500,'丙')+"细节".padEnd(2450,'丁')+"最终结论")
     var calls=0
     val answer=review(listOf(doc)+(2..8).map(::article),1){packet->
       calls++
-      if(!packet.optBoolean("selectionOnly")){
+      assertEquals(1,packet.getInt("remaining"))
+      if(calls==1){
+        assertTrue("已查看的结论" in packet.getJSONArray("sources").getJSONObject(0).getString("body"))
         """{"readMore":{"id":1,"find":"最终结论","keep":"已查看的结论"}}"""
       }else{
         val rows=packet.getJSONArray("sources")

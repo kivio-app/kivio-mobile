@@ -26,16 +26,39 @@ internal object TaskRouter {
   // Check the transport boundary only. The model already has the whole request,
   // including quoted negatives and constraints such as "do not interrupt me".
   fun accepts(text:String)=text.trim().length in 1..8000 && '\u0000' !in text
+  private fun Skill.preferred(app:TargetApp)=
+    id=="calculator" && app.defaultCalculator || id=="music" && app.defaultMusic
+  private fun Skill.matches(app:TargetApp)=preferred(app) || app.packageId in packages ||
+    labels.any{it.equals(app.title,true)}
   private fun find(skill:Skill,apps:List<TargetApp>):TargetApp?{
-    if(skill.id=="calculator")return CalculatorGoal.resolve(apps)
+    apps.singleOrNull{skill.preferred(it)}?.let{return it}
     // A capability is not permission to pick an arbitrary social account.
     // The planner can still bind an explicit platform when several exist.
     if(skill.id=="social")return apps.singleOrNull{it.packageId in skill.packages}
-    val known=skill.packages.firstNotNullOfOrNull{id->apps.singleOrNull{it.packageId==id}}
-    return known?:apps.singleOrNull{a->skill.labels.any{it.equals(a.title,true)}}
+    // A package's position in the catalogue cannot resolve an ambiguity.
+    return apps.singleOrNull{skill.matches(it)}?.takeIf{it.packageId in skill.packages}
+  }
+  // A localized category selected by the model is an identity only if
+  // exactly one installed handler agrees. Never assign by package priority,
+  // a suffix, or a branded alias. Social labels can themselves be brands.
+  fun uniqueReadHandler(name:String,apps:List<TargetApp>,capability:String?=null):TargetApp?{
+    val skill=skills.singleOrNull{if(capability==null)it.labels.first().equals(name,true) else it.id==capability}?:return null
+    if(skill.id=="social" || skill.id=="mail" || apps.any{it.title.equals(name,true)})return null
+    if(capability!=null && (AppNames.conflicts(name,skill.labels) ||
+        skills.any{it.labels.any{label->label.equals(name,true)}} ||
+        bind(name,apps,name)!=null))return null
+    val app=apps.singleOrNull{skill.matches(it)}?:return null
+    if(!skill.preferred(app) && app.packageId !in skill.packages || MessageChannel.aliases.any{it.packageId==app.packageId} ||
+        options(listOf(app.title),apps).singleOrNull()!=app.title || bind(app.title,apps,app.title)!=app ||
+        bind(skill.id,apps,skill.id)!=app)return null
+    return app
   }
   /** The non-UI routing request sees only this vocabulary and the user's goal. */
   fun capabilities(apps:List<TargetApp>)=skills.filter{find(it,apps)!=null}.map{it.id}
+  // Match only the capability already selected for the independent read.
+  // Localized names come from the same catalogue as the actual binding.
+  fun mentionsCapability(text:String,target:String)=skills.singleOrNull{it.id.equals(target,true)}
+    ?.labels?.any{AgentContext.namedApp(text,it)}==true
   fun knownHandler(id:String,app:TargetApp)=skills.any{it.id==id && app.packageId in it.packages}
   fun description(id:String)=when(id){
     "clock" -> "闹钟、时间、计时"
@@ -62,8 +85,16 @@ internal object TaskRouter {
   fun bind(target:String,apps:List<TargetApp>,prompt:String):TargetApp?{
     val wanted=target.trim()
     if(wanted.isEmpty() || AgentContext.qualifiedApps(prompt,wanted).isNotEmpty())return null
+    if(!wanted.equals(prompt,true) && AppNames.compounds(prompt,apps).any{AppNames.abbreviated(it,wanted)})return null
     val generic=skills.singleOrNull{it.id==wanted.lowercase()}
-    if(generic!=null)return find(generic,apps)
+    if(generic!=null){
+      // A literal launcher name can still be selected when a generic
+      // capability is unavailable or ambiguous. It must be in the request.
+      if(generic.id!="social" && generic.id!="mail" && AgentContext.namedApp(prompt,wanted) &&
+          apps.any{it.title.equals(wanted,true)})
+        return apps.singleOrNull{it.title.equals(wanted,true)}
+      return find(generic,apps)
+    }
     // Only resolve a model-supplied literal name if the user actually named it.
     // Neither packages nor a complete inventory leave the phone.
     MessageChannel.from(wanted)?.let { channel->
@@ -77,6 +108,21 @@ internal object TaskRouter {
     val direct=apps.filter{it.title.equals(wanted,true) || NavigationGoal.alias(it,wanted)}
     if(direct.isNotEmpty())return direct.singleOrNull()
     return null
+  }
+
+  // Keep the literal full name on the route. A prefix and a translated
+  // category cannot independently authorize two different applications.
+  fun readNames(prompt:String,apps:List<TargetApp>,eligible:List<Pair<String,String>>):List<Pair<String,String>>{
+    if(prompt.isBlank())return eligible
+    val names=AppNames.compounds(prompt,apps)
+    if(names.isEmpty())return eligible
+    val name=names.singleOrNull()?:return emptyList()
+    val rest=prompt.replace(name," ",ignoreCase=true)
+    if(eligible.any{AgentContext.namedApp(rest,it.second)})return emptyList()
+    val app=bind(name,apps,prompt)?:return emptyList()
+    if(eligible.none{it.first==app.packageId} || !MessageChannel.validLabel(name) ||
+        MessageChannel.from(name)!=null || !NavigationGoal.safe(name))return emptyList()
+    return listOf(app.packageId to name)
   }
 
   // A model checks the names it supplied. Do not substitute the launcher
@@ -162,7 +208,7 @@ internal object TaskRouter {
         choices.size==1->if(english)"Did you mean “${choices.single().name}”?" else "你指的是「${choices.single().name}」吗？"
         else->if(english)"Which app should I use?" else "用哪个应用继续？"
       }
-      return TaskHelp(title,detail,if(english)"App name" else "补充应用名称",choices=choices)
+      return TaskHelp(title,detail,if(english)"App name" else "补充应用名称",choices=choices,appSlot=true)
     }
     return null
   }

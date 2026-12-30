@@ -9,6 +9,19 @@ pub(super) struct Observation {
     pub system: String,
     pub input: String,
     pub image: Option<String>,
+    // Already projected by the host for this chat and model. Separate
+    // from the observation, so it cannot displace sources or tool receipts.
+    #[serde(default)]
+    pub conversation: Vec<ImportedTurn>,
+}
+
+pub(super) fn observation_history(
+    system: String,
+    conversation: Vec<ImportedTurn>,
+) -> Result<Vec<RuntimeMessage>, &'static str> {
+    let mut history = imported_history(conversation).map_err(|_| "context")?;
+    history.insert(0, RuntimeMessage::system(system));
+    Ok(history)
 }
 
 // Local scheduling metadata, never a provider option or part of the prompt.
@@ -40,21 +53,6 @@ impl ModelRuntime for Buffered {
             call.metadata,
         );
         LanguageModelProvider::generate(&self.0, request)
-    }
-}
-
-struct TaskPolicy(String);
-impl SessionPolicy for TaskPolicy {
-    fn prepare_request<'a>(
-        &'a mut self,
-        _: RunSnapshot<'a>,
-        call: &'a mut ModelCall,
-        _: AgentRunHandle,
-    ) -> PolicyFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            call.history.push(RuntimeMessage::system(self.0.clone()));
-            Ok(())
-        })
     }
 }
 
@@ -144,9 +142,8 @@ pub(super) async fn timed_plan(
     text_step(obs, stop, 4096, budget).await
 }
 
-// The host scopes each research child to one public query and its evidence.
-// No conversation, tools, screen image or durable transcript are shared with
-// the agent controlling the phone. A retry gets a fresh SDK session.
+// The host supplies only the owner's text exchanges and public observations.
+// Each retry has a fresh SDK session without device tools or a screen.
 #[cfg(not(target_os = "ios"))]
 pub(super) async fn research(obs: Observation, stop: &Notify) -> Result<Value, &'static str> {
     if obs.image.is_some()
@@ -193,6 +190,7 @@ pub(super) fn normalize_bounded_error(err: &'static str) -> &'static str {
 
 pub(super) async fn review_memory(obs: Observation) -> Result<Value, &'static str> {
     if obs.image.is_some()
+        || !obs.conversation.is_empty()
         || obs.input.is_empty()
         || obs.input.len() > 8192
         || obs.system.is_empty()
@@ -226,14 +224,15 @@ async fn run_step(
     budget: Option<Duration>,
     report: impl FnOnce(AgentRunError) -> &'static str,
 ) -> Result<Value, &'static str> {
+    let history = observation_history(obs.system, obs.conversation)?;
     let Online {
         runtime,
         model,
         effort,
     } = online(obs.provider, true)?;
     let meter = stats::Meter::default();
-    let mut config =
-        AgentSessionConfig::new(meter.wrap(runtime), &model).with_policy(TaskPolicy(obs.system));
+    let mut config = AgentSessionConfig::new(meter.wrap(runtime), &model);
+    config.history = history.into();
     config.limits.timeout = Some(Duration::from_secs(60));
     config.limits.max_model_steps = std::num::NonZeroU32::new(1);
     config.options.thinking_enabled = true;

@@ -92,16 +92,25 @@ internal object AssistantTasks {
   fun appMatches(c:Context,names:List<String>):Map<String,List<String>> =
     LauncherNames.matches(c,names).mapValues{(_,apps)->apps.map{it.title}}
   fun confirmedApp(c:Context,name:String):String?=LauncherNames.confirmed(c,name)
-  fun readApps(c:Context):List<Pair<String,String>>{
+  fun mentionsCapability(text:String,target:String)=TaskRouter.mentionsCapability(text,target)
+  fun readCapability(c:Context,name:String,id:String):String?=LauncherNames.confirmed(c,name,id)
+  fun readApps(c:Context,prompt:String=""):List<Pair<String,String>>{
     val apps=c.launchers().filter{ClickService.permitted(it.packageId)}
+    // Only a local label (including a qualified alias) or a permitted
+    // default player can bind a contextual app tool. Avoid resolving the
+    // entire launcher catalogue for ordinary follow-up messages.
+    val namedOnly=prompt.isNotBlank() && AppNames.compounds(prompt,apps).isEmpty()
+    val player=if(namedOnly)TaskRouter.bind("music",apps,prompt)?.packageId else null
     val counts=apps.groupingBy{it.title.lowercase()}.eachCount()
-    return apps.filter{app->
+    val eligible=apps.filter{app->
       val name=app.title
+      (!namedOnly || player==app.packageId || prompt.contains(name,true)) &&
       counts[name.lowercase()]==1 && name.length<=48 && MessageChannel.validLabel(name) &&
         MessageChannel.from(name)==null && MessageChannel.aliases.none{it.packageId==app.packageId} &&
         !TaskRouter.knownHandler("mail",app) && NavigationGoal.safe(name) && ScreenPrivacy.scrub(name)==name &&
         !ScreenPrivacy.sensitiveCaption.containsMatchIn(name) && TaskRouter.bind(name,apps,name)==app
     }.map{it.packageId to it.title}
+    return TaskRouter.readNames(prompt,apps,eligible)
   }
   fun readApp(c:Context,target:String,prompt:String)=TaskRouter.bind(target,
     c.launchers().filter{ClickService.permitted(it.packageId)},prompt)?.packageId

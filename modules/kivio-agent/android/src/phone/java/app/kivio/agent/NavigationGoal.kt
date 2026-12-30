@@ -1,6 +1,6 @@
 package app.kivio.agent
 
-data class TargetApp(val packageId:String,val title:String,val defaultCalculator:Boolean=false)
+data class TargetApp(val packageId:String,val title:String,val defaultCalculator:Boolean=false,val defaultMusic:Boolean=false)
 
 /** Resolve a literal app alias only after model selection. Exact package names
  * prevent unrelated apps from claiming a well-known app's alias. */
@@ -15,7 +15,7 @@ internal object NavigationGoal {
     "com.google.android.documentsui" to listOf("文件管理器","文件","Files")
   )
   fun alias(packageId:String,name:String)=aliases[packageId]?.any{it.equals(name,true)}==true
-  fun alias(app:TargetApp,name:String)=alias(app.packageId,name)
+  fun alias(app:TargetApp,name:String)=alias(app.packageId,name) || AppNames.qualified(app,name)
   private val groups=listOf(
     listOf("秒表","Stopwatch"),listOf("计时器","倒计时","Timer","Timers"),
     listOf("闹钟","Alarm","Alarms"),listOf("时钟","Clock","世界时钟"),
@@ -28,8 +28,7 @@ internal object NavigationGoal {
     listOf("设置","Settings"),listOf("菜单","Menu","Open navigation drawer","Show roots","Navigation drawer","显示根目录"),
     listOf("返回","Navigate up","Back","向上导航"),listOf("帮助","Help")
   )
-  private val forbidden=Regex("发出|发布|开启权限|保存|充值|拨打|更新|重置|退出|签名|清除|交易|购买|关注|红包|解锁|账号|账户|扫码|登录|授权|同意|提交|确定|标记|转发|付款|下单|退款|订阅|支付|转账|删除|清空|卸载|发送|允许|确认|密码|验证码|安装|分享|添加联系人|密码管理|复制密钥|批准|approve|reset|account|authenticat|private|remove|buy|post|proceed|agree|submit|log ?in|sign ?in|unlock|subscribe|save|security|privacy|call|clear|^ok$|payment|password|confirm|grant|allow|accept|send|purchase|delete|install|transfer|checkout|\\bpay\\b|\\bshare\\b|\\botp\\b",RegexOption.IGNORE_CASE)
-  fun safe(value:String)=!forbidden.containsMatchIn(value)
+  fun safe(value:String)=NavigationSafety.safe(value)
   fun names(step:String)=(listOf(step)+groups.firstOrNull{g->g.any{it.equals(step,true)}}.orEmpty()).distinctBy{it.lowercase()}
   // These are desired outcomes, not a queue of clicks. A destination can require
   // zero clicks, opening a navigation drawer, scrolling or a model decision.
@@ -41,7 +40,8 @@ internal data class Control(
   val bounds:String,val kind:String,val context:String="",val fileZone:String="",
   val inCollection:Boolean=false,val imeSearch:String="",
   val title:String="", val detail:String="", val section:String="",val clockTab:Boolean=false,
-  val clockTitle:String="",val granular:Boolean=false,val shortSwipe:Boolean=false
+  val clockTitle:String="",val granular:Boolean=false,val shortSwipe:Boolean=false,
+  val listSlop:Int?=null
 ) {
   fun matches(name:String)=clockTab && clockTitle.isNotBlank() && clockTitle==name ||
     label.equals(name,true)||key.replace('_',' ').equals(name,true)||
@@ -60,7 +60,15 @@ internal data class ObservedPage(
   val nativeStrips:List<ScrollRegion.Strip> = emptyList(),
   val switches:List<SwitchReading> = emptyList(),
   // Local vetoes only. Omitted or disabled controls still occupy pixels.
-  val excludedHits:List<ScreenLine> = emptyList()
+  val excludedHits:List<ScreenLine> = emptyList(),
+  // Exact match to a search this live task issued. Never arbitrary editor text.
+  val lookupEcho:String?=null,
+  // Local provenance only. A native detail label may also occur in a
+  // search control. Do not infer this distinction from deduplicated text.
+  val detailLabels:Set<String> = emptySet(),
+  // Local observation for a system search intent only. It does not
+  // remove the editor/draft veto for typing, navigation or completion.
+  val passiveSearchResults:Boolean=false
 ) {
   // Ignore clocks, animation and bounds for progress. Use full controls for action validation.
   val structure get()=listOf(app,window,selectedTabs,nodes.map{listOf(it.kind,it.key,it.label,it.selected,it.fileZone,it.inCollection,it.clockTab,it.clockTitle)}).hashCode()
@@ -215,7 +223,8 @@ internal data class Decision(val type:String,val id:Int=-1,val value:String="",v
                              val checks:List<TaskEvidence.Claim> = emptyList(),
                              val surveys:Map<Int,PostSurvey.Review> = emptyMap(),
                              val amount:ScrollAmount=ScrollAmount.PAGE,val requestsImage:Boolean=false,val imageBrief:String="",
-                             val visual:VisualNavigation.Target?=null,val subject:SearchSubject?=null){
+                             val visual:VisualNavigation.Target?=null,val subject:SearchSubject?=null,
+                             val requestedInput:Boolean=false){
   val smallScroll get()=amount!=ScrollAmount.PAGE
 }
 

@@ -370,6 +370,24 @@ class PostObservationTest {
     response(editor,trail,gap){state->assertFalse(state.getJSONObject("searchProgress").has("priorPosts"))}
   }
 
+  @Test fun aChangingNeighbourDoesNotEraseTheMatchingCardOrBecomeAReference(){
+    val history=PostAttempts()
+    fun feed(value:String):ObservedPage {
+      val row=listOf("@Bay","3h",value)
+      return results.copy(text=card+row,rows=listOf(card,row))
+    }
+    history.observe(feed("Lumen changed ordering."),goal,false,feed("Lumen improved grouping."))
+    val previous=history.previous(editor,goal,emptyList())
+    assertEquals(listOf(body),previous.map{it.text})
+    assertEquals(author,previous.single().author)
+    assertFalse(previous.single().summary().has("ref"))
+    assertFalse(previous.single().summary().has("openPost"))
+    val otherWindow=PostAttempts()
+    otherWindow.observe(results.copy(window=20),goal,false,results)
+    otherWindow.observe(results,goal,false,results.copy(headings=setOf("Direct messages")))
+    assertTrue(otherWindow.previous(editor,goal,emptyList()).isEmpty())
+  }
+
   @Test fun actualNewEvidenceCanReopenAGapWhileRenumberingCannot(){
     val trail=PageProgress()
     assertTrue(trail.reconsider(response(results,trail,gap)))

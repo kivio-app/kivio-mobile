@@ -32,11 +32,25 @@ internal object LocalReadCoverage {
 
   data class Match(val proof:List<TaskEvidence.Claim>,val missing:List<String>)
 
-  fun namesSubject(request:String,label:String):Boolean {
-    val key=key(plain(label))
-    if(key.length<2 || !simple.matches(key))return false
-    return targets(request).any{it==key || it.startsWith(key) &&
-      (key.last().isIdeographic() || it[key.length]==' ')}
+  /** Retrieve an optional citation, never infer completion. Use an entire
+   * leading field in a table of distinct keys, keeping the original claim.
+   * A key embedded in a longer identifier is not the same object. */
+  fun referencedRow(request:String,visible:List<TaskEvidence.Claim>):TaskEvidence.Claim? {
+    if(visible.size<2 || targets(request).size!=1)return null
+    val goal=plain(request)
+    fun part(c:Char?)=c!=null && (c=='_' || c.isLetterOrDigit() && !c.isIdeographic())
+    val rows=visible.mapNotNull{claim->
+      val text=plain(claim.quote)
+      val label=text.takeWhile{!it.isWhitespace()}
+      if(label.length<2 || label.length==text.length || label.none(Char::isLetterOrDigit))null
+      else label to claim
+    }
+    if(rows.size<2)return null
+    return rows.singleOrNull{(label,_)->
+      val index=goal.indexOf(label)
+      index>=0 && !(part(label.first()) && part(goal.getOrNull(index-1))) &&
+        !(part(label.last()) && part(goal.getOrNull(index+label.length)))
+    }?.second
   }
 
   private fun Char.isIdeographic()=Character.isIdeographic(code)

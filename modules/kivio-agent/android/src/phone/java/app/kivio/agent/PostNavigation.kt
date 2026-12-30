@@ -72,24 +72,11 @@ ask 必须带 reason。需要登录用 auth，权限、隐私或受限用 restri
       raw==PageProgress.NOT_FOUND->GAP
       else->""
     }
-    // "No search input, please take over" describes missing navigation.
-    // An actual user choice, sign-in, private page or grant stays a handoff.
-    // The text is never used as a query or as permission to take any action.
-    private val editor=Regex("""搜索框|搜寻框|搜索栏|输入控件|搜索入口|搜索控件|搜索按钮|搜索位置|\b(?:search|input) (?:box|field|control|bar|button|entry)\b""",RegexOption.IGNORE_CASE)
-    private val absent=Regex("""不可用|没有|未(?:找到|发现|识别|显示)|无法|找不到|看不到|不能|不支持|\b(?:missing|unavailable|no|cannot|can['’]t|couldn['’]t|not (?:find|available|visible))\b""",RegexOption.IGNORE_CASE)
-    private val missingId=Regex("""控件\s*(?:编号|标识|ID)|\b(?:control|field|input|element)\s+(?:number|id|identifier)\b""",RegexOption.IGNORE_CASE)
     private val decision=Regex("""登录|注册|权限|授权|隐私|受限|密码|验证|解锁|账号|账户|选择|同意|确认|哪[个种家条]|是否|[?？]|\b(?:login|log in|sign in|account|access|permission|grant|private|restricted|password|verify|choose|confirm|which|unlock)\b""",RegexOption.IGNORE_CASE)
-    fun missingControl(value:String)=editor.containsMatchIn(value) && absent.containsMatchIn(value) &&
-      !decision.containsMatchIn(value) && !PublicWeb.looksRestricted(value) &&
-      !ScreenPrivacy.sensitiveCaption.containsMatchIn(value)
-    fun question(raw:Any?,value:String,offered:List<Control>):String {
-      if(raw=="user" && missingControl(value)){
-        val current=offered.singleOrNull{it.kind=="search"}
-        if(offered.none{it.kind=="search" || it.imeSearch.isNotEmpty()} ||
-           missingId.containsMatchIn(value) && current!=null && !current.inCollection && current.context.isEmpty())return GAP
-      }
-      return question(raw)
-    }
+    // Only guard actual choices and restricted material. The description of
+    // a missing control is never an instruction, a search term or a route.
+    fun requiresUser(value:String)=decision.containsMatchIn(value) ||
+      PublicWeb.looksRestricted(value) || ScreenPrivacy.sensitiveCaption.containsMatchIn(value)
     private val protected=Regex("""^(?:login|log in|sign in|sign up|verify identity|allow access|authorize|unlock|captcha|登录|登入|注册|验证身份|安全验证|授权|允许|解锁)$""",RegexOption.IGNORE_CASE)
     private fun backLabel(node:Control)=NavigationGoal.names("返回").any{node.label.trim().equals(it,true)}
     fun isBack(node:Control)=node.kind=="tap" && !node.inCollection && !node.selected && backLabel(node)

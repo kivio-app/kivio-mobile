@@ -263,6 +263,8 @@ internal fun updateModels(data:JSONObject, editing:String?, config:ServiceConfig
     val metadata=if(config.catalog!=null && model in config.catalog.ids)
       config.catalog.efforts[model]?.encode() else existing?.optJSONObject("efforts")
     profile.put("efforts",metadata)
+    val window=config.catalog?.windows?.get(model) ?: existing?.let(DialogueArchive::declared)
+    if(window!=null)profile.put("contextWindowTokens",window)
     existing?.optString("effort")?.takeIf { it in Efforts.resolve(profile).values }?.let {profile.put("effort",it)}
     profiles.put(id,profile)
     if(preferred==null && ModelUse.canChat(model))preferred=id

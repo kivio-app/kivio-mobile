@@ -41,12 +41,11 @@ class ResearchContinuationTest {
   @Test fun disconnectedReviewerCanUseTheOriginalPublicCandidateWithoutRepeatingDiscovery(){
     val engine=Engine{n,input->when(n){
       1->throw EOFException()
-      2->gap
-      3->{
+      2->{
         assertEquals(query.text,input.getString("originalQuery"))
         assertEquals(query.objective,input.getString("goal"))
         assertEquals(1,input.getJSONArray("attempts").length())
-        assertTrue(input.has("feedback"))
+        assertEquals(AgentContext.MAX_REPLANS,input.getInt("remaining"))
         assertTrue(input.getJSONArray("sources").getJSONObject(0).getBoolean("canRead"))
         """{"read":[1]}"""
       }
@@ -54,16 +53,18 @@ class ResearchContinuationTest {
     }}
     val result=run(engine)
     assertTrue(result.verified && result.selectedByModel)
-    assertEquals(4,engine.reviews)
+    assertEquals(3,engine.reviews)
     assertEquals(listOf(hit.url),engine.reads)
     assertTrue(engine.terms.isEmpty())
   }
 
   @Test fun aMissingTitleCanLeadToOneDistinctModelChosenQueryAndRead(){
-    val engine=Engine{n,_->when(n){
-      1->gap
-      2->"""{"query":"Mira portable updates"}"""
-      3->"""{"read":[1]}"""
+    val engine=Engine{n,packet->when(n){
+      1->{
+        assertEquals("NO_RESULTS",packet.getJSONArray("attempts").getJSONObject(0).getString("issue"))
+        """{"tool":"search_web","query":"Mira portable updates"}"""
+      }
+      2->"""{"tool":"read_source","source_id":1}"""
       else->"""{"use":[1]}"""
     }}
     val result=run(engine,page=first.copy(hits=emptyList()))
@@ -75,8 +76,12 @@ class ResearchContinuationTest {
 
   @Test fun directQuestionsNeverBecomeQueriesAndAnExactExcerptNeedsNoNetworkRequest(){
     val result=first.copy(hits=listOf(hit.copy(snippet="Mira handheld edition 2.4")))
-    for(proposal in listOf(gap,"请提供原文标题或链接", """{"ask":"Which link?"}""")){
-      val engine=Engine{n,_->if(n==1)proposal else """{"excerpts":[{"id":1,"quote":"Mira handheld edition 2.4"}]}"""}
+    for(proposal in listOf("请提供原文标题或链接", """{"ask":"Which link?"}""")){
+      val engine=Engine{n,packet->if(n==1)proposal else{
+        assertTrue(packet.has("feedback"))
+        assertFalse(packet.toString().contains("Which link?"))
+        """{"excerpts":[{"id":1,"quote":"Mira handheld edition 2.4"}]}"""
+      }}
       assertTrue(run(engine,page=result).answerSupported)
       assertEquals(2,engine.reviews)
       assertTrue(engine.terms.isEmpty() && engine.reads.isEmpty())
@@ -88,73 +93,72 @@ class ResearchContinuationTest {
     for(hasCandidate in listOf(true,false)){
       val budget=ModelResearch.Budget(listOf(q))
       repeat(AgentContext.MAX_REPLANS-1){assertTrue(budget.Objective(q).claim())}
-      val engine=Engine{n,_->when(n){1->gap;2->"""{"read":[1]}""";else->"""{"use":[1]}"""}}
+      val engine=Engine{n,packet->
+        assertFalse(packet.getBoolean("canQuery"))
+        if(n==1)"""{"read":[1]}""" else """{"use":[1]}"""
+      }
       val page=if(hasCandidate)first else first.copy(hits=emptyList())
       val result=ModelResearch(q,engine,budget,{true}){_,_->}.run(page)
       assertEquals(hasCandidate,result.verified)
-      assertEquals(if(hasCandidate)3 else 1,engine.reviews)
+      assertEquals(if(hasCandidate)2 else 0,engine.reviews)
+      assertEquals(if(hasCandidate)listOf(hit.url) else emptyList<String>(),engine.reads)
       assertEquals(if(hasCandidate)0 else 1,budget.remaining())
       assertTrue(engine.terms.isEmpty())
     }
   }
 
-  @Test fun repeatedMissingSourcesInvalidActionsAndPermanentFailuresStayWithTheParent(){
-    for(action in listOf(gap,"{}","please send the title","""{"read":[99]}""",
+  @Test fun sourceHandoffAndPermanentFailuresNeverStartNewTools(){
+    val handoff=Engine{_,_->gap}
+    val missing=run(handoff)
+    assertTrue(missing.needsSource && missing.hits.isEmpty() && missing.reviewClosed)
+    assertEquals(1,handoff.reviews)
+    assertTrue(handoff.terms.isEmpty() && handoff.reads.isEmpty())
+    for(action in listOf("{}","please send the title","""{"read":[99]}""",
         """{"query":"Mira handheld edition"}""","""{"query":"https://unknown.dev"}""","auth")){
-      val engine=Engine{n,_->if(n==1)gap else if(action=="auth")throw PlanFailure("auth") else action}
+      val engine=Engine{_,_->if(action=="auth")throw PlanFailure("auth") else action}
       val result=run(engine)
-      assertTrue(action,result.needsSource && result.hits.isEmpty())
-      assertEquals(2,engine.reviews)
+      assertTrue(action,result.reviewClosed && !result.verified && !result.answerSupported && !result.selectedByModel)
+      assertEquals(action,if(action=="auth" || action=="{}")1 else 2,engine.reviews)
       assertTrue(engine.terms.isEmpty() && engine.reads.isEmpty())
     }
-    assertThrows(CancellationException::class.java){
-      run(Engine{n,_->if(n==1)gap else throw CancellationException()})
-    }
+    assertThrows(CancellationException::class.java){run(Engine{_,_->throw CancellationException()})}
   }
 
-  @Test fun aMissingSourceAfterReadingCanOnlySelectTheAlreadyReadPassages(){
+  @Test fun aMissingSourceAfterReadingReturnsOnlyReadReceiptsToTheParent(){
     val preview=PublicHit("Preview only","https://mira.dev/preview","Do not select this preview")
     val engine=Engine{n,input->when(n){
       1->"""{"read":[2]}"""
-      2->gap
-      3->{
+      2->{
         assertEquals(goal,input.getString("goal"))
         assertEquals(query.text,input.getString("originalQuery"))
-        assertTrue(input.getBoolean("selectionOnly"))
-        assertEquals(0,input.getInt("remaining"))
+        assertEquals(AgentContext.MAX_REPLANS-1,input.getInt("remaining"))
         val rows=input.getJSONArray("sources")
-        assertEquals(1,rows.length())
-        assertEquals(2,rows.getJSONObject(0).getInt("id"))
-        assertEquals("Mira handheld edition 2.4",rows.getJSONObject(0).getString("body"))
-        assertFalse("preview" in input.toString() || "needsSource" in ModelResearch.ruleFor(input))
-        """{"use":[2]}"""
+        val row=(0 until rows.length()).map(rows::getJSONObject).single{it.getInt("id")==2}
+        assertEquals("Mira handheld edition 2.4",row.getString("body"))
+        gap
       }
       else->throw AssertionError("Repeated selection")
     }}
     val result=run(engine,query.copy(requireBody=true),first.copy(hits=listOf(preview,hit)))
-    assertTrue(result.verified && result.selectedByModel && !result.needsSource)
+    assertTrue(result.needsSource && !result.verified && !result.selectedByModel)
+    assertTrue(result.forAnswer().hits.isEmpty())
     assertEquals("Mira handheld edition 2.4",result.hits.single().body)
     assertEquals(listOf(hit.url),engine.reads)
     assertTrue(engine.terms.isEmpty())
   }
 
-  @Test fun decliningTheSelectionKeepsReadReceiptsButCannotReopenToolsOrClaimSuccess(){
+  @Test fun sourceHandoffKeepsReadReceiptsButCannotReopenToolsOrClaimSuccess(){
     val body=hit.copy(body="Unrelated introduction")
     val page=first.copy(hits=listOf(body,PublicHit("Preview","https://mira.dev/alternate","Candidate")))
     val q=query.copy(requireBody=true)
-    for(action in listOf(gap,"{}","""{"use":[2]}""","""{"read":[2]}""","""{"query":"Mira news"}""",
-        """{"use":[1],"read":[2]}""","auth","timeout")){
-      val engine=Engine{n,_->if(n==1)gap else if(action=="auth" || action=="timeout")throw PlanFailure(action) else action}
-      val result=run(engine,q,page)
-      assertTrue(action,result.needsSource && !result.verified && !result.answerSupported && !result.selectedByModel)
-      assertEquals(body,result.hits.single())
-      assertTrue(result.forAnswer().hits.isEmpty())
-      assertEquals(2,engine.reviews)
-      assertTrue(engine.terms.isEmpty() && engine.reads.isEmpty())
-    }
-    assertThrows(CancellationException::class.java){
-      run(Engine{n,_->if(n==1)gap else throw CancellationException()},q,page)
-    }
+    val engine=Engine{n,_->if(n==1)gap else throw AssertionError("Model invoked after handoff")}
+    val result=run(engine,q,page)
+    assertTrue(result.needsSource && !result.verified && !result.answerSupported && !result.selectedByModel)
+    assertEquals(body,result.hits.single())
+    assertTrue(result.forAnswer().hits.isEmpty())
+    assertEquals(1,engine.reviews)
+    assertTrue(engine.terms.isEmpty() && engine.reads.isEmpty())
+    assertThrows(CancellationException::class.java){run(Engine{_,_->throw CancellationException()},q,page)}
   }
 
   @Test fun aSourceGapKeepsOnlyReadPassagesInsideTheRequestedSite(){
@@ -175,7 +179,6 @@ class ResearchContinuationTest {
     val scoped=PublicSearch.planned(step.copy(requiredSite="mira.dev"),goal)
     val read=first.copy(hits=listOf(hit.copy(body="Unrelated introduction")))
     for((q,p) in listOf(scoped to first.copy(term=scoped.text),query.copy(indexTerms=null) to first,
-        query to first.copy(unavailable=PublicLookup.Failure.CHALLENGE.description),
         scoped to read.copy(term=scoped.text),query to read.copy(unavailable=PublicLookup.Failure.CHALLENGE.description),
         query to read.copy(requestBlocked=true),query to read.copy(needsSource=true))){
       val engine=Engine{_,_->gap}
@@ -184,13 +187,23 @@ class ResearchContinuationTest {
       assertEquals(1,engine.reviews)
       assertTrue(engine.terms.isEmpty() && engine.reads.isEmpty())
     }
+    val denied=Engine{_,_->throw AssertionError("Denied source must not trigger another review")}
+    val blocked=run(denied,page=first.copy(unavailable=PublicLookup.Failure.CHALLENGE.description))
+    assertEquals(PublicLookup.Failure.CHALLENGE,PublicLookup.Failure.from(blocked))
+    assertFalse(blocked.verified || blocked.selectedByModel || blocked.answerSupported)
+    assertTrue(denied.terms.isEmpty() && denied.reads.isEmpty())
+    assertEquals(0,denied.reviews)
     val budget=ModelResearch.Budget(listOf(query))
     repeat(AgentContext.MAX_REPLANS){assertTrue(budget.Objective(query).claim())}
     val engine=Engine{_,_->gap}
     assertTrue(ModelResearch(query,engine,budget,{true}){_,_->}.run(first).needsSource)
     assertEquals(1,engine.reviews)
     assertEquals(0,budget.remaining())
-    val terminal=Engine{_,input->assertTrue(input.getBoolean("selectionOnly"));gap}
+    val terminal=Engine{_,input->
+      assertEquals(0,input.getInt("remaining"))
+      assertFalse(input.getBoolean("canQuery"))
+      gap
+    }
     val gapPage=ModelResearch(query,terminal,budget,{true}){_,_->}.run(read)
     assertTrue(gapPage.needsSource && !gapPage.verified)
     assertEquals(1,terminal.reviews)

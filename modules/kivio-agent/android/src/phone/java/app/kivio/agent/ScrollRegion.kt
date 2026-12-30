@@ -81,9 +81,16 @@ internal object ScrollRegion {
       return line.right>line.left && line.bottom>line.top && x in left until right && y in top until bottom
     }
   }
-  // Build examples from the current observation, never the rejected
-  // proposal, an earlier snapshot or the text of a label. On repeated
-  // malformed replies the model can choose one exact native page action.
+  // A direction can identify one offered action without a synthetic id.
+  // Do not guess a panel or reinterpret an explicit but stale target.
+  fun resolve(call:JSONObject,offered:List<Control>):Int? {
+    if(call.has("id"))return call.opt("id") as? Int
+    val direction=call.opt("direction") as? String?:return null
+    if(call.keys().asSequence().any{it !in setOf("type","direction","amount","checks")})return null
+    return offered.singleOrNull{it.scrollDirection && it.kind==direction}?.id
+  }
+
+  // Build examples only from the current observation, never a rejected proposal.
   fun includeChoices(state:JSONObject,simple:Boolean=false):Map<String,JSONObject>{
     val choices=mutableMapOf<String,JSONObject>()
     val controls=state.getJSONArray("controls")
@@ -121,6 +128,21 @@ internal object ScrollRegion {
     if(page.blocked || page.positions.isEmpty())return emptyList()
     val area=box(node)?:return emptyList()
     return page.positions.filter{area.contains(it) && it.text.isNotBlank() && it.text!=node.label}
+  }
+
+  // A hint about the visible part of *this* list, not a source of
+  // facts or control ids. Keep native labels in geometric reading order.
+  fun verticalRange(page:ObservedPage,node:Control):List<String>{
+    if(node.kind!="up" && node.kind!="down" || page.positions.isEmpty() ||
+       node !in page.nodes || !node.navigationSafe(page.app) || ScreenPrivacy.shouldHideImage(page))return emptyList()
+    val area=box(node)?:return emptyList()
+    val allowed=page.text.toHashSet()
+    val labels=lines(page,node).asSequence().filter{area.encloses(it) && it.text in allowed &&
+      it.text.length<=40 && it.text.none{c->c.isISOControl() || c=='=' || c=='；'} &&
+      ScreenPrivacy.scrub(it.text)==it.text
+    }.sortedWith(compareBy<ScreenLine>{it.top}.thenBy{it.left}).map{it.text}.toList()
+    if(labels.isEmpty())return emptyList()
+    return listOf(labels.first(),labels.last()).distinct()
   }
 
   // Whole OCR lines only. A sampled cell, a partially clipped tooltip or
@@ -166,7 +188,7 @@ internal object ScrollRegion {
   fun anchors(page:ObservedPage,node:Control):Set<String>{
     val local=lines(page,node)
     if(local.isNotEmpty())return stable(local,node.horizontalScroll).mapTo(linkedSetOf()){PublicQuery.key(it.text)}
-    if(strip(page,node)!=null)return emptySet()
+    if(node.listSwipe || strip(page,node)!=null)return emptySet()
     return page.text.map(PublicQuery::key).filterNot{it.isBlank() || ResultProgress.counter.matches(it)}.toSet()
   }
 
@@ -190,8 +212,10 @@ internal object ScrollRegion {
     val old=lines(before,node)
     val fresh=lines(after,node)
     if(old.isEmpty() || fresh.isEmpty()){
-      // Old accessibility providers may not supply positioned labels.
-      if(horizontal)return false
+      // A touch dispatch alone cannot attribute activity elsewhere on
+      // the screen to this list. Preserve fallback for native actions on
+      // older providers that supply no positioned labels.
+      if(horizontal || node.listSwipe)return false
       return old.isEmpty() && fresh.isEmpty() && anchors(before,node)!=anchors(after,node)
     }
     fun unique(items:List<ScreenLine>)=items.groupBy{it.text}.mapNotNull{(label,group)->
@@ -414,6 +438,17 @@ internal object ScrollRegion {
         if(n<columns.size)item.put("sampled",true)
         extra-=size
         break
+      }
+    }
+    // Preserve chart data and all directions before adding optional list context.
+    if(rows.isEmpty())for((i,group) in areas.withIndex()){
+      val edge=verticalRange(page,group.first())
+      if(edge.isEmpty())continue
+      val hint=JSONArray(edge)
+      val size=hint.toString().length+16
+      if(size<=extra){
+        result.getJSONObject(i).put("visibleRange",hint)
+        extra-=size
       }
     }
     // Reserve the original region metadata before sharing the remaining

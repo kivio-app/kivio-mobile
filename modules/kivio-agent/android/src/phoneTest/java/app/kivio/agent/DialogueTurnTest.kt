@@ -11,13 +11,292 @@ class DialogueTurnTest {
   private fun data(input:JSONObject)=JSONObject().put("goal",input.getString("prompt"))
     .put("capabilities",JSONObject().put("clock","timer")).put("wakeContext",false).toString()
   private fun direct(answer:String)=JSONObject().put("text",answer).put("snapshot","saved").put("calls",JSONArray())
+  private val conflict="""{"needsPlan":true,"toolEffort":"none"}"""
+  @Test fun providerRemedyKeepsTheWholeTurnAndOnlyCachesAfterSuccess(){
+    var clock=10L
+    val cache=ToolPause{clock}
+    val profile=JSONObject().put("id","one").put("effort","high")
+    val q=input("Check the result").put("provider",profile).put("snapshot","previous")
+    val attempts=mutableListOf<JSONObject>()
+    fun run():List<String>{
+      attempts.clear()
+      val turn=DialogueTurn(q,pause=cache)
+      val raw=turn.first(data(q),"",ReplyMeter()){wire->
+        attempts+=JSONObject(wire)
+        if(attempts.size==1 && clock==10L)conflict
+        else """{"needsPlan":true,"requestedTools":true}"""
+      }
+      assertNull(raw)
+      assertTrue(turn.requestedTools)
+      assertFalse(turn.withoutTools)
+      return attempts.map{it.getJSONObject("provider").getString("effort")}
+    }
+    assertEquals(listOf("high","none"),run())
+    assertEquals("previous",attempts[1].getString("snapshot"))
+    attempts[1].getJSONObject("provider").put("effort","high")
+    assertEquals(attempts[0].toString(),attempts[1].toString())
+    assertEquals("high",profile.getString("effort"))
+    clock++
+    assertEquals(listOf("none"),run())
+    profile.put("id","two")
+    assertEquals(listOf("high"),run())
+    profile.put("id","one").put("effort","medium")
+    assertEquals(listOf("medium"),run())
+    profile.put("effort","high")
+    clock+=300_000L
+    assertEquals(listOf("high"),run())
+  }
+
+  @Test fun proposalCompatibilityDoesNotSuppressToolsOrRewritePlainAnswers(){
+    val cache=ToolPause()
+    val q=input("Check the observatory").put("provider",JSONObject().put("id","primary"))
+    val plan="""{"steps":[{"tool":"search_web","query":"observatory"}]}"""
+    val calls=mutableListOf<String>()
+    repeat(2){
+      val turn=DialogueTurn(q,pause=cache)
+      assertEquals(plan,turn.first(data(q),"",ReplyMeter(),owner=true){wire->
+        calls+=JSONObject(wire).getJSONObject("provider").optString("effort")
+        if(calls.size==1)conflict else JSONObject().put("proposal",plan).toString()
+      })
+      assertTrue(turn.proposedTextSearch)
+    }
+    assertEquals(listOf("","none","none"),calls)
+    assertFalse(cache.active("primary"))
+    assertFalse(ChatMode.plain(q)!!.getJSONObject("provider").has("effort"))
+  }
+
+  @Test fun malformedRejectedOrCancelledNegotiationsNeverRepeatOrTeachTheProfile(){
+    for(kind in listOf("action","partial","declined","cancelled","secondConflict","malformed")){
+      val cache=ToolPause()
+      val q=input().put("provider",JSONObject().put("id","same"))
+      var count=0
+      val turn=DialogueTurn(q,pause=cache)
+      val failure=runCatching {
+        turn.first(data(q),"",ReplyMeter(),owner=true){
+          count++
+          if(count==1)when(kind){
+            "action"->JSONObject(conflict).put("action",JSONObject()).toString()
+            "partial"->JSONObject(conflict).put("text","started").toString()
+            "cancelled"->{Thread.currentThread().interrupt();conflict}
+            else->conflict
+          }else when(kind){
+            "declined"->"""{"needsPlan":true,"withoutTools":true}"""
+            "malformed"->"""{"text":"","snapshot":"bad","calls":[]}"""
+            else->conflict
+          }
+        }
+      }.exceptionOrNull()
+      Thread.interrupted()
+      if(kind=="cancelled")assertTrue(failure is java.util.concurrent.CancellationException)
+      else if(kind=="declined")assertTrue(failure==null && turn.withoutTools)
+      else assertTrue(kind,failure is PlanFailure)
+      assertEquals(kind,if(kind in listOf("action","partial","cancelled"))1 else 2,count)
+      assertFalse(cache.needsPlainTools("same",""))
+      assertFalse(cache.active("same"))
+    }
+  }
+
+  @Test fun equivalentPublicReadsKeepTheOwnersDecisionAndSiteBoundary(){
+    val q=input("Find opening hours on museum.dev").put("provider",JSONObject().put("id","owner"))
+    for(proposal in listOf(
+      """{"steps":[{"tool":"search","target":"网页","value":"Aurora hours","requiredSite":"museum.dev","requireBody":true}]}""",
+      """{"steps":[{"tool":"search_web","query":"Aurora hours","site":"museum.dev","requireBody":true}],"continues":false}""")){
+      val turn=DialogueTurn(q)
+      var calls=0
+      val plan=GoalPlan.decide("owner","owner",{false}){_,repair->
+        assertNull(repair)
+        turn.first(data(q),"",ReplyMeter(),owner=true){calls++;JSONObject().put("proposal",proposal).toString()}
+          ?:error("unexpected second planner")
+      }
+      assertTrue(turn.proposedTextSearch)
+      assertEquals(1,calls)
+      val step=plan.steps.single()
+      assertEquals("museum.dev",step.requiredSite)
+      assertTrue(step.requireBody)
+      assertEquals("Aurora hours",step.value)
+    }
+  }
+
+  @Test fun equivalentReadNeverDropsADeviceActionOrExtraInstructions(){
+    val q=input("Find opening hours").put("provider",JSONObject().put("id","owner"))
+    for(proposal in listOf(
+      """{"steps":[{"tool":"search","target":"notes","value":"hours"}]}""",
+      """{"steps":[{"tool":"search","target":"网页","value":"hours","url":"https://museum.dev"}]}""",
+      """{"steps":[{"tool":"search_web","query":"hours"}],"continues":true}""",
+      """{"steps":[{"tool":"search_web","query":"hours"}],"continues":false,"remember":[]}""",
+      """{"steps":[{"tool":"search","target":"网页","value":"hours"},{"tool":"phone","value":"inspect"}]}""")){
+      val turn=DialogueTurn(q)
+      assertNull(turn.first(data(q),"",ReplyMeter(),owner=true){JSONObject().put("proposal",proposal).toString()})
+      assertFalse(turn.proposedTextSearch)
+    }
+  }
+
+  @Test fun compactOwnerSelectsTextDeliveryOnlyForPureWebProposals(){
+    val q=input("Tell me about the observatory").put("provider",JSONObject().put("id","owner"))
+    val web=JSONObject().put("tool","search_web").put("query","Observatory").put("objective","Overview")
+    for(kind in listOf("text","image","handoff","mixed")){
+      val turn=DialogueTurn(q)
+      val list=JSONArray()
+      if(kind!="handoff")list.put(JSONObject(web.toString()).apply{if(kind=="image")put("deliverable","image")})
+      if(kind=="mixed" || kind=="handoff")list.put(JSONObject().put("tool","request_current_task"))
+      val proposal=JSONObject().put("steps",list).toString()
+      val raw=turn.first(data(q),"",ReplyMeter(),owner=true){JSONObject().put("proposal",proposal).toString()}
+      assertEquals(kind,kind=="text",turn.proposedTextSearch)
+      assertEquals(kind,kind=="text" || kind=="image",raw!=null)
+    }
+  }
+
+  @Test fun onlyAnInertChatStepCanBypassAnUnnecessarySecondPlan(){
+    val q=input("Draft a paragraph.").put("provider",JSONObject().put("id","owner"))
+    for(proposal in listOf("""{"steps":[{"tool":"chat"}]}""",
+        """{"steps":[{"tool":"chat","value":"not an answer"}]}""",
+        """{"steps":[{"tool":"chat"}],"continues":true}""",
+        """{"steps":[{"tool":"chat"},{"tool":"open"}]}""")){
+      val d=DialogueTurn(q)
+      val result=d.first(data(q),"",ReplyMeter(),owner=true){JSONObject().put("proposal",proposal).toString()}
+      val plain=proposal=="""{"steps":[{"tool":"chat"}]}"""
+      assertEquals(plain,d.withoutTools)
+      assertEquals(plain,d.plainAnswer(q)?.optBoolean("text_only")==true)
+      assertEquals(if(plain)"""{"tool":"chat"}""" else null,result)
+      assertNull(d.reply)
+    }
+  }
+
+  @Test fun malformedPlannerCanReturnToTheOwnerInTheExistingRepairSlot(){
+    for(handoff in listOf("""{"needsPlan":true,"requestedTools":false}""",
+      JSONObject().put("proposal","""{"steps":[{"tool":"request_current_task"}]}""").toString())){
+      for(wantsTool in listOf(false,true)){
+        val goal="Two labels are blue and red. Keep their order."
+        val q=input(goal).put("provider",JSONObject().put("id","owner"))
+        val d=DialogueTurn(q)
+        val meter=ReplyMeter()
+        var calls=0
+        val text="""{"tool":"open","target":"example"}"""
+        val plan=GoalPlan.decide("owner","owner",{false}){_,repair->
+          if(repair==null){
+            assertNull(d.first(data(q),"",meter,owner=true){calls++;handoff})
+            calls++
+            "broken-plan"
+          }else{
+            assertEquals(PlanRepair.FORMAT,repair)
+            assertTrue(d.canReconsider(repair))
+            d.reconsider(data(q),"known-tools",meter,repair){raw->
+              calls++
+              val body=JSONObject(raw)
+              assertEquals(goal,body.getString("prompt"))
+              assertTrue("known-tools" in body.getJSONObject("dialogue").getString("system"))
+              assertFalse("broken-plan" in raw)
+              if(wantsTool)JSONObject().put("proposal","""{"steps":[{"tool":"status","value":"battery"}]}""").toString()
+              else direct(text).toString()
+            }
+          }
+        }
+        assertEquals(3,calls)
+        assertFalse(d.canReconsider(PlanRepair.EMPTY))
+        assertEquals(if(wantsTool)"status" else "chat",plan.steps.single().tool)
+        assertEquals(if(wantsTool)null else text,d.reply?.getString("text"))
+      }
+    }
+  }
+
+  @Test fun reconsiderationCannotSalvagePartialOutputOrRepeatARequest(){
+    val q=input().put("provider",JSONObject().put("id","owner"))
+    val meter=ReplyMeter()
+    for(type in listOf("snapshot","withoutTools","incomplete","answered")){
+      val packet=JSONObject(q.toString())
+      if(type=="snapshot")packet.put("snapshot","restored")
+      val d=DialogueTurn(packet)
+      d.first(data(packet),"",meter,owner=true){
+        when(type){
+          "withoutTools"->"""{"needsPlan":true,"withoutTools":true}"""
+          "answered"->direct("ok").toString()
+          else->"""{"needsPlan":true}"""
+        }
+      }
+      assertFalse(d.canReconsider(PlanRepair.SUBJECT))
+      assertEquals(type=="incomplete",d.canReconsider(PlanRepair.FORMAT))
+      if(type=="incomplete"){
+        assertThrows(PlanFailure::class.java){
+          d.reconsider(data(packet),"",meter,PlanRepair.EMPTY){"""{"needsPlan":true}"""}
+        }
+        assertNull(d.reply)
+        assertFalse(d.canReconsider(PlanRepair.FORMAT))
+      }
+    }
+  }
+
+  @Test fun deliveryScopeTravelsWithTheOriginalMessageAcrossConversationModes(){
+    for(goal in listOf("整理编号。甲是晴天的封面，乙是远航的插图。","Sort these notes: reed, fog, shore.",
+                        "用上文的顺序重新列出。","还原我没贴出来的段落。")){
+      for(restored in listOf(false,true)){
+        val q=input(goal).put("provider",JSONObject().put("id","owner"))
+        if(restored)q.put("snapshot","existing")
+        val turn=DialogueTurn(q,preferences="\n写作偏好")
+        var calls=0
+        val reply="疑问句也能是成品吗？"
+        turn.first(data(q),"other rules",ReplyMeter(),owner=true){raw->
+          calls++
+          val wire=JSONObject(raw)
+          assertEquals(goal,wire.getString("prompt"))
+          assertEquals(restored,wire.has("snapshot"))
+          val policy=wire.getJSONObject("dialogue").getString("system")
+          assertTrue(policy.endsWith("写作偏好\n"+ResolutionPolicy.DELIVERY))
+          assertEquals(policy.indexOf(ResolutionPolicy.DELIVERY),policy.lastIndexOf(ResolutionPolicy.DELIVERY))
+          direct(reply).toString()
+        }
+        assertEquals(1,calls)
+        assertEquals(reply,turn.reply!!.getString("text"))
+      }
+    }
+  }
+
+  @Test fun deliverablePolicyAlsoCoversPlainAnswersAndDoesNotEnterRepair(){
+    val plain=input("再短一点").put("provider",JSONObject().put("id","owner"))
+    val prior=RecentDialogue.project(plain,JSONArray().put(JSONObject().put("prompt","讲个故事")
+      .put("text","一只猫住在森林里。").put("calls",JSONArray())),false)
+    val wire=checkNotNull(DialogueTurn.plainRequest(plain,prior))
+    assertTrue(wire.getString("instructions").endsWith(ResolutionPolicy.DELIVERY))
+    assertFalse(ResolutionPolicy.DELIVERY in ResolutionPolicy.RECOVER)
+    assertEquals(plain.getString("prompt"),wire.getString("prompt"))
+  }
+
   @Test fun independentQuestionsKeepTheConversationAndTheChoiceOfToolsTogether(){
-    for(q in listOf("你听说过天星乐团吗","What is Andromeda?","为什么水会结冰？用两句话解释。")){
-      assertTrue(q,DialogueTurn.preferOwner(q,null,false))
+    for(q in listOf("解释光合作用并画一张示意图","解释光合作用，然后画一张示意图",
+        "解释番茄工作法并定个闹钟","Explain gravity & sketch its effect","你听说过天星乐团吗","What is Andromeda?","为什么水会结冰？用两句话解释。")){
+      assertTrue(q,DialogueTurn.ownsInput(input(q),null))
       assertNull(q,DialogueTurn.plainRequest(input(q),null))
     }
     for(q in listOf("查一下目前的票价？","你知道今天的天气吗？","你知道我的联系人吗？","请发给小王？"))
-      assertFalse(q,DialogueTurn.preferOwner(q,null,false))
+      assertNull(q,DialogueTurn.plainRequest(input(q),null))
+  }
+  @Test fun conversationOwnerDoesNotChangeWhenTheSameWordsDescribeContentOrActions(){
+    val goals=listOf("甲和乙按顺序分两行，不用联网。","Please format ‘send this’ as a heading.",
+      "只保留书名《今天》《搜索》，不要打开应用。","Annuler est le titre du premier chapitre.",
+      "把下列资料排成表格："+"条目".repeat(270), "请打开工具核对资料")
+    val contracts=mutableSetOf<String>()
+    for(goal in goals){
+      val q=input(goal).put("provider",JSONObject().put("id","owner"))
+      val owner=DialogueTurn.ownsInput(q,null)
+      val planner=PlanProfiles(JSONObject().put("id","other"),q.getJSONObject("provider"),null,owner)
+      assertTrue(goal,planner.ownerFirst)
+      assertEquals("owner",planner.first)
+      val turn=DialogueTurn(q)
+      val result=turn.first(data(q),"expanded rules",ReplyMeter(),owner){raw->
+        val request=JSONObject(raw)
+        assertEquals(goal,request.getString("prompt"))
+        val mode=request.getJSONObject("dialogue")
+        assertTrue("request_current_task" in mode.getString("system"))
+        contracts+=mode.getString("context")
+        if(goal==goals.last())JSONObject().put("proposal","""{"steps":[{"tool":"request_current_task"}]}""").toString()
+        else direct("ok").toString()
+      }
+      if(goal==goals.last()){
+        assertNull(result)
+        assertNull(turn.reply)
+      }else assertEquals("ok",turn.reply?.getString("text"))
+    }
+    assertEquals(1,contracts.size)
+    assertFalse(DialogueTurn.ownsInput(input("hello").put("snapshot","unbound"),null))
   }
   @Test fun anIndependentQuestionCanAnswerOrSearchWithoutLoadingAllActionSchemas(){
     val q=input("What is Andromeda?")
@@ -45,7 +324,7 @@ class DialogueTurnTest {
         "Give me three ideas for a quiet weekend", "甲每小时做 20 件，连续两小时。只写总数。","Une analogie pour expliquer la gravité")){
       for(mark in listOf("","?","？")){
         val q=input(goal+mark)
-        val owner=DialogueTurn.preferOwner(q.getString("prompt"),null,false)
+        val owner=DialogueTurn.ownsInput(q,null)
         assertTrue(goal,owner)
         val d=DialogueTurn(q)
         var calls=0
@@ -75,7 +354,8 @@ class DialogueTurnTest {
     }
     for(protected in listOf("在浏览器打开这个页面","读官网原文","请发给同事","Find my personal file",
         "删除提醒","请查看屏幕","明天的天气","记住我的偏好","Check the official website")){
-      assertFalse(protected,DialogueTurn.preferOwner(protected,null,false))
+      assertNull(protected,DialogueTurn.plainRequest(input(protected),null))
+      assertFalse(protected,ResolutionPolicy.mayRetryIsolated(protected))
     }
   }
 
@@ -107,11 +387,11 @@ class DialogueTurnTest {
 
   @Test fun authoringStartsWithTheConversationButRetainsTheToolBoundary(){
     for(prompt in listOf("写一段介绍，最后加一个问句。","请起草三条活动建议","Compose a short welcome.")){
-      assertTrue(prompt,DialogueTurn.preferOwner(prompt,null,false))
+      assertTrue(prompt,DialogueTurn.ownsInput(input(prompt),null))
       assertNull(DialogueTurn.plainRequest(input(prompt),null))
     }
     for(prompt in listOf("帮我写好再发送给小明","Write and send it","请写下最新天气")){
-      assertFalse(prompt,DialogueTurn.preferOwner(prompt,null,false))
+      assertNull(prompt,DialogueTurn.plainRequest(input(prompt),null))
     }
   }
   private fun invoke(input:JSONObject,reply:JSONObject,inspect:(JSONObject)->Unit={}):Pair<String?,JSONObject?> {
@@ -136,10 +416,10 @@ class DialogueTurnTest {
       val last=JSONObject().put("prompt","Write a line").put("text",prose).put("calls",JSONArray())
       val ask=input(reply).put("provider",JSONObject().put("id","owner"))
       val prior=checkNotNull(RecentDialogue.project(ask,JSONArray().put(last),false))
-      assertTrue(DialogueTurn.preferOwner(reply,prior,true))
+      assertTrue(DialogueTurn.ownsInput(ask,prior))
       assertFalse(prior.editable)
       assertNull(DialogueTurn.plainRequest(ask,prior))
-      assertFalse(DialogueTurn.preferOwner("再查一下最新消息",prior,true))
+      assertNull(DialogueTurn.plainRequest(input("再查一下最新消息").put("imported",ask.get("imported")),prior))
       val packet=DialogueReply.attach(JSONObject().put("goal",reply),prior.read("owner"),prior.replyWindow)
       for(handoff in listOf(false,true)){
         val turn=DialogueTurn(ask,pause=ToolPause())
@@ -159,7 +439,7 @@ class DialogueTurnTest {
       val pending=last.put("receipt",true).put("completed",false).put("textQuestionOwner","owner")
       val priorQuestion=RecentDialogue.capture(JSONArray().put(pending),"owner",reply=reply)!!
       assertFalse(priorQuestion.completeProse)
-      assertFalse(DialogueTurn.preferOwner(reply,priorQuestion,true))
+      assertFalse(DialogueTurn.ownsInput(ask,priorQuestion))
     }
   }
 
@@ -205,7 +485,8 @@ class DialogueTurnTest {
     val last=JSONObject().put("prompt","Describe the exhibit.").put("text","Its rooms are Oak and Birch.")
       .put("completed",true).put("calls",JSONArray()).put("procedure",JSONArray().put("search"))
       .put("activity",JSONArray().put(JSONObject().put("kind","search").put("target","Web").put("state","done")))
-    for(prompt in listOf("The one you mentioned. What are its two rooms?","它有哪两个展厅？")){
+    for(prompt in listOf("The one you mentioned. What are its two rooms?","它有哪两个展厅？",
+        "展厅名称，按字母顺序列出。","¿Cómo se llaman las salas?")){
       val ask=input(prompt).put("provider",JSONObject().put("id","owner"))
       val prior=RecentDialogue.project(ask,JSONArray().put(last),false)!!
       val reference=ResearchFollowUp.Read("Describe the exhibit.","",prompt)
@@ -240,8 +521,13 @@ class DialogueTurnTest {
     for(value in listOf(row().put("completed",false),row().put("privateResult",true),row().put("device",true),
         row().put("activity",trace("partial")),row().put("text","展厅".repeat(10000)),
         row().put("activity",trace("done").put(JSONObject().put("kind","tap"))))){
-      assertFalse(RecentDialogue.capture(JSONArray().put(value),"owner")?.answeredWeb==true)
+      // The long row only clips under an explicitly small model window.
+      assertFalse(RecentDialogue.captureSized(JSONArray().put(value),"owner",false,"",8192)?.answeredWeb==true)
     }
+    val full=row().put("text","展厅".repeat(10000))
+    val prior=RecentDialogue.captureSized(JSONArray().put(full),"owner",false,"",1_000_000)!!
+    assertEquals(full.getString("text"),prior.read("owner")!!.getJSONObject(0).getString("text"))
+    assertTrue(prior.answeredWeb)
   }
 
   @Test fun imageCapableTextWaitsForSdkHandoffWithoutInterpretingTheWords(){

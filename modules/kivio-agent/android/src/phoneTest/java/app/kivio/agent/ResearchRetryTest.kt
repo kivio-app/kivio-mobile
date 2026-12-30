@@ -19,7 +19,7 @@ class ResearchRetryTest {
     override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>):PublicPage = throw AssertionError("Duplicate read")
   }
 
-  @Test fun decliningOneOpeningAllowsLocalContinuationWithoutLosingTheOtherObjective(){
+  @Test fun modelCanContinueOneOriginalWithoutLosingTheOtherObjective(){
     val calls=CopyOnWriteArrayList<String>()
     val reader=object:Reviewer(){
       override fun review(input:String):String{
@@ -27,12 +27,15 @@ class ResearchRetryTest {
         val key=packet.getString("originalQuery")
         calls+=key
         if(key==first.text)return """{"use":[1]}"""
-        if(packet.optBoolean("selectionOnly"))return "{}"
         val row=packet.getJSONArray("sources").getJSONObject(0)
-        if("425" in row.getString("body"))return """{"use":[1]}"""
-        if(!packet.has("feedback"))return "{}"
+        val history=packet.getJSONArray("attempts")
+        if("425" in row.getString("body")){
+          assertEquals("readMore",history.getJSONObject(1).getString("tool"))
+          return """{"use":[1]}"""
+        }
+        assertEquals(1,history.length())
         assertTrue(row.getBoolean("canReadMore"))
-        return """{"readMore":{"id":1,"find":"Closing figure"}}"""
+        return """{"tool":"read_source","source_id":1,"find":"Closing figure"}"""
       }
     }
     val pages=listOf(page(first,intro.copy(url="https://publisher.dev/one",body="Total 236.",remainingText="")),
@@ -43,23 +46,24 @@ class ResearchRetryTest {
     val text=result.last().hits.single().body
     assertTrue("Closing figure 425" in text && "Unrelated details" !in text)
     assertEquals(1,calls.count{it==first.text})
-    assertEquals(4,calls.count{it==second.text})
+    assertEquals(2,calls.count{it==second.text})
   }
 
-  @Test fun repeatedEmptyDecisionsOnlyRestoreTheMenuOnceForUnreadMaterial(){
+  @Test fun anEmptyDecisionEndsTheSessionEvenWithUnreadMaterial(){
     for(unread in listOf(true,false)){
       var calls=0
       val reader=object:Reviewer(){
         override fun review(input:String):String{
           calls++
-          assertTrue(calls<=3)
+          assertEquals(1,calls)
           return "{}"
         }
       }
       val doc=if(unread)intro else intro.copy(remainingText="")
       val budget=ModelResearch.Budget(listOf(first))
       val result=ModelResearch(first,reader,budget,{true}){_,_->}.run(page(first,doc))
-      assertEquals(if(unread)3 else 2,calls)
+      assertEquals(1,calls)
+      assertTrue(result.reviewClosed)
       assertFalse(result.selectedByModel || result.verified)
       assertFalse("Closing figure" in result.hits.single().body)
       assertEquals(AgentContext.MAX_REPLANS,budget.remaining())

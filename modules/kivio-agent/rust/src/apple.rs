@@ -331,6 +331,7 @@ async fn execute(req: Request, stop: &Notify) -> Result<Value, &'static str> {
             let secret = secret.clone();
             let result = mobile::plan(
                 mobile::Observation {
+                    conversation: Vec::new(),
                     provider,
                     system: req.system,
                     input: req.input,

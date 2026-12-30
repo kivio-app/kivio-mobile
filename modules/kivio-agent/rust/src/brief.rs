@@ -113,6 +113,7 @@ pub(super) async fn suggest(
     });
     let secret = provider.key.clone();
     let observation = mobile::Observation {
+        conversation: Vec::new(),
         provider,
         system: POLICY.to_owned(),
         input: input.to_owned(),

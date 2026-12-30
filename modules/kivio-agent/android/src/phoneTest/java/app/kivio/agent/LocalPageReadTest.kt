@@ -14,7 +14,88 @@ class LocalPageReadTest {
     observe(app,page)
   }
   private fun decide(page:ObservedPage=cover,answer:(LocalQuestion)->String)=
-    LocalPageRead.decide(goal,app,page,1,ledger(page).references(app,page,emptyList()),emptyList(),false,answer)
+    LocalPageRead.decide(goal,app,page,1,ledger(page).references(app,page,emptyList()),emptyList(),false,choose=answer)
+
+  @Test fun parallelListsOfferTheirOwnVisibleRangeAndNoHiddenOrForeignText(){
+    val left=action.copy(kind="down",label="",bounds="0 0 200 700")
+    val right=left.copy(id=49,bounds="230 0 430 700")
+    val rows=listOf(ScreenLine("Elm",240,500,400,530),ScreenLine("Outside",450,240,500,300),
+      ScreenLine("Top",10,10,100,50),ScreenLine("Hidden",20,520,160,550),ScreenLine("Birch",240,50,420,80),
+      ScreenLine("Done",10,350,100,400),ScreenLine("1=bad；2",240,10,420,35))
+    val seen=cover.copy(nodes=listOf(left,right),positions=rows,text=rows.map{it.text}-"Hidden")
+    fun select(page:ObservedPage)=LocalPageRead.decide(goal,app,page,1,emptyList(),emptyList(),false){q->
+      assertFalse(listOf("Hidden","Outside","bad").any{it in q.input})
+      assertTrue(q.input,q.input.indexOf("Top") in 0 until q.input.indexOf("Done"))
+      assertTrue(q.input,q.input.indexOf("Birch") in 0 until q.input.indexOf("Elm"))
+      assertFalse("Top" in q.grammar || "Birch" in q.examples.toString())
+      "2"
+    }
+    assertEquals(Decision("scroll",49),select(seen))
+    assertEquals("ask",select(seen.copy(positions=emptyList())).type)
+    assertEquals("ask",select(seen.copy(nodes=listOf(left,left.copy(id=49)))).type)
+  }
+
+  @Test fun aSingleListIsAnAvailableActionNotANameMatch(){
+    val list=action.copy(kind="down",label="",bounds="0 0 200 420")
+    val page=cover.copy(nodes=listOf(list),text=listOf("Alpha","Beta"),
+      positions=listOf(ScreenLine("Alpha",10,10,155,70),ScreenLine("Beta",10,300,155,350)))
+    fun next(answer:String)=LocalPageRead.decide("Find Gamma",app,page,1,emptyList(),emptyList(),false){q->
+      assertTrue("Find Gamma" in q.input && "Alpha…Beta" in q.input && "向下" in q.input)
+      assertEquals("root ::= \"0\" | \"1\"",q.grammar)
+      answer
+    }
+    assertEquals(Decision("scroll",37),next("1"))
+    assertEquals(PageProgress.EXHAUSTED,next("0").reason)
+    assertEquals(PageProgress.EXHAUSTED,next("2").reason)
+  }
+
+  @Test fun anExactVisibleFieldIsACitationOptionNotAnInstructionOrAnAutomaticAnswer(){
+    val task="Find T82 platform"
+    val page=cover.copy(nodes=listOf(action.copy(kind="down",label="")),text=listOf("Reader","T81 Main","T82 Pier","T83 West"))
+    val proof=TaskEvidence().apply{start(listOf(TaskEvidence.Item(app,task)));observe(app,page)}
+    val refs=proof.references(app,page,emptyList())
+    fun select(value:String)=LocalPageRead.decide(task,app,page,1,refs,emptyList(),true){q->
+      assertTrue(q.input,"T82 Pier" in q.input && "答" in q.grammar)
+      assertFalse("Pier" in q.grammar)
+      value
+    }
+    assertEquals("ask",select("0").type)
+    assertEquals(Decision("scroll",37),select("1"))
+    val d=select("答")
+    assertEquals("• T82 Pier",d.value)
+    assertEquals("T82 Pier",d.checks.single().quote)
+    assertFalse(proof.acceptExcerpt(app,page,page.copy(text=page.text-"T82 Pier"),d))
+    assertTrue(proof.acceptExcerpt(app,page,page,d))
+    for(ambiguous in listOf("Find T820 platform","Find AT82 platform","Find T81 and T82","Find T81 T82"))
+      assertNull(ambiguous,LocalReadCoverage.referencedRow(ambiguous,refs))
+    assertNull(LocalReadCoverage.referencedRow(task,refs+refs.single{it.quote=="T82 Pier"}.copy(quote="T82 East")))
+  }
+
+  @Test fun failedMotionReusesOnlyANegativeVerdictForIdenticalEvidenceAndGoal(){
+    val trail=PageProgress()
+    val list=cover.copy(nodes=listOf(action.copy(kind="down",label="")),text=listOf("Reader","Main","Pier"))
+    var checks=0
+    var actions=0
+    fun next(page:ObservedPage=list,task:String="Find tram"){
+      val refs=ledger(page).references(app,page,emptyList())
+      val d=LocalPageRead.decide(task,app,page,1,refs,emptyList(),false,trail){q->
+        if("否" in q.grammar){checks++;"否"}else{actions++;"1"}
+      }
+      assertEquals(Decision("scroll",37),d)
+    }
+    next()
+    next()
+    assertEquals(1,checks)
+    assertEquals(2,actions)
+    next(list.copy(window=15))
+    next(list.copy(text=list.text+"Open"))
+    next()
+    next(task="Find train")
+    trail.clear()
+    next(task="Find train")
+    assertEquals(6,checks)
+    assertEquals(7,actions)
+  }
 
   @Test fun noInternetModelOrFabricatedIdIsRequiredForNavigation(){
     val inputs=mutableListOf<LocalQuestion>()

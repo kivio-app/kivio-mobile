@@ -17,7 +17,8 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
   private var retries=0
   // A verified reader can remind the owner of the requested delivery.
   // Do not persist the hint or treat it as an image-service authorization.
-  class VerifiedRead(val image:Boolean,val brief:String)
+  sealed interface ReadEvidence
+  class VerifiedRead(val image:Boolean,val brief:String):ReadEvidence
   @Volatile var reading:VerifiedRead?=null
     private set
   fun verifiedRead(image:Boolean,brief:String=""){
@@ -34,7 +35,8 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
       // Preserve pending checks and executed lookup terms before old gestures.
       val discard=events.indexOfFirst{it.optString("state")!="checking" && !it.has("queries") &&
         it.optString("kind")!="submit_text"}
-      events.removeAt(discard.coerceAtLeast(0))
+      val old=events.removeAt(discard.coerceAtLeast(0))
+      timing?.observed(old.optString("id"),null)
     }
     val item=JSONObject().put("kind",kind).put("state",state)
     if(scope!=null)item.put("id",scope+"-"+(++sequence))
@@ -44,6 +46,8 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
     if(reason in reasons)item.put("reason",reason)
     if(attempt!=null && attempt in 1..9999)item.put("attempt",attempt)
     events.add(item)
+    if(state=="sent" || state=="failed")
+      timing?.dispatched(item.optString("id"),kind,state=="sent",reason=="stale_content")
     if(state=="done")when(kind){
       "open","navigate","tap","scroll","type"->timing?.action()
       "inspect","calculate","message_verified"->timing?.evidence()
@@ -91,6 +95,7 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
     if(item.optString("kind")!=kind)return
     if(item.optString("target")!=target.take(48) || item.optString("state")!="sent")return
     item.put("state",if(changedPage)"done" else "failed")
+    timing?.observed(item.optString("id"),changedPage)
     if(changedPage)timing?.action()
     if(changedPage)item.remove("reason") else item.put("reason","no_change")
     if(changedPage && kind=="type" && publicTerm!=null && validQuery("网页",publicTerm))
@@ -119,6 +124,7 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
     if(item.optString("target")!="X" || item.optString("state")!="sent" ||
         item.optJSONArray("queries")?.optString(0)?.equals(term,true)!=true)return
     item.put("state",if(empty)"empty" else "done")
+    timing?.observed(item.optString("id"),true)
     changed?.invoke()
   }
   fun page(page:PublicPage)=page(page,emptyList())
@@ -140,9 +146,11 @@ internal class RunTrace(scoped:Boolean=false,private val changed:(()->Unit)?=nul
     add("search",state,page.source,if(page.source=="网页")page.hits.count{it.body.isNotBlank() || state=="partial" && it.snippet.isNotBlank()} else page.hits.size)
     // Only record actual, validated public requests provided by the
     // lookup owner. The first hit's title is never a search term.
-    val attempted=queries.distinct().take(1+AgentContext.MAX_REPLANS).filter{validQuery(page.source,it)}
+    val attempted=if(page.requestBlocked)emptyList() else
+      queries.distinct().take(1+AgentContext.MAX_REPLANS).filter{validQuery(page.source,it)}
     if(attempted.isNotEmpty())events.last().put("queries",JSONArray(attempted))
-    val engines=if(page.source=="网页" || page.source=="X (Web)")route?.history(queries).orEmpty() else emptyList()
+    val engines=if(!page.requestBlocked && (page.source=="网页" || page.source=="X (Web)"))
+      route?.history(queries).orEmpty() else emptyList()
     if(engines.isNotEmpty())events.last().put("engines",JSONArray(engines.map{
       JSONObject().put("name",it.engine.name).put("issue",it.issue?.name)
     }))

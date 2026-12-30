@@ -39,7 +39,7 @@ internal fun providerPresets() = JSONArray().apply {
 internal fun modelIdValid(id:String) = id.length in 1..160 && id.none { it.isWhitespace() || it.isISOControl() }
 internal const val routerBase="https://openrouter.ai/api/v1"
 internal data class ModelCatalog(val ids:List<String>,val efforts:Map<String,Efforts>,
-  val voices:Map<String,List<String>> = emptyMap())
+  val voices:Map<String,List<String>> = emptyMap(),val windows:Map<String,Int> = emptyMap())
 internal fun modelListUrl(endpoint:String,out:Boolean?):URL{
   val base=endpoint.removeSuffix(completionPath)
   val path=when{
@@ -85,6 +85,7 @@ internal fun parseCatalog(raw:String,openRouter:Boolean=false):ModelCatalog {
   val data=root.optJSONArray("data")?:root.getJSONArray("models")
   val ids=sortedSetOf<String>()
   val efforts=mutableMapOf<String,Efforts>()
+  val windows=mutableMapOf<String,Int>()
   for(i in 0 until data.length()) {
     val item=data.optJSONObject(i) ?: continue
     if(item.optBoolean("hidden") || item.opt("visible")==false ||
@@ -94,8 +95,9 @@ internal fun parseCatalog(raw:String,openRouter:Boolean=false):ModelCatalog {
     if(!modelIdValid(id)) continue
     ids.add(id)
     Efforts.catalog(item,openRouter)?.let { efforts[id]=it }
+    DialogueArchive.declared(item)?.let { windows[id]=it }
   }
-  return ModelCatalog(ids.toList(),efforts)
+  return ModelCatalog(ids.toList(),efforts,windows=windows)
 }
 internal fun apiKey(input:String,url:String,previous:JSONObject?):String? {
   val value=input.trim().ifEmpty {

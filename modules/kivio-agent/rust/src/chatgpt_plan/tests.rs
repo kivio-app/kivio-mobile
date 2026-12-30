@@ -73,6 +73,7 @@ fn request() -> GenerateRequest {
 #[tokio::test]
 async fn planner_research_memory_and_screen_decisions_all_reject_legacy_routes() {
     let observation = || mobile::Observation {
+        conversation: Vec::new(),
         provider: provider("http://127.0.0.1:0/v1/chat/completions"),
         system: "do not call".into(),
         input: "example".into(),

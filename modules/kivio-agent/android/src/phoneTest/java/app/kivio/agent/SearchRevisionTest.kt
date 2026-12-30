@@ -42,18 +42,26 @@ class SearchRevisionTest {
   }
 
   @Test fun anOwnerAnswerCanSkipSelectionButDeviceActionsStillNeedPlanning(){
-    assertTrue(DialogueTurn.preferOwner("用一句话解释彩虹",null,false))
-    assertTrue(DialogueTurn.preferOwner("怎么打开时钟",null,false))
-    assertFalse(DialogueTurn.preferOwner("帮我打开时钟",null,false))
-    assertFalse(DialogueTurn.preferOwner("解释今天的天气",null,false))
-    assertFalse(DialogueTurn.preferOwner("帮我搜一下刚发布的版本",null,false))
+    fun request(goal:String)=JSONObject().put("prompt",goal).put("provider",JSONObject().put("id","owner"))
+    for(q in listOf("用一句话解释彩虹","怎么打开时钟")){
+      assertTrue(DialogueTurn.ownsInput(request(q),null))
+      assertFalse(DialogueTurn.pureText(request(q),null))
+    }
+    for(q in listOf("帮我打开时钟","解释今天的天气","帮我搜一下刚发布的版本")){
+      assertTrue(DialogueTurn.ownsInput(request(q),null))
+      assertFalse(DialogueTurn.pureText(request(q),null))
+    }
     val history=JSONArray().put(JSONObject().put("prompt","比较甲和乙").put("text","甲快，乙稳。")
       .put("calls",JSONArray()))
     val prior=RecentDialogue.capture(history,"owner",reply="第二个呢")
     assertNotNull(prior)
-    assertTrue(DialogueTurn.preferOwner("第二个呢",prior,true))
-    assertFalse(DialogueTurn.preferOwner("第二个呢",prior,false))
-    assertFalse(DialogueTurn.preferOwner("第二个呢",null,true))
+    val ask=request("第二个呢")
+    assertFalse(DialogueTurn.ownsInput(ask,prior))
+    ask.put("snapshot","sdk")
+    assertTrue(DialogueTurn.ownsInput(ask,prior))
+    assertFalse(DialogueTurn.ownsInput(ask,null))
+    ask.getJSONObject("provider").put("id","other")
+    assertFalse(DialogueTurn.ownsInput(ask,prior))
     assertNull(prior?.read("other"))
   }
 
@@ -65,10 +73,10 @@ class SearchRevisionTest {
       val prior=RecentDialogue.capture(rows,"owner",reply=reply)
       val input=JSONObject().put("provider",JSONObject().put("id","owner")).put("prompt",reply)
         .put("snapshot","sdk").put("context",JSONObject().put("status",""))
-      assertTrue(DialogueTurn.preferOwner(reply,prior,true))
-      assertFalse(DialogueTurn.preferOwner(reply,prior,false))
+      assertTrue(DialogueTurn.ownsInput(input,prior))
+      assertFalse(DialogueTurn.ownsInput(JSONObject(input.toString()).apply{remove("snapshot")},prior))
       assertFalse(DialogueTurn.pureText(input,prior))
-      assertFalse(DialogueTurn.preferOwner("再查一下最新时刻表",prior,true))
+      assertFalse(DialogueTurn.pureText(input.put("prompt","再查一下最新时刻表"),prior))
     }
   }
   @Test fun simpleTextUsesOneHistoryAwareRequestEvenWhenToolsAreUnavailable(){
@@ -93,9 +101,13 @@ class SearchRevisionTest {
     for(value in listOf("帮我打开时钟","怎么打开时钟，然后帮我设置闹钟","解释下现在屏幕上的内容","查询最新发布日期")){
       assertNull(DialogueTurn.plainRequest(JSONObject(input.toString()).put("prompt",value),prior))
     }
-    val direct=JSONObject(input.toString()).put("prompt","用一句话解释彩虹")
-    assertNotNull(DialogueTurn.plainRequest(direct,null))
-    assertThrows(PlanFailure::class.java){DialogueTurn(direct).textReply(null){
+    val restored=JSONObject(input.toString()).put("prompt","用一句话解释彩虹")
+    // A fresh question does not authorize forwarding an unbound transcript.
+    assertNull(DialogueTurn.plainRequest(restored,null))
+    assertNull(DialogueTurn.plainRequest(restored,prior))
+    val direct=JSONObject(restored.toString()).apply{remove("imported")}
+    assertNull(DialogueTurn.plainRequest(direct,null))
+    assertThrows(PlanFailure::class.java){DialogueTurn(input).textReply(prior){
       JSONObject().put("text","草稿").put("snapshot","no").put("calls",JSONArray().put("phone")).toString()
     }}
   }

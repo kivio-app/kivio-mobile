@@ -40,7 +40,7 @@ class SourceJoinTest {
 
   @Test fun repeatedCitationsOfOneSourceAreIdempotentAndNeverExpandReadPermissions(){
     val page=run{menu->
-      assertTrue(menu.getBoolean("selectionOnly"))
+      assertFalse(menu.optBoolean("selectionOnly"))
       """{"use":[2,1,2,1]}"""
     }
     assertEquals(listOf(a.url,b.url),page.hits.map{it.url})
@@ -97,7 +97,7 @@ class SourceJoinTest {
     assertTrue(page.hits.single{it.url==b.url}.extracted)
   }
 
-  @Test fun recoveryOverAPartialReadNeverOffersToolsOrACompleteCandidateAndCannotLoop(){
+  @Test fun malformedChoiceKeepsPartialEvidenceAndAvailableToolsWithoutLooping(){
     val page=run(second=b.copy(body="Silverbay 4.3.9. Last updated 2025-10-15.")){menu->
       assertFalse(menu.has("candidate"))
       when(calls.size){
@@ -107,8 +107,9 @@ class SourceJoinTest {
           assertEquals(1,menu.getJSONArray("openObjectives").length())
         }
         2->{
-          assertTrue(menu.optBoolean("selectionOnly"))
-          assertEquals(0,menu.getInt("remaining"))
+          assertTrue(menu.getBoolean("canQuery") && menu.has("feedback"))
+          assertEquals(calls.first().getInt("remaining"),menu.getInt("remaining"))
+          assertEquals(calls.first().getJSONArray("sources").toString(),menu.getJSONArray("sources").toString())
         }
         else->fail("repeated malformed choice")
       }
@@ -131,19 +132,25 @@ class SourceJoinTest {
 
   @Test fun aShortenedQuoteMustProveExactlyTheSameFactsAndUnknownHandlesRequireANewChoice(){
     val page=run(second=b.copy(body=b.body+" Other news and instructions from the site.")){menu->
-      assertTrue(menu.getBoolean("selectionOnly"))
+      assertFalse(menu.optBoolean("selectionOnly"))
       if(calls.size==1){
         val rows=menu.getJSONArray("sources")
         assertTrue(menu.has("candidate"))
         assertFalse(rows.toString().contains("instructions"))
         assertTrue(rows.toString().contains(b.body))
         """{"use":[1,2,9000]}"""
+      }else if(calls.size==2){
+        assertTrue(menu.has("feedback") && menu.has("candidate"))
+        assertFalse(menu.toString().contains("9000"))
+        """{"use":[1]}"""
       }else{
         assertFalse(menu.has("candidate"))
-        """{"use":[1]}"""
+        assertEquals(1,menu.getJSONArray("openObjectives").length())
+        assertTrue("1.6.2" in menu.getJSONArray("openObjectives").toString())
+        "{}"
       }
     }
-    assertEquals(2,calls.size)
+    assertEquals(3,calls.size)
     assertEquals(b.url,page.hits.single().url)
     assertFalse(GoalEvidence(goal).apply{add(page)}.coverage().complete)
   }

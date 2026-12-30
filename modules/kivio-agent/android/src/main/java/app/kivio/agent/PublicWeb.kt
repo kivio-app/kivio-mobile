@@ -11,6 +11,9 @@ import org.jsoup.Jsoup
 /** Parse downloaded documents only. The HTML parser never opens a link.
  * Snippets and documents use separate fields, including after a retry. */
 internal object PublicWeb {
+  const val MAX_QUERY_CHARS=320
+  private val siteOperator=Regex("""(?i)(?<![a-z0-9_])site\s*[:：]""")
+  fun hasSiteOperator(text:String)=siteOperator.containsMatchIn(text)
   private val spaces=Regex("""\s+""")
   private val restricted=Regex("""\b(?:log in|sign in|create an account|access denied|verify you are human|enable javascript|something went wrong|this post is (?:unavailable|private|protected)|this page is not available)\b|登录后|请登录|需要登录|访问受限|无法查看|验证码|此帖文不可用""",RegexOption.IGNORE_CASE)
   private val xSite=Regex("""(?:^|\s)site:(?:www\.)?(?:x|twitter)\.com(?=\s|/|$)""",RegexOption.IGNORE_CASE)
@@ -128,7 +131,7 @@ internal object PublicWeb {
   }
 
   fun isPostQuery(query:String):Boolean=xSite.containsMatchIn(query) ||
-    !query.contains("site:",true) && quotedDomain.containsMatchIn(query)
+    !hasSiteOperator(query) && quotedDomain.containsMatchIn(query)
   fun moreSpecific(query:String):String?{
     if(!isPostQuery(query) || query.contains("inurl:",true))return null
     val scope=if(xSite.containsMatchIn(query))"" else "site:x.com "
@@ -139,9 +142,65 @@ internal object PublicWeb {
     val reason get()=failure.description
   }
   private val plainTerms=Regex("""[\p{L}\p{M}\p{N}_+ -]{2,72}""")
-  private val sensitive=Regex("""附近|定位|住址|家庭地址|我家|邮箱|邮件|电话|聊天|保密|内部|机密|(?<![a-z0-9])(?:near me|location|private|internal|intranet|confidential|address|phone|mail|email|messages?)(?![a-z0-9])""",RegexOption.IGNORE_CASE)
-  private val privateTerms=Regex("""通讯录|联系人|隐私|我的|密码|登录|登入|令牌|钱包|验证码|推特|帮我|请问|帮忙|(?<![a-z0-9])(?:x|twitter|personal|my|me|mine|login|contacts?|dm|credentials?|please|help)(?![a-z0-9])""",RegexOption.IGNORE_CASE)
-  fun privateScope(text:String)=sensitive.containsMatchIn(text)
+  // A topic can name a kind of data without disclosing any of it. Keep
+  // the stricter combined check for the actual outbound words and recall.
+  private val privateContext=Regex("""附近|定位|住址|家庭地址|我家|保密|内部|机密|(?<![a-z0-9])(?:near me|private|internal|intranet|confidential)(?![a-z0-9])""",RegexOption.IGNORE_CASE)
+  private val dataCategory=Regex("""邮箱|邮件|电话|聊天|(?<![a-z0-9])(?:location|address|phone|mail|email|messages?)(?![a-z0-9])""",RegexOption.IGNORE_CASE)
+  private val privateTerms=Regex("""通讯录|联系人|隐私|我的|密码|登录|登入|令牌|钱包|验证码|推特|(?<![a-z0-9])(?:x|twitter|personal|my|me|mine|login|contacts?|dm|credentials?)(?![a-z0-9])""",RegexOption.IGNORE_CASE)
+  fun privateScope(text:String)=privateContext.containsMatchIn(text) || dataCategory.containsMatchIn(text)
+  fun categoryOnly(text:String)=dataCategory.containsMatchIn(text) &&
+    !privateContext.containsMatchIn(text) && !privateTerms.containsMatchIn(text) &&
+    !ChatExcerpt.sensitive(text) && text.count(Char::isDigit)<7 && MemoryShelf.safe(compact(text,text.length)) &&
+    ResearchReview.safeIndexText(text,null) && !PublicLookup.sensitiveText(text)
+  // A subject explicitly supplied by the user may itself name a category
+  // of data. Bind only the independent, checked argument, never a new
+  // term from a page or an inferred value belonging to the user.
+  // An index can tokenize a title into independent clauses, or replace
+  // its punctuation with spaces. Bind complete user-supplied clauses,
+  // never substrings of a name or a bare category. The actual outbound
+  // value still passes the full privacy and destination checks.
+  private val titleBoundary=Regex("""[\p{Po}\p{Pd}]+""")
+  // For comparison only. Do not erase a boundary, accept an address
+  // separator or rewrite the argument that the index actually receives.
+  private val titleSpacing=Regex("""[\p{Zs}\p{Pd},，、:：;；]+""")
+  fun literalTopics(request:String):Set<String>{
+    if(!categoryOnly(request))return emptySet()
+    return ChatMode.literals(request).flatMap{title->
+      val clauses=title.split(titleBoundary).map(String::trim)
+      sequenceOf(title)+clauses.asSequence().filter{part->
+        dataCategory.replace(part,"").count(Char::isLetter)>=2
+      }
+    }.filter{dataCategory.containsMatchIn(it) && dataCategory.replace(it,"").any(Char::isLetter)}
+      .sortedByDescending(String::length).toSet()
+  }
+  fun publicTopic(titles:Set<String>,term:String):Boolean{
+    return titles.isNotEmpty() && categoryOnly(term) && !privateScope(outsideTitles(titles,term))
+  }
+  private fun outsideTitles(titles:Set<String>,term:String):String{
+    // Match complete, ordered literals in a single pass. Removing one
+    // label must never assemble another from its two neighbours.
+    val words=titleSpacing.replace(term," ")
+    val labels=titles.asSequence().map{titleSpacing.replace(it," ").trim()}
+      .filter{it.isNotEmpty() && words.contains(it,true)}.distinct()
+      .joinToString("|"){Regex.escape(it)}
+    if(labels.isEmpty())return words
+    val whole=Regex("""(?<![\p{L}\p{M}\p{N}_])(?:$labels)(?![\p{L}\p{M}\p{N}_])""",RegexOption.IGNORE_CASE)
+    return whole.replace(words," ")
+  }
+  // Only the pre-existing policy category can be described, never the
+  // rejected argument. A bound title can coexist with a different issue.
+  fun categoryFeedback(term:String,titles:Set<String>):String{
+    val kinds=dataCategory.findAll(outsideTitles(titles,term)).map{
+      when(it.value.lowercase()){
+        "location"->"位置"
+        "address"->"地址"
+        "phone","电话"->"电话"
+        "mail","email","邮箱","邮件"->"邮件"
+        else->"消息"
+      }
+    }.distinct().joinToString("、")
+    return "未发送。query 中的「$kinds」类别未绑定到公开名称。可省略该类别、保留用户给出的完整标题，或读取已有来源。"
+  }
   fun genericWord(text:String)=text.lowercase() in general
   // Repeat this check at dispatch. A model refinement can change terms
   // but cannot grant a new source, send a URL or append a private filter.
@@ -150,19 +209,51 @@ internal object PublicWeb {
   private val contraction=Regex("""(?i)\bwhat['’]s\b""")
   // Sharing an already public term with a second free index is distinct
   // from electing a paid provider. No host names or account selectors.
-  fun indexTerm(term:String)=PublicLookup.valid("网页",term) && term.any{it.isLetterOrDigit()} &&
-    publicIndex.matches(term) && !privateScope(term) && !privateTerms.containsMatchIn(term) &&
-    term.replace('/',' ').let{ResearchReview.publicExtract(it,96)==compact(it,96)} && !isPostQuery(term)
-  private val publicIndex=Regex("""[\p{L}\p{M}\p{N}\p{Sc}_+ .,'’"/%-]{1,96}""")
+  fun publicPurpose(value:String)=value.length in 2..240 && value.any{it.isLetterOrDigit()} &&
+    !privateScope(value) && !privateTerms.containsMatchIn(value) && !isPostQuery(value) &&
+    value.none{it.isISOControl() || it in "/@:：＠\\#="} && ResearchReview.safeIndexText(value,null)
+
+  enum class TermIssue { LENGTH, PRIVATE, SCOPE, FORMAT, ADDRESS }
+  enum class PrivacyIssue { CATEGORY, CONTEXT, SENSITIVE }
+  // Diagnostics only. Never return the argument or change its verdict.
+  fun privateIssue(term:String,intent:SearchIntent?=null):PrivacyIssue?{
+    if(termIssue(term,intent)!=TermIssue.PRIVATE)return null
+    return when{
+      !PublicLookup.valid("网页",term) || ResearchReview.restrictedIndexText(term)->PrivacyIssue.SENSITIVE
+      privateContext.containsMatchIn(term)->PrivacyIssue.CONTEXT
+      categoryOnly(term) && intent?.permitsTopic(term)!=true->PrivacyIssue.CATEGORY
+      else->PrivacyIssue.SENSITIVE
+    }
+  }
+  // One validator at both the model boundary and dispatch. Return only a
+  // category. The rejected value is never a correction prompt or log item.
+  fun termIssue(term:String,intent:SearchIntent?=null):TermIssue?=when{
+    term.isBlank() || term.length>MAX_QUERY_CHARS->TermIssue.LENGTH
+    !PublicLookup.valid("网页",term) || (privateScope(term) && intent?.permitsTopic(term)!=true) || privateTerms.containsMatchIn(term) ||
+        ResearchReview.restrictedIndexText(term)->TermIssue.PRIVATE
+    isPostQuery(term) || hasSiteOperator(term)->TermIssue.SCOPE
+    !plainIndexWords(term)->TermIssue.FORMAT
+    '_' in term && !ResearchReview.safeIndexText(term.replace('_',' ').replace('.',' '),null)->TermIssue.PRIVATE
+    !ResearchReview.safeIndexText(term,intent)->TermIssue.ADDRESS
+    else->null
+  }
+  fun indexTerm(term:String,intent:SearchIntent?=null)=termIssue(term,intent)==null
+  // Both initial and follow-up queries are plain parameter values.
+  // Keep sentence punctuation, quotes and call syntax. Do not admit
+  // search operators, encoded separators, URLs or account selectors.
+  private val publicIndex=Regex("""[\p{L}\p{M}\p{N}\p{Sc}\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Pd}_+ .,'"\x60/%!?;:，。！？；：、…·#&*<>]+""")
+  private val embeddedAddress=Regex("""(?i)//|%[0-9a-f]{2}|\?(?=[\p{L}\p{N}_])|[a-z0-9_-]。[a-z]|(?<!:):(?!:)(?=\S)|[a-z0-9_]：(?=\S)""")
+  fun plainIndexWords(words:String)=words.length<=MAX_QUERY_CHARS && publicIndex.matches(words) && words.any(Char::isLetterOrDigit) &&
+    !hasSiteOperator(words) && !embeddedAddress.containsMatchIn(words)
   // Separate a single public site constraint from plain search words.
   // Multiple filters, paths, URLs and account-specific searches stay out.
   private val siteToken=Regex("""(?i)(?:^|\s)site:([a-z0-9.-]+)(?=\s|$)""")
-  fun scopedWords(term:String):Pair<String,String>?{
+  fun scopedWords(term:String,intent:SearchIntent?=null):Pair<String,String>?{
     val site=siteToken.findAll(term).singleOrNull()?:return null
     val host=site.groupValues[1].lowercase()
     if(!PublicDocument.publicHost(host) || PublicDocument.url("https://$host/")?.host!=host)return null
-    val words=term.replaceRange(site.range," ").trim().replace(spaces," ")
-    return if(indexTerm(words))host to words else null
+    val words=PublicSearch.scopedTerms(term,host,intent)?:return null
+    return host to words
   }
   fun backupTerm(term:String)=term.length in 2..72 && plainTerms.matches(contraction.replace(term,"what")) && term.any{it.isLetter()} &&
     PublicLookup.valid("网页",term) && ResearchReview.publicExtract(term,72)==term &&
@@ -236,20 +327,63 @@ internal object PublicWeb {
     if(parts.length() !in 1..5)invalid()
     return parts
   }
+  private const val PREVIEW_ITEMS=6
+  private const val PREVIEW_CHARS=1200
+  class IndexPreview(val snippet:String="",val excerpts:List<String> = emptyList(),val truncated:Boolean=false)
+  fun indexParts(items:org.json.JSONArray)=
+    (0 until items.length()).asSequence().map{items.opt(it) as? String}
+
+  fun indexTruncated(row:JSONObject)=row.opt("truncated")==true ||
+    row.opt("source_truncated")==true || row.opt("sourceTruncated")==true
+
+  // The transport already bounds the entire MCP response. Only cap the
+  // display window here. Store paragraph boundaries in a single string so a
+  // page with many short lines does not retain a separate object per line.
+  fun indexPreview(parts:Sequence<String?>,truncated:Boolean):IndexPreview{
+    var lost=truncated
+    val text=StringBuilder()
+    var visible=0
+    outer@for((index,part) in parts.withIndex()){
+      if(part==null){lost=true;continue}
+      for(line in part.lineSequence()){
+        val paragraph=line.replace(spaces," ").trim()
+        if(paragraph.isEmpty())continue
+        if(looksRestricted(paragraph) || accessGate(paragraph) ||
+            paragraph.any{it.isISOControl() || it=='\uFFFD'}){
+          // Suppress a gated preview. A later gate must also prevent all
+          // following text from entering a locally selectable window.
+          if(index<PREVIEW_ITEMS && text.length<PREVIEW_CHARS)return IndexPreview(truncated=true)
+          lost=true
+          break@outer
+        }
+        if(text.isNotEmpty())text.append('\n')
+        text.append(paragraph)
+        if(index<PREVIEW_ITEMS || visible==0)visible=text.length
+      }
+    }
+    val snippet=text.substring(0,minOf(visible,PREVIEW_CHARS)).replace('\n',' ')
+      .dropLastWhile{it.isHighSurrogate()}
+    if(looksRestricted(snippet) || accessGate(snippet))return IndexPreview(truncated=true)
+    return IndexPreview(snippet,if(text.length>snippet.length)listOf(text.toString()) else emptyList(),lost)
+  }
+
   fun backupResults(raw:String):List<PublicHit>{
     fun invalid():Nothing=throw Unreadable(PublicLookup.Failure.UNRECOGNIZED_PAGE)
     val parts=exaParts(raw)
     val hits=linkedMapOf<String,PublicHit>()
-    fun accept(title:String?,url:String?,preview:String?,published:String?){
+    fun accept(title:String?,url:String?,parts:Sequence<String?>,published:String?,truncated:Boolean){
       val link=PublicDocument.url(url?:return)?:return
       if(link.host=="exa.ai" || link.host.endsWith(".exa.ai") || hits.size>=5)return
+      val path=link.toString()
+      if(path in hits)return
       val name=compact(title?:return,240)
       if(name.isBlank() || looksRestricted(name))return
-      val excerpt=compact(preview.orEmpty(),1200).takeUnless(::looksRestricted).orEmpty()
+      val preview=indexPreview(parts,truncated)
+      val excerpt=preview.snippet
       val stamp=published?.take(10)?.let{try{LocalDate.parse(it).toString()}catch(_:DateTimeParseException){null}}
       val snippet=if(stamp==null || stamp in excerpt || excerpt.isEmpty())excerpt else "$stamp · $excerpt"
-      val path=link.toString()
-      hits.putIfAbsent(path,PublicHit("Exa · $name",path,if(snippet.isBlank())"" else "Exa 摘要 · $snippet"))
+      hits[path]=PublicHit("Exa · $name",path,if(snippet.isBlank())"" else "Exa 摘要 · $snippet",
+        indexExcerpts=preview.excerpts,indexTruncated=preview.truncated)
     }
     var recognized=false
     for(i in 0 until parts.length()){
@@ -264,12 +398,10 @@ internal object PublicWeb {
           val title=row.opt("title") as? String?:continue
           val url=row.opt("url") as? String?:continue
           recognized=true
-          val highlights=row.optJSONArray("highlights")?.let{items->
-            (0 until minOf(items.length(),6)).mapNotNull{items.opt(it) as? String}.joinToString(" ")
-          }
-          val preview=listOf(highlights,row.opt("summary") as? String,row.opt("text") as? String)
-            .firstOrNull{!it.isNullOrBlank()}
-          accept(title,url,preview,row.opt("publishedDate") as? String)
+          val preview=row.optJSONArray("highlights")?.let(::indexParts)
+            ?.takeIf{values->values.any{!it.isNullOrBlank()}}
+            ?:sequenceOf(row.opt("summary") as? String,row.opt("text") as? String).filterNotNull().filter{it.isNotBlank()}.take(1)
+          accept(title,url,preview,row.opt("publishedDate") as? String,indexTruncated(row))
         }
       }else for(block in value.split("\n\n---\n\n",limit=6).take(5)){
         val lines=block.split('\n',limit=6)
@@ -277,7 +409,8 @@ internal object PublicWeb {
            !lines[2].startsWith("Published: ") || !lines[3].startsWith("Author: ") ||
            lines[4] !in setOf("Highlights:","Text:"))continue
         recognized=true
-        accept(lines[0].removePrefix("Title: "),lines[1].removePrefix("URL: "),lines[5],lines[2].removePrefix("Published: "))
+        accept(lines[0].removePrefix("Title: "),lines[1].removePrefix("URL: "),sequenceOf(lines[5]),
+          lines[2].removePrefix("Published: "),indexTruncated(part))
       }
     }
     if(!recognized)invalid()

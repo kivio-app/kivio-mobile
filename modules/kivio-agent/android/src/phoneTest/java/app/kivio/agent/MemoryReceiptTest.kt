@@ -40,6 +40,43 @@ class MemoryReceiptTest {
       assertEquals(MemoryReceipt.PRESENT,commit(previous=next){fail("duplicate write")})
     }
   }
+  @Test fun aMatchingBodyElsewhereCannotConfirmACorrectionOrRestoreAForgottenEntry(){
+    val book=Recall.Book(null,System.currentTimeMillis())
+    val first=MemoryShelf.Edit("reading chair","My reading chair has a canvas seat.",null)
+    val other=MemoryShelf.Edit("library","My library reading chair has a linen seat.",null)
+    assertTrue(book.archive.apply(first,1))
+    assertTrue(book.archive.apply(other,2))
+    val id=book.archive.entries().single{it.title==first.title}.id
+    val correction=first.copy(body=other.body,replaces=id)
+    fun attempt()=commit(listOf(correction),previous=book){fail("must not overwrite or merge")}
+    assertEquals(MemoryReceipt.CONFLICT,attempt())
+    assertEquals(first.body,book.archive.entries().single{it.id==id}.body)
+    assertEquals(MemoryReceipt.PARTIAL,commit(listOf(correction,note),previous=book){saved->
+      assertEquals(first.body,saved.archive.entries().single{it.id==id}.body)
+      assertTrue(saved.archive.entries().any{it.body==note.body})
+    })
+    book.forget(id)
+    assertEquals(MemoryReceipt.REJECTED,attempt())
+    assertEquals(other.body,book.archive.entries().single().body)
+  }
+
+  @Test fun correctedPreferenceSurvivesReloadAndConfirmedForgetRemovesIt(){
+    val older=Recall.Hint("length","brief",true)
+    val revised=older.copy(value="detail")
+    var data:String?=null
+    fun book()=Recall.Book(data,System.currentTimeMillis())
+    fun change(hint:Recall.Hint)=MemoryReceipt.commit(true,true,book(),"turn",listOf(hint),emptyList()){data=it.encoded()}
+    assertEquals(MemoryReceipt.SAVED,change(older))
+    assertEquals(MemoryReceipt.SAVED,change(revised))
+    assertEquals(MemoryReceipt.REJECTED,change(older.copy(explicit=false)))
+    val current=book()
+    assertEquals("detail",current.labels()["length"])
+    current.forget("length")
+    data=current.encoded()
+    assertEquals("",book().instructions())
+    assertTrue(book().tentativeItems().isEmpty())
+  }
+
   @Test fun failedCommitsAndDisabledOrStaleMemoryDoNotClaimSuccess(){
     assertEquals(MemoryReceipt.DISABLED,commit(enabled=false){fail()})
     assertEquals(MemoryReceipt.UNCONFIRMED,commit(current=false){fail()})

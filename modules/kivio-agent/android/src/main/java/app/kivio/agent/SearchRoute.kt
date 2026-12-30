@@ -2,7 +2,12 @@ package app.kivio.agent
 
 import java.net.URI
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -59,6 +64,39 @@ internal class SearchRoute private constructor(val domestic:Boolean,private val 
   fun table(url:String)=tables[url]?.takeIf{
     PublicDocument.url(url)?.host?.let{host->host !in stoppedDocuments.keys}==true
   }
+  // A final answer belongs to this request only. Never put it in the
+  // document cache, reuse it on a follow-up, or grant a new tool call.
+  data class Delivery(val text:String,val complete:Boolean)
+  private data class Final(val question:String,val pages:List<PublicPage>,val answer:Delivery)
+  private val delivery=java.util.concurrent.atomic.AtomicReference<Final?>()
+  fun offerAnswer(question:String,page:PublicPage,text:String)=offerAnswer(question,page,text,true)
+  fun offerAnswer(question:String,page:PublicPage,text:String,complete:Boolean)=
+    offerAnswer(question,listOf(page),text,complete)
+  fun offerAnswer(question:String,pages:List<PublicPage>,text:String)=offerAnswer(question,pages,text,true)
+  fun offerAnswer(question:String,pages:List<PublicPage>,text:String,complete:Boolean){
+    delivery.set(Final(question,pages.toList(),Delivery(text,complete)))
+  }
+  // Text-only callers cannot carry an incomplete verdict.
+  fun takeAnswer(question:String,page:PublicPage,receipts:List<String>):String?=
+    takeAnswer(question,listOf(page),receipts)
+  fun takeAnswer(question:String,pages:List<PublicPage>,receipts:List<String>):String?=
+    takeDelivery(question,pages,receipts)?.takeIf{it.complete}?.text
+  fun takeDelivery(question:String,pages:List<PublicPage>,receipts:List<String>):Delivery?{
+    val result=delivery.getAndSet(null)?:return null
+    if(result.question!=question || result.pages!=pages || indexDenial()!=null)return null
+    val selected=if(pages.size==1)pages else pages.filter{it.selectedByModel}
+    if(selected.isEmpty() || selected.any{!it.verified || it.hits.any{h->h.url !in receipts}})return null
+    return result.answer
+  }
+  // Only a displayed body actually opened by this request can be
+  // assessed at delivery. This never grants access to another document.
+  fun mayReview(page:PublicPage):Boolean{
+    if(!page.awaitingSelection || indexDenial()!=null)return false
+    return page.hits.filter{it.body.isNotBlank()}.all{hit->
+      hit.url !in page.readIssues && !hit.extracted && hasRead(hit.url) &&
+        readable(page.term,hit.url)!=null && PublicDocument.url(hit.url)?.host?.let{it !in stoppedDocuments.keys}==true
+    }
+  }
   fun supplied(term:String)=supplied[term]?.hit
   fun publicPublisher(term:String,url:String)=supplied[term]?.let{it.publicPublisher && it.hit.url==url}==true
   // The user and planner both chose this exact document. For a short
@@ -109,7 +147,25 @@ internal class SearchRoute private constructor(val domestic:Boolean,private val 
     if(listOf(parent,child.url).any{url->PublicDocument.url(url)?.let{stoppedDocuments.containsKey(it.host)}!=false})return null
     return child
   }
-  fun readable(term:String,url:String):PublicHit?=supplied(term)?.takeIf{it.url==url}?:discovered(url)?:publisherLinks.entries.firstNotNullOfOrNull{
+  // Only the previous answer's numbered, visible public documents can
+  // supply these candidates. They grant no search-index or extraction access.
+  private data class Revisit(val query:PublicLookup.Query,val links:List<PublicHit>)
+  private val chosenAgain=java.util.concurrent.atomic.AtomicReference<Revisit?>()
+  fun revisit(query:PublicLookup.Query,chosen:List<PublicHit>):PublicPage?{
+    if(!query.siteAllowed() || !query.canSwitchIndex || indexDenial()!=null || supplied(query.text)!=null ||
+       chosen.size !in 1..2 || chosen.any{!PublicSearch.matchesSite(query.requiredSite,it.url) ||
+         PublicDocument.url(it.url)?.host?.let{host->stoppedDocuments.containsKey(host)}!=false})return null
+    val links=PublicDocument.publicHits(query.text,chosen.map{PublicHit(it.label,it.url)})
+    if(links.map{it.url}!=chosen.map{it.url})return null
+    if(!chosenAgain.compareAndSet(null,Revisit(query,links)))return null
+    return PublicPage(query.source,query.text,links,requiredSite=query.requiredSite)
+  }
+  fun revisited(query:PublicLookup.Query)=chosenAgain.get()?.takeIf{it.query==query}?.links?.any{hasRead(it.url)}==true
+  fun selectedAgain(query:PublicLookup.Query,page:PublicPage)=
+    !page.requestBlocked && !page.needsSource && chosenAgain.get()?.let{it.query==query && it.links==page.hits}==true
+  fun readable(term:String,url:String):PublicHit?=supplied(term)?.takeIf{it.url==url}
+    ?:chosenAgain.get()?.takeIf{it.query.text==term}?.links?.firstOrNull{it.url==url}
+    ?:discovered(url)?:publisherLinks.entries.firstNotNullOfOrNull{
     if(it.value.url==url)linked(it.key,term) else null
   }
   // Only the provider that first returned this exact public URL may read
@@ -145,11 +201,72 @@ internal class SearchRoute private constructor(val domestic:Boolean,private val 
   @Synchronized fun history(terms:List<String>):List<Attempt> =
     terms.flatMap{attempts[it].orEmpty()}.distinct().take(10)
 
+  // Only the public request is shared. A local objective, site filter,
+  // read permission or selected evidence never travels with the previews.
+  // A new user turn creates a new route. Keep case and punctuation exact.
+  private data class RequestKey(val engine:Engine,val words:String,val purpose:String?,val posts:Boolean)
+  private val previews=ConcurrentHashMap<RequestKey,CompletableDeferred<List<PublicHit>>>()
+  suspend fun previews(term:String,engine:Engine,words:String=term,purpose:String?=null,posts:Boolean=false,
+                       fetch:suspend ()->List<PublicHit>):List<PublicHit>{
+    currentCoroutineContext().ensureActive()
+    val key=RequestKey(engine,words,purpose,posts)
+    val mine=CompletableDeferred<List<PublicHit>>()
+    val pending=previews.putIfAbsent(key,mine)
+    if(pending!=null){
+      // Waiting is cancellable and cannot cancel another goal's request.
+      val rows=pending.await()
+      currentCoroutineContext().ensureActive()
+      // Distinct site scopes can have the same outbound words. Each
+      // reviewer still needs to know which index supplied its results.
+      synchronized(this){
+        if(attempts[term].orEmpty().none{it.engine==engine && it.issue==null})note(term,engine)
+      }
+      return rows
+    }
+    try{
+      val rows=fetch()
+      currentCoroutineContext().ensureActive()
+      mine.complete(rows)
+      return rows
+    }catch(e:Throwable){
+      previews.remove(key,mine)
+      // A provider timeout is local to the owner coroutine. A sibling
+      // with budget left may still use its own allowed fallback.
+      mine.completeExceptionally(if(e is TimeoutCancellationException)java.io.InterruptedIOException() else e)
+      throw e
+    }
+  }
+
+  // A model asking a second question about the same goal has already
+  // assessed the first results. Changing the terms need not send it back
+  // to the same corpus. Carry only engine IDs, scoped to that goal. No
+  // second request is started here. Explicit retries still use unusedIndex.
+  fun refinementTrail(previous:PublicLookup.Query):List<Engine>{
+    if(!previous.canQueryIndexes || previous.objective==null)return emptyList()
+    val latest=history(listOf(previous.text)).map{it.engine}.filter{it in freeIndexes}
+    return (latest.asReversed()+previous.indexTrail).distinct().take(freeIndexes.size)
+  }
+
+  fun orderFor(query:PublicLookup.Query):List<Engine>{
+    if(query.indexTrail.isEmpty() || !query.canQueryIndexes || query.objective==null)return freeIndexes
+    // Prefer unused indexes in configured order, then least recently used.
+    // This can only reorder the allowed list, never open a closed service.
+    val localFilter=query.publicWords!=query.text
+    // Regional search serializes site filters into its request. When
+    // a host is bound, rotate only indexes with an identical disclosure
+    // contract. Do not promote a regional fallback above a keyword API.
+    val eligible=freeIndexes.filterNot{localFilter && it==Engine.BING}
+    val ranked=eligible.sortedBy{engine->
+      query.indexTrail.indexOf(engine).let{if(it<0)0 else query.indexTrail.size-it}
+    }.iterator()
+    return freeIndexes.map{if(it in eligible)ranked.next() else it}
+  }
+
   // The reviewer can ask for a second opinion, never supply an endpoint.
   // A timeout never returned a result. If the user needs the document,
   // allow one retry after the other free index has also been consulted.
   @Synchronized fun unusedIndex(query:PublicLookup.Query):Engine?{
-    if(query.objective==null || !query.canSwitchIndex || indexDenial()!=null)return null
+    if(query.objective==null || !query.canQueryIndexes || indexDenial()!=null)return null
     val prior=history(listOf(query.text))
     if(prior.isEmpty() || prior.any{it.issue?.blocksAlternatives==true})return null
     val unused=freeIndexes.firstOrNull{index->
@@ -184,7 +301,7 @@ internal class SearchRoute private constructor(val domestic:Boolean,private val 
     }
     const val PREF="webSearch"
     const val PREFIX="profile:"
-    val choices=setOf("auto","cn","global")
+    val choices=setOf("auto","cn","global","exa")
     fun global()=SearchRoute(false,null)
     fun resolve(mode:String,locale:Locale,service:SearchService?=null):SearchRoute{
       val local=when(mode){
@@ -193,7 +310,13 @@ internal class SearchRoute private constructor(val domestic:Boolean,private val 
         else->locale.country.equals("CN",true) || locale.language=="zh" &&
           (locale.script=="Hans" || locale.script.isEmpty() && locale.country.isEmpty())
       }
-      return SearchRoute(local,service?.takeIf{mode==PREFIX+it.id},if(mode=="cn")worldwide.reversed() else worldwide)
+      // An index preference does not change DNS region or enable a paid account.
+      val order=when(mode){
+        "cn"->worldwide.reversed()
+        "exa"->listOf(Engine.EXA,Engine.PARALLEL,Engine.BING)
+        else->worldwide
+      }
+      return SearchRoute(local,service?.takeIf{mode==PREFIX+it.id},order)
     }
   }
 }

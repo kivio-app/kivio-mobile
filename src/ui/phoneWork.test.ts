@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Progress, ToolEvent } from '../../modules/kivio-agent'
-import { progressDelay, workDisclosure } from './phoneWork'
+import { progressDelay, searchHistoryTitle, workDisclosure } from './phoneWork'
 import { traceGroups } from './phoneTrace'
-import { phoneActivity } from './phoneVisual'
+import { incompleteTask, phoneActivity } from './phoneVisual'
 import { phoneReplyContent } from './phoneTaskTurn'
 import { safeTextPrefix, streamFrame, StreamPacer } from './streamMotion'
 
@@ -14,6 +14,27 @@ const lookup: ToolEvent = { id: 's', kind: 'search', state: 'running' }
 const done: ToolEvent = { ...lookup, state: 'done', count: 2 }
 const groups = (...activity: ToolEvent[]) => traceGroups(phoneActivity({ ...turn, activity }).rows, zh).groups
 const work = { busy: true, replying: false, groups: groups(plan) }
+
+test('a web answer has one neutral history title and retains the actual evidence receipts', () => {
+  for (const state of ['done', 'partial', 'failed'] as const) {
+    const item = { ...done, state }
+    const answer = { ...turn, text: 'A supported result', completed: state === 'done', activity: [plan, item] }
+    const { receipts } = phoneActivity(answer)
+    assert.equal(searchHistoryTitle(answer, receipts, zh), '搜索记录')
+    assert.equal(searchHistoryTitle(answer, receipts, (_, en) => en), 'Search activity')
+    assert.equal(incompleteTask(answer, receipts), state !== 'done')
+    assert.equal(item.state, state)
+  }
+})
+
+test('web receipts never hide missing output, a failed action or unconfirmed delivery', () => {
+  const reply = { ...turn, text: 'Some text' }
+  assert.equal(searchHistoryTitle(turn, [done], zh), '')
+  assert.equal(searchHistoryTitle(reply, [plan], zh), '')
+  for (const kind of ['tap', 'submit_text', 'message_verified', 'app_search', 'verify']) {
+    assert.equal(searchHistoryTitle(reply, [done, { kind, state: 'failed' }], zh), '')
+  }
+})
 
 test('the work header follows a live search without closing between actions', () => {
   for (const stage of ['正在搜索网页', '正在读取原文', '正在读取网页副本', '正在核对原文依据']) {

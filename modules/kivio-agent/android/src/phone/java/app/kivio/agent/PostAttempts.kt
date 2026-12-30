@@ -9,7 +9,7 @@ import org.json.JSONObject
 internal class PostAttempts {
   private data class Edit(val window:Int,val value:String,val goal:String,val attempted:Boolean=false)
   private data class Attempt(val value:String,val submitted:Boolean,val result:Boolean,val app:String,val goal:String,
-                             val empty:Boolean=false,val leads:Set<Int> = emptySet()){
+                             val empty:Boolean=false,val leads:Set<Int> = emptySet(),val observedLink:Boolean=false){
     fun matches(app:String,goal:String)=this.app==app && this.goal==goal
   }
   private var typed:Edit?=null
@@ -29,20 +29,23 @@ internal class PostAttempts {
     next.submittedCount=submittedCount
   }
 
-  private fun remember(value:String,submitted:Boolean,app:String,goal:String){
+  private fun remember(value:String,submitted:Boolean,app:String,goal:String,observedLink:Boolean=false){
     val key=PublicQuery.key(value)
     val prior=terms[key]?.takeIf{it.matches(app,goal)}
     if(!submitted && prior!=null){
-      terms[key]=prior.copy(result=true)
+      terms[key]=prior.copy(result=true,observedLink=observedLink || prior.observedLink)
       return
     }
     terms.remove(key)
     if(terms.size>=6)terms.remove(terms.keys.first())
-    terms[key]=Attempt(value,submitted,!submitted || prior?.result==true,app,goal)
+    terms[key]=Attempt(value,submitted,!submitted || prior?.result==true,app,goal,
+      observedLink=observedLink || prior?.observedLink==true)
   }
 
   private fun verified(app:String,goal:String)=terms.values.filter{
-    it.matches(app,goal) && (it.submitted || it.result) && PublicQuery.allowed(app,goal,it.value)
+    // An exact, independently observed app result survives the loss of
+    // the originating page. It records an attempt, never a new permission.
+    it.matches(app,goal) && (it.submitted || it.result) && (it.observedLink || PublicQuery.allowed(app,goal,it.value))
   }
 
   // A submission followed by the matching results is one query. Merely
@@ -74,10 +77,10 @@ internal class PostAttempts {
     }
     if(page.window!=before.window || page.app!=before.app || !PostNavigation.supports(page) ||
        !PublicQuery.supports(page.app,goal))return
-    // A feed count may change while both trees still prove the same
-    // search. Keep the stricter full text and row check for quotations.
+    // Match individual leads, never a position in a changing feed. Reusing
+    // a lead for planning grants neither a reference nor an action.
     var leads=emptySet<Int>()
-    if(page.text==before.text && page.rows==before.rows && PostExcerpt.scoped(before,goal)){
+    if(PostExcerpt.scoped(before,goal)){
       val current=PostExcerpt.cards(page,goal)
       if(current.isNotEmpty()){
         val previous=PostExcerpt.cards(before,goal).map{it.lead}.toSet()
@@ -92,26 +95,25 @@ internal class PostAttempts {
         }
         // The optional release-specific fallback isn't a general answer.
         // For other subjects keep leads with the planner until verified.
-        if(excerpt==null && PublicWeb.publicUpdate(goal))excerpt=PostExcerpt.summary(stable,goal,english)
+        if(excerpt==null && page.text==before.text && page.rows==before.rows && PublicWeb.publicUpdate(goal))
+          excerpt=PostExcerpt.summary(stable,goal,english)
       }
     }
     // An existing results page may have been reached by a suggestion, an
     // image-guided tap or an earlier visit. Verify the query in both live
     // trees, since editor values aren't in the page's ordinary text list.
-    val current=PostResultPage.query(page)?:return
-    val previous=PostResultPage.query(before)?:return
+    val late=link?.delayed(before,page,goal)
+    val current=late?:PostResultPage.query(page)?:return
     val key=PublicQuery.key(current)
-    if(key!=PublicQuery.key(previous))return
-    val late=link?.delayed(page,goal,current)?.takeIf{key !in terms && PostExcerpt.scoped(before,goal) &&
-      before.searchFeedback==page.searchFeedback}
+    if(late==null && key!=PublicQuery.key(PostResultPage.query(before)?:return))return
     val value=terms[key]?.takeIf{it.matches(page.app,goal)}?.value?:
       typed?.takeIf{it.goal==goal && PublicQuery.key(it.value)==key}?.value?:late?:requestedTerm(current,page.app,goal)?:return
-    remember(value,false,page.app,goal)
+    remember(value,false,page.app,goal,observedLink=late!=null)
     val attempt=terms.getValue(key)
     val empty=page.searchFeedback==SearchFeedback.EMPTY && before.searchFeedback==SearchFeedback.EMPTY &&
       page.selectedTabs==before.selectedTabs && PostExcerpt.publicHeaders(before) && PostExcerpt.publicHeaders(page)
     terms[key]=attempt.copy(empty=empty,leads=(attempt.leads+leads).toList().takeLast(12).toSet())
-    if(late!=null)confirmed(late)
+    if(late!=null && !attempt.submitted)confirmed(late)
   }
 
   // Only task-owned inputs and revalidated public results. An editor echo
@@ -160,7 +162,7 @@ internal class PostAttempts {
   @Synchronized fun observeLink(link:PostSearchLink,page:ObservedPage,goal:String):String? {
     val term=link.observe(page,goal)?:return null
     typed=null
-    remember(term,false,page.app,goal)
+    remember(term,false,page.app,goal,observedLink=true)
     return term
   }
 

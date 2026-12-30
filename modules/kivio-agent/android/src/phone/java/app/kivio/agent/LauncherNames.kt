@@ -30,7 +30,13 @@ internal object LauncherNames {
     }
   }
 
-  fun confirmed(c:Context,name:String):String?{
+  fun confirmed(c:Context,name:String,capability:String?=null):String?{
+    if(!safe(name))return null
+    val apps=c.launchers().filter{ClickService.permitted(it.packageId)}
+    TaskRouter.uniqueReadHandler(name,apps,capability)?.let{app->
+      if(safe(app.title) && CommunicationApps.available(c).none{it.packageId==app.packageId})return app.title
+    }
+    if(capability!=null)return null
     val options=matches(c,listOf(name))[name].orEmpty()
     if(options.isEmpty())return null
     val localized=options.filter{localized(c,it,name)}

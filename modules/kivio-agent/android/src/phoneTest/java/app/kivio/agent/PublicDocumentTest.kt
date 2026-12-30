@@ -474,6 +474,18 @@ class PublicDocumentTest {
     assertEquals(1,calls.size)
   }
 
+  @Test fun publicIdentifiersRoundTripWithoutAdmittingArbitraryQueryValues(){
+    val path="https://catalogue.dev/entry"
+    for(key in listOf("org.reader.library","com.example.Reader_2&hl=en_US&gl=US","net.viewer&lang=zh-Hans")){
+      val target="$path?id=$key"
+      assertEquals(target,PublicDocument.url("$target&utm_source=x#reviews").toString())
+      assertEquals(target,PublicDocument.preview(target).toString())
+    }
+    for(key in listOf("foo","a.b&id=c.d","a.b&token=abc","a.b&lang=email%40test.com",
+      "org.user%40name.com","org..reader","a.b&page=1","a.b&hl=fr&hl=en","a.b&gl=USA","a.b&next=elsewhere"))
+      assertNull(key,PublicDocument.url("$path?id=$key"))
+  }
+
   @Test fun blockedAddressesScopesAndCredentialsCannotBeRead(){
     assertEquals(notes+"?page=3",PublicDocument.url(notes+"?utm_source=promo&page=3#archive").toString())
     for(suffix in listOf("?page=3&page=2","?page=private","?page=12345","?page=3&auth=abc")){

@@ -7,6 +7,7 @@ import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.UnknownHostException
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -126,22 +127,34 @@ internal class ImageService(transport:OkHttpClient=shared){
     if(request.opt("status")!="running" || request.has("ticket") || request.has("images") ||
        request.opt("model")!=provider.opt("model") || request.opt("profile")!=provider.opt("id") ||
        request.has("reference")!=(reference!=null))throw Failure("input")
+    if(reference!=null){
+      val id=request.optJSONObject("reference")?.opt("id") as? String
+      if(id.isNullOrBlank() || reference.name!="$id.png")throw Failure("reference")
+    }
     val separate=ArtPlan.separate(request)
     if(request.has("secondPrompt") && !separate)throw Failure("input")
     val count=if(separate)1 else request.getInt("count")
     val size=request.getString("size")
     val prompts=if(separate)listOf(request.getString("prompt"),request.getString("secondPrompt"))
       else listOf(request.getString("prompt"))
+    var firstInput:ByteArray?=null
     for((index,prompt) in prompts.withIndex()){
       checkLive()
       if(!allowed())throw Failure("cancelled")
-      val result=send(provider,prompt,size,count,reference)
+      val result=send(provider,prompt,size,count,reference){bytes->
+        // Revalidate before the second POST without retaining a second full PNG.
+        if(separate){
+          val digest=MessageDigest.getInstance("SHA-256").digest(bytes)
+          if(index==0)firstInput=digest else if(!digest.contentEquals(firstInput))throw Failure("reference")
+        }
+      }
       checkLive()
       save(result,index<prompts.lastIndex)
     }
   }
 
-  private fun send(provider:JSONObject,prompt:String,size:String,count:Int,reference:File?):Result{
+  private fun send(provider:JSONObject,prompt:String,size:String,count:Int,reference:File?,
+                   verifyInput:(ByteArray)->Unit={}):Result{
     checkLive()
     if(provider.has(ChatGptCatalog.ACCOUNT))throw Failure("config")
     val endpoint=provider.opt("endpoint") as? String?:throw Failure("config")
@@ -158,6 +171,7 @@ internal class ImageService(transport:OkHttpClient=shared){
         .toRequestBody("application/json; charset=utf-8".toMediaType())
     }else{
       val image=referenceBytes(reference)
+      verifyInput(image)
       MultipartBody.Builder().setType(MultipartBody.FORM)
         .addFormDataPart("model",model).addFormDataPart("prompt",prompt)
         .addFormDataPart("size",size).addFormDataPart("n",count.toString())

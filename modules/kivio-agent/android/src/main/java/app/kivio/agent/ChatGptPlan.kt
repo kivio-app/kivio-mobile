@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit
 /** This directory is for ChatGPT plan usage only. The API-key model
  * catalogue, image tools, speech services and search bindings never see it. */
 internal class ChatGptCatalog(client:OkHttpClient=OkHttpClient()){
-  data class Model(val slug:String,val name:String,val efforts:Efforts?=null)
+  data class Model(val slug:String,val name:String,val efforts:Efforts?=null,val window:Int?=null)
   class Failure(val kind:String):Exception(kind)
   private val http=client.newBuilder().retryOnConnectionFailure(false)
     .followRedirects(false).followSslRedirects(false).cookieJar(CookieJar.NO_COOKIES)
@@ -58,7 +58,7 @@ internal class ChatGptCatalog(client:OkHttpClient=OkHttpClient()){
         val name=(item.opt("display_name") as? String)?.trim()?.takeIf{
           it.length in 1..160 && it.none{c->c.isISOControl() || Character.getType(c)==Character.FORMAT.toInt()}
         }?:slug
-        unique[slug]=Model(slug,name,Efforts.catalog(item,false))
+        unique[slug]=Model(slug,name,Efforts.catalog(item,false),DialogueArchive.declared(item))
         if(unique.size>=256)break
       }
       return unique.values.toList()
@@ -78,7 +78,7 @@ internal class ChatGptCatalog(client:OkHttpClient=OkHttpClient()){
       val id=profileId(account,model.slug)
       return JSONObject().put("id",id).put("service",account).put(ACCOUNT,account)
         .put("name",label).put("endpoint",RESPONSES).put("key","")
-        .put("model",model.slug).put("efforts",model.efforts?.encode())
+        .put("model",model.slug).put("efforts",model.efforts?.encode()).put("contextWindowTokens",model.window)
     }
 
     // Validate both the pinned endpoint and the live native profile before

@@ -10,13 +10,6 @@ import org.json.JSONObject
 internal object ImageHandoff {
   const val GUIDE="""
 有 localReadings 时本机已保留上轮查阅结果，即使目录为空也可用。结合 recentDialogue 还原本轮省略的主体和交付要求。用户要接着制图，直接提议 {"tool":"generate_image","target":"last_read","objective":"基于上文写完整主体和要求"}，本机会在确认卡补入查阅结果。资料已有就不用重查，风格可自行设计，不追问。目录非空时还可选择部分时段，只有编号、时间和单位。若本次要把刚查到的读数制成一张图，单独提议 generate_image，target 用 last_read: 后接所需编号，按本次时间范围选取，例如 "last_read:1,2"。注意跨天。objective 写明用户要的对象、范围和样式，不编造数值。本机会在确认卡补入选中的原值。不要把几个时点说成全天数据。换题、资料不适用或用户要求重新核实时不用该目录。"""
-  // Deliberately omit SDK/tool instructions: all data slots are already
-  // bound on this device. The model only chooses intent and presentation.
-  const val FOLLOW_UP="""你只选择如何使用刚查好的资料，不负责查数据或调用工具。recentDialogue 中上轮用户问题已经查完，完整结果在本机，localReadings 是可选的时段索引，空数组也表示本机有完整资料。本机会自动填入地点、日期、原始数值和单位，不需要你写出或索取这些信息。
-只输出一个 JSON。goal 是本轮新消息。如果是把刚才的查阅结果生成一张新图片，包括省略对象直接让生成，输出 {"use":"image","brief":"只描述成品的主体、标题、视觉风格与布局"}。默认全部，只有明确要部分时段才附 ids 数组，按 localReadings 的 id 选择。可选 size 为 1024x1024、1536x1024 或 1024x1536。不要写打开应用、查资料的过程、对话指令、占位符或数值。
-如果只需要用刚才的结果做比较、计算、整理、解释或改写成文字，返回 {"use":"answer"}。有 previous 时用它理解这一句补充，以上一轮查阅结果作为可用资料。
-若是换题、新查阅、另一个创作主题、取消、只讨论能力或不涉及上轮资料，只返回 {"use":"other"}。不能提交授权、输出工具或提问。"""
-  const val TEXT_FOLLOW_UP="""判断 goal 是否只要用上轮查好的资料做比较、计算、整理、解释或改写为文字。完整资料在本机，recentDialogue 是原问题，localReadings 是可选目录。只需上轮结果返回 {"use":"answer"}，换题、查新信息、创作图片或其他操作返回 {"use":"other"}。只返回一个 JSON。"""
   fun answers(raw:String)=runCatching{
     val obj=PlanWire.envelope(raw) as? JSONObject
     obj?.length()==1 && obj.opt("use")=="answer"
@@ -60,34 +53,49 @@ internal object ImageHandoff {
 
   fun eligible(plan:GoalPlan):Boolean{
     val step=plan.steps.singleOrNull()?:return false
-    return plan.tail==null && step.tool=="phone" && step.value=="inspect" && step.lookup==null &&
+    return plan.subject?.playback!=true && plan.tail==null && step.tool=="phone" && step.value=="inspect" && step.lookup==null &&
       step.objective.isNotBlank() && step.coverage in setOf("","single")
+  }
+
+  // The host has already separated independent web work. The device
+  // capability must still be exactly one ordinary inspection.
+  fun eligible(plan:GoalPlan,parallel:Boolean):Boolean{
+    if(!parallel)return eligible(plan)
+    val read=AppReading.branch(plan.steps)?:return false
+    return plan.steps.size>1 && plan.subject?.playback!=true && plan.tail==null &&
+      !plan.imageAfterRead && !plan.imageAfterSearch && read.objective.isNotBlank()
   }
 
   // The active host, not the model, binds this to an exact chat entry.
   // A setup card may delay launch, so the follow-up TTL starts at completion.
   class Pending(row:JSONObject,private val scope:String,private val model:String,
-                private val image:String,val requested:Boolean,private val day:LocalDate=LocalDate.now()){
+                private val image:String,val requested:Boolean,private val day:LocalDate=LocalDate.now(),
+                private val parallel:Boolean=false,private val resumedRequest:String?=null){
     private val owner=WeakReference(row)
     fun owns(row:JSONObject)=owner.get()===row
     fun completed(row:JSONObject,current:String,planner:String,profile:String,now:Long,
-                  today:LocalDate=LocalDate.now(),proof:RunTrace.VerifiedRead?=null):Anchor?{
+                  today:LocalDate=LocalDate.now(),proof:RunTrace.ReadEvidence?=null):Anchor?{
+      val joined=proof as? TaskSources.JoinedRead
       if(!owns(row) || current!=scope || planner!=model || profile!=image || day!=today ||
-          row.opt("completed")!=true || row.opt("reported")!=true)return null
-      return Anchor(row,scope,model,image,now,day,proof)
+          row.opt("reported")!=true || parallel!=(joined!=null) ||
+          row.opt("completed")!=(joined?.complete?:true) || requested && joined!=null)return null
+      if(resumedRequest!=null && (requested || proof==null))return null
+      return Anchor(row,scope,model,image,now,day,proof,resumedRequest)
     }
   }
 
-  // Minted only for a live, standalone read. Neither reloading a transcript
+  // Minted only for a live read. Neither reloading a transcript
   // nor copying one into a new chat restores this reference.
   class Anchor @JvmOverloads constructor(row:JSONObject,private val scope:String,private val planner:String,
                private val profile:String,private val at:Long,private val day:LocalDate=LocalDate.now(),
-               proof:RunTrace.VerifiedRead?=null){
+               proof:RunTrace.ReadEvidence?=null,private val resumedRequest:String?=null){
     private val owner=WeakReference(row)
     private val task=row.opt("task")
     private val record=row.opt("recordId")
+    private val prompt=row.opt("prompt")
     // Freeze the verified, user-visible report before rendering cards or
     // mutating presentation state. The proof is live and never serialized.
+    private val joined=proof as? TaskSources.JoinedRead
     private val captured=capture(row,proof)
     private var question:WeakReference<JSONObject>?=null
     private class Reply(val row:WeakReference<JSONObject>,val id:String,val prompt:String,val text:String)
@@ -141,7 +149,7 @@ internal object ImageHandoff {
            row.opt("prompt")!=reply.prompt || row.opt("text")!=reply.text)return null
       }
       val row=rows.optJSONObject(at)?:return null
-      if(row!==owner.get() || row.opt("recordId")!=record || row.opt("task")!=task ||
+      if(row!==owner.get() || row.opt("recordId")!=record || row.opt("task")!=task || row.opt("prompt")!=prompt ||
          row.optBoolean("priorProvider") || row.optBoolean("contextRestricted"))return null
       // A restatement while reviewing may request a new draft, never
       // submit or reuse the previous authorization ticket.
@@ -153,14 +161,22 @@ internal object ImageHandoff {
     }
     private fun usable(row:JSONObject):Boolean{
       val steps=row.optJSONArray("checklist")?:return false
-      return row.opt("completed")==true && row.opt("reported")==true && row.opt("device")==true &&
+      val matched=row.opt("completed")==(joined?.complete?:true) &&
+        (joined?.matches(row,steps)?: (steps.length()==1 && steps.optJSONObject(0)?.opt("state")=="done"))
+      return matched && row.opt("reported")==true && row.opt("device")==true &&
         row.optString("task").isNotBlank() && !row.optBoolean("priorProvider") && !row.optBoolean("contextRestricted") &&
         !row.optBoolean("privateResult") && !row.optBoolean("chatOnly") && row.optString("file").isBlank() &&
-        forbidden.none(row::has) && (!row.has("calls") || row.optJSONArray("calls")?.length()==0) &&
-        steps.length()==1 && steps.optJSONObject(0)?.opt("state")=="done"
+        forbidden.none(row::has) && (!row.has("calls") || row.optJSONArray("calls")?.length()==0)
     }
-    private fun capture(row:JSONObject,proof:RunTrace.VerifiedRead?):Reading?{
+    private fun capture(row:JSONObject,proof:RunTrace.ReadEvidence?):Reading?{
       if(!usable(row))return null
+      val subject=RecentDialogue.readText(resumedRequest?:row.optString("prompt"))?:return null
+      val question=RecentDialogue.excerpt(subject.value,800)
+      // Without a verified phone read only the independently checked
+      // public excerpts are available. Ignore the entire failed trace.
+      if(joined?.usesDevice==false){
+        return Reading(question,emptyList(),joined.answer,partial=true)
+      }
       // Inspect can include typing in an app's search field, or follow
       // a failed public lookup. Neither receipt is itself evidence. Only
       // the live reader's successful final verification can admit them.
@@ -175,26 +191,49 @@ internal object ImageHandoff {
         if((kind=="nodes" || kind=="vision") && item.opt("state")=="done")read=true
       }
       if(!read && proof==null)return null
-      val question=RecentDialogue.safeQuestion(row.optString("prompt"))?:return null
-      val raw=row.opt("text") as? String?:return null
+      val raw=joined?.answer?:row.opt("text") as? String?:return null
       val text=MobilePresentation.present(raw).body
-      if(text.length !in 1..1800)return null
-      val answer=RecentDialogue.safeQuestion(text)?:return null
+      if(joined==null && text.length>1800)return null
+      val visible=RecentDialogue.readText(text)?:return null
+      val answer=visible.value
+      if(joined?.complete==false || resumedRequest!=null || subject.redacted || visible.redacted)
+        return Reading(question,emptyList(),answer,partial=joined?.complete==false,textOnly=true)
       val points=ReadingPresentation.points(answer).takeIf{it.size<=8}.orEmpty()
-      return Reading(RecentDialogue.excerpt(question,800),points,answer)
+      return Reading(question,points,answer)
     }
   }
 
   class Reading internal constructor(private val question:String,private val points:List<List<String>>,
-                                     private val answer:String,private val replies:List<Pair<String,String>> = emptyList()){
-    fun followedBy(turns:List<Pair<String,String>>)=Reading(question,points,answer,turns)
-    fun context(owner:String)=RecentDialogue.readSubject(owner,question,replies.map{it.first})
+                                     private val answer:String,private val replies:List<Pair<String,String>> = emptyList(),val partial:Boolean=false,
+                                     val textOnly:Boolean=partial){
+    fun followedBy(turns:List<Pair<String,String>>)=Reading(question,points,answer,turns,partial,textOnly)
+    fun sharesTurn(owner:String,dialogue:RecentDialogue?)=
+      replies.isEmpty() && dialogue?.anchorsRead(owner,question)==true
+
+    // The public transcript already contains an inert status for this
+    // request. Keep its preceding turns instead of replacing them with a
+    // single placeholder. Only the text answer path may see the report.
+    fun context(owner:String,dialogue:RecentDialogue?=null)=
+      dialogue?.takeIf{sharesTurn(owner,it)}?:RecentDialogue.readSubject(owner,question,replies.map{it.first},partial)
     // Applied only after the same chat profile chooses a text-only follow-up.
     // Never give the independent selector a report or let it authorize work.
-    fun supplyAnswer(input:JSONObject){
+    fun supplyAnswer(input:JSONObject,dialogue:RecentDialogue?=null){
       input.remove("snapshot")
-      val history=JSONArray().put(JSONObject().put("prompt",question).put("text",answer))
-      for((prompt,text) in replies)history.put(JSONObject().put("prompt",prompt).put("text",text))
+      val owner=input.optJSONObject("provider")?.optString("id").orEmpty()
+      val prior=if(sharesTurn(owner,dialogue))checkNotNull(dialogue?.read(owner)) else JSONArray()
+      // Replace only the inert status of this read. Compact the resulting
+      // transcript once, with the same window and ordering as normal chat.
+      val entries=buildList{
+        for(i in 0 until prior.length()-1){
+          val row=prior.getJSONObject(i)
+          add(DialogueArchive.Entry(row.getString("prompt"),row.getString("text"),
+            unverified=row.opt("unverified") as? String))
+        }
+        add(DialogueArchive.Entry(question,answer))
+        for((prompt,text) in replies)add(DialogueArchive.Entry(prompt,text))
+      }
+      val history=DialogueArchive(entries.asReversed()).forModel(
+        DialogueArchive.tokens(input.optJSONObject("provider")),input.optString("prompt"))
       input.put("imported",history)
         .put("text_only",true).put("chat_only",true)
     }
@@ -209,7 +248,7 @@ internal object ImageHandoff {
       JSONObject().put("id",i+1).put("at",p[0].trim()).put("unit",p[2])
     })
     fun bind(step:GoalStep):GoalStep?{
-      if(!isSelection(step.target) || !ArtPlan.valid(step))return null
+      if(textOnly || !isSelection(step.target) || !ArtPlan.valid(step))return null
       val subject=step.objective.takeUnless{it.trim()==question}?:DEFAULT_BRIEF
       if(step.target==WHOLE){
         // The reviewed, visible report stays local until explicit approval.

@@ -33,7 +33,25 @@ class ResearchRecoveryTest {
   private fun run(reader:Reader,initial:PublicPage=page(first,second))=
     TaskResearch.reviewAll(listOf(q),listOf(initial),reader,5000,null).single()
 
-  @Test fun aFailedReviewOfARealReadCanRecoverWithAFreshSmallBodyOnlyRequest(){
+  @Test fun anUnchangedShortObservationCannotRepairARejectedRequest(){
+    val counts=listOf("context","request","network","service","timeout").map{failure->
+      val reader=Reader{n,_->when(n){
+        1->"""{"read":[2]}"""
+        2->throw PlanFailure(failure)
+        else->if(failure=="context" || failure=="request")throw PlanFailure(failure) else """{"use":[2]}"""
+      }}
+      val result=run(reader)
+      assertEquals(listOf(second.url),reader.reads)
+      assertTrue(result.hasReadableContent)
+      assertEquals(failure !in setOf("context","request"),result.verified && result.selectedByModel)
+      if(reader.packets.size>2)assertEquals(reader.packets[1].apply{remove("clock")}.toString(),
+        reader.packets[2].apply{remove("clock")}.toString())
+      reader.packets.size
+    }
+    assertEquals(listOf(2,2,3,3,3),counts)
+  }
+
+  @Test fun aFailedReviewRetriesOnceWithASmallerWindowAndTheSameTools(){
     for(failure in listOf(PlanFailure("request"),PlanFailure("runtime"),PlanFailure("context"),
         PlanFailure("network"),PlanFailure("timeout"),PlanFailure("service"),SocketTimeoutException(),EOFException())){
       val reader=Reader{n,_->when(n){
@@ -46,18 +64,37 @@ class ResearchRecoveryTest {
       assertTrue(failure.javaClass.simpleName,result.selectedByModel && result.verified)
       assertEquals(listOf(first.url),reader.reads)
       val packet=reader.packets.last()
-      assertTrue(packet.getBoolean("selectionOnly"))
-      assertEquals(0,packet.getInt("remaining"))
-      assertEquals(0,packet.getJSONArray("attempts").length())
+      assertEquals(AgentContext.MAX_REPLANS-1,packet.getInt("remaining"))
+      assertTrue(packet.getBoolean("canQuery"))
+      assertEquals(q.objective,packet.getString("goal"))
+      assertEquals(reader.packets[1].getJSONArray("attempts").toString(),packet.getJSONArray("attempts").toString())
+      assertEquals(2,packet.getJSONArray("attempts").length())
       val rows=packet.getJSONArray("sources")
-      assertEquals(1,rows.length())
+      assertEquals(2,rows.length())
       val row=rows.getJSONObject(0)
       assertEquals(1,row.getInt("id"))
-      assertFalse(row.has("canRead") || packet.toString().contains("Second preview"))
+      assertFalse(row.getBoolean("canRead"))
+      val other=rows.getJSONObject(1)
+      assertEquals(2,other.getInt("id"))
+      assertTrue(other.getBoolean("canRead"))
+      assertEquals(second.snippet,other.getString("snippet"))
       assertTrue(row.getString("body").endsWith("Last figure 642."))
       assertTrue(packet.toString().toByteArray().size<=9000)
       assertTrue(packet.toString().toByteArray().size<reader.packets[1].toString().toByteArray().size)
     }
+  }
+
+  @Test fun idleStreamReturnsEvidenceWithoutPayingForTheSameDecisionTwice(){
+    val reader=Reader{n,_->when(n){
+      1->"""{"read":[1]}"""
+      2->throw PlanFailure("idle_timeout")
+      else->throw AssertionError("the stream already exhausted its idle budget")
+    }}
+    val result=run(reader)
+    assertEquals(listOf(first.url),reader.reads)
+    assertEquals(2,reader.packets.size)
+    assertTrue(result.hasReadableContent)
+    assertFalse(result.verified || result.answerSupported || result.selectedByModel)
   }
 
   @Test fun aTimeoutDuringFinalSelectionGetsOneRetryWithoutResettingToolBudget(){
@@ -67,7 +104,7 @@ class ResearchRecoveryTest {
     val result=ModelResearch(q,reader,budget,{true}){_,_->}.run(page(first,second.copy(body=text)))
     assertTrue(result.verified && result.selectedByModel)
     assertEquals(2,reader.packets.size)
-    assertTrue(reader.packets.all{it.getBoolean("selectionOnly") && it.getInt("remaining")==0})
+    assertTrue(reader.packets.all{!it.getBoolean("canQuery") && it.getInt("remaining")==0})
     assertEquals(0,budget.remaining())
     assertEquals(second.url,result.hits.single().url)
     assertTrue(reader.reads.isEmpty())
@@ -106,11 +143,15 @@ class ResearchRecoveryTest {
     }
   }
 
-  @Test fun aDeclinedRecoveryCanChooseAnotherOriginalWithoutReopeningTheFirst(){
-    val reader=Reader{n,_->when(n){
+  @Test fun aRetryCanChooseAnotherOriginalWithoutReopeningTheFirst(){
+    val reader=Reader{n,packet->when(n){
       1->"""{"read":[1]}"""
       2->throw PlanFailure("request")
-      3->"{}"
+      3->{
+        assertEquals(AgentContext.MAX_REPLANS-1,packet.getInt("remaining"))
+        assertTrue(packet.getJSONArray("sources").getJSONObject(1).getBoolean("canRead"))
+        """{"tool":"read_source","source_id":2,"mode":"original"}"""
+      }
       else->"""{"use":[2]}"""
     }}
     val result=run(reader)

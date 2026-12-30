@@ -34,6 +34,7 @@ internal object ChatExcerpt {
   private val publicSources=setOf("网页","Web","X (Web)","GitHub","GitHub 仓库","GitHub Release",
     "Hacker News","Wikipedia","维基百科")
   private val sensitive=Regex("""私密|私人|隐私|(?:sk-|gh[pousr]_)[\w-]{12,}""",RegexOption.IGNORE_CASE)
+  fun sensitive(value:String)=sensitive.containsMatchIn(value)
   private fun safe(value:String):Boolean {
     val plain=PublicWeb.compact(value,value.length)
     if(plain.isBlank() || !MemoryShelf.safe(plain) || !MemoryPolicy.mayLearn(plain) ||

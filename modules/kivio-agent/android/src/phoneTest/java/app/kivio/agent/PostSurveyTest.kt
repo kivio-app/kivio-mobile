@@ -104,6 +104,60 @@ class PostSurveyTest {
     assertNull(proof.surveyReport(true))
   }
 
+  private val thread=listOf(first)+(1..10).map{i->
+    listOf(if(i%2==0)"@ALPHA" else "@alpha","Ardia 浏览器的侧边栏在我的第 $i 次测试中很方便。")
+  }
+
+  @Test fun aLongThreadCannotCrowdOutOtherAuthorsOrReorderTheKeptQuotes(){
+    val posts=thread+listOf(second)
+    val source=page(*posts.toTypedArray())
+    proof.observe(app,source)
+    proof.record(app,source)
+    val refs=proof.references(app,source,emptyList())
+    assertEquals((thread.take(9)+listOf(second)).map{it.last()},refs.map{it.quote})
+    val saved=proof.references(app,page(),emptyList())
+    assertEquals(setOf("@alpha","@bravo"),saved.map{it.author.lowercase()}.toSet())
+    assertTrue(saved.all{it.retained})
+    decide(source,done(1,10))
+    assertEquals(1,reviews)
+    assertTrue(proof.review().missing.isEmpty())
+  }
+
+  @Test fun theCombinedBudgetKeepsOtherAuthorsInTheOriginalRetentionOrder(){
+    val prior=(1..7).map{i->listOf("@reader$i","I lost my pinned tabs in Ardia browser on day $i.")}
+    val earlier=page(*prior.toTypedArray())
+    proof.observe(app,earlier)
+    proof.record(app,earlier)
+    val refs=proof.references(app,page(*thread.toTypedArray()),emptyList())
+    assertEquals(16,refs.size)
+    assertEquals(thread.take(9).map{it.last()},refs.filterNot{it.retained}.map{it.quote})
+    assertEquals(prior.reversed().map{it.last()},refs.filter{it.retained}.map{it.quote})
+  }
+
+  @Test fun aStaleReferenceIsNotAMissingAuthorWhenBothSourcesAreVisibleAgain(){
+    val both=page(first,second)
+    decide(both,done(1,2),page(first,listOf("@else",second.last())))
+    assertTrue(proof.surveyPending)
+    decide(both,done(1,2)){state->
+      assertEquals("stale",state.getJSONArray("requirements").getJSONObject(0).getString("evidenceGap"))
+      assertEquals(2,state.getJSONArray("evidence").length())
+      assertFalse(state.getJSONObject("searchProgress").has("stillNeeded"))
+    }
+    assertEquals(2,reviews)
+    assertTrue(proof.review().missing.isEmpty())
+  }
+
+  @Test fun aRetainedSourceCanFillThePreviousGapWithoutAnotherSearch(){
+    decide(page(first),done(1))
+    assertTrue(proof.surveyPending)
+    decide(page(second),done(1,2),foreground=true){state->
+      assertTrue(state.getJSONArray("evidence").getJSONObject(1).getBoolean("retained"))
+      assertFalse(state.getJSONObject("searchProgress").has("stillNeeded"))
+    }
+    assertEquals(1,reviews)
+    assertTrue(proof.review().missing.isEmpty())
+  }
+
   @Test fun authorBodyAndAllRefsMustBeIndependentlyValid(){
     val both=page(first,second)
     val changed=page(first,listOf("@else",second.last()))

@@ -653,7 +653,7 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
       const changed = route && network && route !== network
       if (route || !reachable) network = route
       if (foreground === active && connected === reachable) {
-        if (active && reachable && changed) hosts.forEach((s) => s.checkRoute())
+        if (active && reachable && changed) hosts.forEach((s) => s.checkRoute(true))
         return
       }
       if (connected && !reachable) {

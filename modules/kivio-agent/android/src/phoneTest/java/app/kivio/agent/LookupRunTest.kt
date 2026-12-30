@@ -38,6 +38,31 @@ class LookupRunTest{
     assertEquals(Decision("tap",2),contact.decision)
     assertEquals(Decision("tap",3),(settle(index) as Action.Use).decision)
   }
+  @Test fun aMismatchedDetailRetiresOnlyItsRowAndKeepsTheOriginalTarget(){
+    val file="季报.pdf"
+    val listing=page(button(1,file,"缓存"),button(2,"搜索"))
+    val wrong=page(button(8,"返回")).copy(window=9,headings=setOf("年报.pdf"))
+    fun opened():LookupRun=session(LookupTarget("file",file)).also{
+      assertEquals(1,(it.settle(listing) as Action.Use).decision.id)
+    }
+    val run=opened()
+    assertEquals(8,(run.settle(wrong) as Action.Use).decision.id)
+    val reordered=page(button(4,file,"缓存"),button(5,file,"已归档"))
+    assertEquals(5,(run.settle(reordered) as Action.Use).decision.id)
+    assertEquals(Action.Read,run.settle(wrong.copy(headings=setOf(file))))
+    assertEquals(file,run.wanted)
+    val retry=opened()
+    assertTrue(retry.settle(wrong) is Action.Use)
+    assertEquals(2,(retry.settle(listing) as Action.Use).decision.id)
+    for(p in listOf(wrong.copy(hasDraft=true),wrong.copy(hasEditor=true),wrong.copy(blocked=true),
+        wrong.copy(app="other"),wrong.copy(nodes=listOf(button(2,"返回"),button(3,"返回"))))){
+      assertFalse((opened().settle(p) as Action.Stop).needsName)
+    }
+    val stuck=opened()
+    assertTrue(stuck.settle(wrong) is Action.Use)
+    assertFalse((stuck.settle(wrong) as Action.Stop).needsName)
+  }
+
   @Test fun localLookupRanksExistingFormsFromTheActualEditorNotTheUsersWords(){
     val run=session()
     val first=page(button(2,"可用首字母搜索",kind="search"))

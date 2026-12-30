@@ -12,7 +12,7 @@ import java.time.format.DateTimeFormatter
  * planned. Retrieved text is quoted directly to the user, never a tool input,
  * a model transcript, an action, a permission, or a memory candidate. */
 internal object ChatHistoryLookup {
-  const val RULE="\n仅明确要求找以前其他 Kivio 对话的内容时，单独用 history，objective 从原话照抄指向旧会话的短语，value 照抄最有区分度的连续主题词（至少两字），只问上一段对话聊了什么时 value 留空。当前对话的上文、讨论历史功能、否定、引述用 chat。不要把其他应用的聊天当成本机历史。"
+  const val RULE="\n仅明确要求找以前其他 Kivio 对话的内容时，单独用 history，objective 从原话照抄指向旧会话的短语，value 照抄最有区分度的连续主题词（至少两字），只问上一段对话聊了什么时 value 留空。普通追问、讨论历史功能、否定、引述用 chat。不要把其他应用的聊天当成本机历史。"
   private const val MAX_CHATS=128
   private const val MAX_HITS=2
 
@@ -31,7 +31,6 @@ internal object ChatHistoryLookup {
 
   // The model interprets the language. Require the actual source phrase as
   // well as the topic and reject contrary instructions or quoted examples.
-  private val quoted=Regex("""“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|«[^»]*»|"[^"]*"|(?<![A-Za-z0-9])'[^']*'""")
   private val contrary=Regex("""(?:不[要用许想]|别|禁止)(?:再|去|帮我|使用|翻阅|查看|读取|检索|查|看|搜|找|回忆)|(?:历史|旧)(?:对话|会话|聊天)(?:搜索|检索)?功能|(?:怎么|如何)(?:查找|搜索|开启)|\b(?:don't|don’t|do not|never|how (?:do|can) I)\b""",RegexOption.IGNORE_CASE)
   private val here=Regex("""当前(?:对话|会话)|本(?:轮|次对话|对话|会话)|这(?:段|次|个)对话|\b(?:this|current) (?:chat|conversation)\b""",RegexOption.IGNORE_CASE)
   fun accepts(prompt:String,query:String,reference:String):Boolean {
@@ -39,7 +38,7 @@ internal object ChatHistoryLookup {
         reference.none{it.isLetterOrDigit()} || reference!=reference.trim())return false
     if(query.isNotEmpty() && (query.length !in 2..80 || query.none{it.isLetterOrDigit()} ||
         query.equals(reference,true) || !MemoryShelf.safe(query) || match(prompt,query)<0))return false
-    val unquoted=quoted.replace(prompt," ")
+    val unquoted=ChatMode.unquoted(prompt)
     return match(unquoted,reference)>=0 && !here.containsMatchIn(reference) && !contrary.containsMatchIn(unquoted)
   }
 

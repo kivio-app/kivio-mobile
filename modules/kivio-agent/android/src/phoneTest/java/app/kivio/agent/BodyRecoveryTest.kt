@@ -28,26 +28,38 @@ class BodyRecoveryTest {
     }
   }
 
-  @Test fun emptyOrInterruptedSelectionReadsThePublisherAndStillRequiresExplicitConfirmation(){
-    for(action in listOf("{}","","timeout","network")){
+  @Test fun interruptedSelectionCanChooseThePublisherAndStillRequiresExplicitConfirmation(){
+    for(action in listOf("","timeout","network")){
+      var calls=0
       val reader=object:Reader(){
         override fun review(input:String):String{
-          if(reads.isNotEmpty())return super.review(input)
-          if(action in listOf("timeout","network"))throw PlanFailure(action)
-          return action
+          if(++calls==1){
+            if(action.isNotEmpty())throw PlanFailure(action)
+            return action
+          }
+          if(reads.isEmpty()){
+            val packet=JSONObject(input)
+            assertEquals(AgentContext.MAX_REPLANS,packet.getInt("remaining"))
+            return """{"tool":"read_source","source_id":2,"mode":"original"}"""
+          }
+          return """{"use":[2]}"""
         }
       }
-      val initial=page(other,notes)
-      val result=TaskResearch.reviewAll(listOf(q),listOf(initial),reader,5000,null).single()
-      assertEquals(notes.url,reader.reads.first())
+      val result=TaskResearch.reviewAll(listOf(q),listOf(page(other,notes)),reader,5000,null).single()
+      assertEquals(3,calls)
+      assertEquals(listOf(notes.url),reader.reads)
       assertTrue(result.selectedByModel && result.verified)
       assertEquals(notes.url,result.hits.single().url)
     }
-    val silent=object:Reader(){override fun review(input:String)="{}"}
-    val partial=TaskResearch.reviewAll(listOf(q),listOf(page(notes)),silent,5000,null).single()
-    assertTrue(partial.hasReadableContent)
-    assertFalse(partial.verified || partial.selectedByModel || partial.answerSupported)
-    assertEquals(listOf(notes.url),silent.reads)
+    for(read in listOf(true,false)){
+      val silent=object:Reader(){
+        override fun review(input:String)=if(read && reads.isEmpty())"""{"read":[1]}""" else "{}"
+      }
+      val partial=TaskResearch.reviewAll(listOf(q),listOf(page(notes)),silent,5000,null).single()
+      assertEquals(read,partial.hasReadableContent)
+      assertFalse(partial.verified || partial.selectedByModel || partial.answerSupported)
+      assertEquals(if(read)listOf(notes.url) else emptyList<String>(),silent.reads)
+    }
   }
 
   @Test fun anExplicitChoiceWinsThenFailedDirectAndIndexedReadsLeadToAnotherAddress(){
@@ -57,9 +69,17 @@ class BodyRecoveryTest {
     val extracts=mutableListOf<String>()
     val reader=object:Reader(){
       override fun review(input:String):String{
-        if(reads.isEmpty())return """{"read":[2]}"""
-        if(reads.size==1)return """{"use":[2]}"""
-        return super.review(input)
+        val attempts=JSONObject(input).getJSONArray("attempts")
+        if(reads.isEmpty())return """{"tool":"read_source","source_id":2,"mode":"original"}"""
+        if(extracts.isEmpty()){
+          assertEquals("DOCUMENT_DNS_BLOCKED",attempts.getJSONObject(1).getString("issue"))
+          return """{"tool":"read_source","source_id":2,"mode":"extract"}"""
+        }
+        if(reads.size==1){
+          assertEquals("DOCUMENT_TIMEOUT",attempts.getJSONObject(2).getString("issue"))
+          return """{"tool":"read_source","source_id":1,"mode":"original"}"""
+        }
+        return """{"use":[1]}"""
       }
       override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>):PublicPage{
         if(reads.isNotEmpty())return super.readResults(query,hits)
@@ -255,16 +275,23 @@ class BodyRecoveryTest {
             .copy(readIssues=mapOf(notes.url to PublicLookup.Failure.DOCUMENT_RESTRICTED))
         override fun review(input:String):String{
           val packet=JSONObject(input)
-          if(!packet.optBoolean("selectionOnly"))return """{"read":[1,2]}"""
+          if(packet.getInt("remaining")>0){
+            val offered=packet.getJSONArray("sources")
+            val second=(0 until offered.length()).map(offered::getJSONObject).single{it.getInt("id")==2}
+            assertEquals("docs.mira.dev",second.getString("host"))
+            return """{"read":[1,2]}"""
+          }
+          assertFalse(packet.getBoolean("canQuery"))
           assertEquals(q.text,packet.getString("originalQuery"))
           assertEquals(1,packet.getJSONArray("sources").length())
           val row=packet.getJSONArray("sources").getJSONObject(0)
           assertTrue(row.getBoolean("sourceTruncated"))
           assertEquals("/blog",row.getString("path"))
-          val failed=packet.getJSONArray("failed").getJSONObject(0)
+          val attempt=packet.getJSONArray("attempts").getJSONObject(1)
+          assertEquals("read",attempt.getString("tool"))
+          val failed=attempt.getJSONArray("results").getJSONObject(1)
           assertEquals(2,failed.getInt("id"))
-          assertEquals("docs.mira.dev",failed.getString("host"))
-          assertEquals("DOCUMENT_RESTRICTED",failed.getString("issue"))
+          assertEquals("DOCUMENT_RESTRICTED",failed.getString("outcome"))
           assertFalse(input.contains(notes.snippet))
           return """{"use":[$chosen]}"""
         }
@@ -277,7 +304,7 @@ class BodyRecoveryTest {
   }
 
   @Test fun backupIsBoundToTheOriginalSiteAndTheExactReceiptsOfThisGoal(){
-    val scoped=q.copy(text="site:mira.dev report",objective="Read the report")
+    val scoped=q.copy(text="site:mira.dev report",objective="Read the report",requiredSite="mira.dev")
     val outside=other.copy(url="https://mira.dev.other.dev/changelog")
     val unseen=notes.copy(url="https://docs.mira.dev/other")
     val stopped=other.copy(url="https://archive.mira.dev/release")
@@ -285,7 +312,17 @@ class BodyRecoveryTest {
     route.remember(listOf(notes,outside,stopped))
     route.stoppedDocuments["archive.mira.dev"]=PublicLookup.Failure.DOCUMENT_RESTRICTED
     val hits=listOf(outside,unseen,stopped,notes,other.copy(url="https://mira.dev/account"))
-    val reader=Reader()
+    val reader=object:Reader(){
+      override fun review(input:String):String{
+        val sources=JSONObject(input).getJSONArray("sources")
+        val rows=(0 until sources.length()).map(sources::getJSONObject)
+        assertTrue(rows.none{it.getString("host")=="mira.dev.other.dev"})
+        val id=rows.single{it.getString("path")=="/changelog"}.getInt("id")
+        if(reads.isNotEmpty())return """{"use":[$id]}"""
+        assertEquals(listOf(id),rows.filter{it.getBoolean("canRead")}.map{it.getInt("id")})
+        return """{"tool":"read_source","source_id":$id}"""
+      }
+    }
     val answer=ModelResearch(scoped,reader,ModelResearch.Budget(listOf(scoped)),{true},route){_,_->}
       .run(PublicPage(scoped.source,scoped.text,hits))
     assertEquals(listOf(notes.url),reader.reads)
@@ -299,19 +336,21 @@ class BodyRecoveryTest {
     }
   }
 
-  @Test fun delayedPlannerLeavesTimeToReadButCannotSelectAnUnseenBody(){
+  @Test fun aDecisionAfterTheSharedDeadlineCannotStartAReadOrSelectAnUnseenBody(){
     val gate=CountDownLatch(1)
+    val returned=CountDownLatch(1)
     val reader=object:Reader(){
       override fun review(input:String):String{
         gate.await(5,TimeUnit.SECONDS)
-        return """{"use":[1]}"""
+        returned.countDown()
+        return """{"tool":"read_source","source_id":1}"""
       }
       override fun cancel(){gate.countDown()}
     }
     val partial=TaskResearch.reviewAll(listOf(q),listOf(page(notes)),reader,1200,null).single()
-    assertEquals(listOf(notes.url),reader.reads)
-    assertTrue(partial.hasReadableContent)
-    assertFalse(partial.verified || partial.selectedByModel)
+    assertTrue(returned.await(2,TimeUnit.SECONDS))
+    assertTrue(reader.reads.isEmpty())
+    assertFalse(partial.hasReadableContent || partial.verified || partial.selectedByModel)
   }
 
   @Test fun repeatedRewordingsLeaveOneReadForEachConcurrentGoal(){
@@ -342,13 +381,20 @@ class BodyRecoveryTest {
       override fun review(input:String):String{
         val packet=JSONObject(input)
         if(packet.getJSONArray("sources").getJSONObject(0).has("body"))return """{"use":[1]}"""
-        val words=packet.getString("originalQuery")+" edition "+packet.getJSONArray("attempts").length()
+        val attempts=packet.getJSONArray("attempts")
+        if(!packet.getBoolean("canQuery") || !freshEvidence && attempts.length()>1){
+          if(!freshEvidence)assertEquals("NO_RESULTS",attempts.getJSONObject(1).getString("issue"))
+          return """{"read":[1]}"""
+        }
+        val words=packet.getString("originalQuery")+" edition "+attempts.length()
         return JSONObject().put("query",words).toString()
       }
     }
     val result=TaskResearch.reviewAll(queries,pages,reader,6000,null)
     if(freshEvidence)assertEquals(AgentContext.MAX_REPLANS,searches.size+opened.size)
-    else queries.forEach{q->assertEquals(2,searches.count{it.startsWith(q.text)})}
+    // One empty revision per goal is enough to switch to the original.
+    // Further rewrites would consume budget without adding evidence.
+    else queries.forEach{q->assertEquals(1,searches.count{it.startsWith(q.text)})}
     assertEquals(pages.map{it.hits.single().url}.sorted(),opened.sorted())
     result.forEachIndexed{i,answer->
       assertTrue(answer.verified && answer.selectedByModel)
@@ -362,6 +408,17 @@ class BodyRecoveryTest {
     route.remember(listOf(notes))
     val indexes=mutableListOf<SearchRoute.Engine>()
     val reader=object:Reader(){
+      override fun review(input:String):String{
+        val packet=JSONObject(input)
+        if(reads.isEmpty())return """{"tool":"read_source","source_id":1,"mode":"original"}"""
+        if(indexes.size<2){
+          assertTrue(packet.getBoolean("canSwitchIndex"))
+          val last=packet.getJSONArray("attempts").getJSONObject(indexes.size+1)
+          assertEquals(if(indexes.isEmpty())"DOCUMENT_TIMEOUT" else "NO_RESULTS",last.getString("issue"))
+          return """{"tool":"search_web","fallback":true}"""
+        }
+        return if(reads.size==1)"""{"read":[2]}""" else """{"use":[2]}"""
+      }
       override fun search(queries:List<PublicLookup.Query>):List<PublicPage>{
         val request=queries.single()
         assertTrue(request.otherIndex && !request.allowService)
@@ -388,7 +445,7 @@ class BodyRecoveryTest {
 
   @Test fun rejectingAnUnhelpfulBodyStillLeavesTheOtherDocumentAvailable(){
     val reader=object:Reader(){
-      override fun review(input:String)=if(reads.isEmpty())"{}" else super.review(input)
+      override fun review(input:String)=if(reads.isEmpty())"""{"read":[2]}""" else """{"use":[2]}"""
     }
     val result=TaskResearch.reviewAll(listOf(q),listOf(page(other.copy(body="Home page"),notes)),
       reader,5000,null).single()
@@ -401,7 +458,15 @@ class BodyRecoveryTest {
     val home=other.copy(url="https://mira.dev/")
     val post=notes.copy(url="https://mira.dev/changelog")
     val unrelated=PublicHit("Mira dictionary","https://dictionary.dev/mira")
-    val reader=Reader()
+    val reader=object:Reader(){
+      override fun review(input:String):String{
+        if(reads.isNotEmpty())return """{"use":[3]}"""
+        val rows=JSONObject(input).getJSONArray("sources")
+        val available=(0 until rows.length()).map(rows::getJSONObject)
+        assertEquals(setOf(1,3),available.filter{it.optBoolean("publisherCandidate")}.map{it.getInt("id")}.toSet())
+        return """{"tool":"read_source","source_ids":[3,1]}"""
+      }
+    }
     val result=TaskResearch.reviewAll(listOf(q),listOf(page(home,unrelated,post)),reader,5000,null).single()
     assertEquals(listOf(post.url,home.url),reader.reads)
     assertEquals(post.url,result.hits.single().url)
@@ -427,25 +492,23 @@ class BodyRecoveryTest {
     assertTrue(denied.reads.isEmpty())
   }
 
-  @Test fun aLateDecisionIsDiscardedAndTheFreshBodyCanStillBeConfirmed(){
-    val read=CountDownLatch(1)
+  @Test fun aSlowDecisionBeforeTheSharedDeadlineCanStillReadAndConfirmTheBody(){
     var confirms=0
     val reader=object:Reader(){
       override fun review(input:String):String{
-        if(JSONObject(input).optBoolean("selectionOnly")){
-          confirms++
-          return """{"use":[1]}"""
+        if(reads.isEmpty()){
+          Thread.sleep(1_050)
+          return """{"tool":"read_source","source_id":1,"mode":"original"}"""
         }
-        read.await(4,TimeUnit.SECONDS)
-        return """{"use":[999]}"""
-      }
-      override fun readResults(query:PublicLookup.Query,hits:List<PublicHit>):PublicPage{
-        read.countDown()
-        return super.readResults(query,hits)
+        confirms++
+        val row=JSONObject(input).getJSONArray("sources").getJSONObject(0)
+        assertTrue(row.has("body"))
+        return """{"use":[1]}"""
       }
     }
-    val result=TaskResearch.reviewAll(listOf(q),listOf(page(notes)),reader,1600,null).single()
+    val result=TaskResearch.reviewAll(listOf(q),listOf(page(notes)),reader,1800,null).single()
     assertEquals(1,confirms)
+    assertEquals(listOf(notes.url),reader.reads)
     assertTrue(result.selectedByModel && result.verified)
   }
 
@@ -457,7 +520,7 @@ class BodyRecoveryTest {
       override fun review(input:String):String{
         calls++
         val packet=JSONObject(input)
-        assertTrue(packet.getBoolean("selectionOnly"))
+        assertFalse(packet.getBoolean("canQuery"))
         assertEquals(0,packet.getInt("remaining"))
         val rows=packet.getJSONArray("sources")
         assertEquals(1,rows.length())
@@ -474,12 +537,20 @@ class BodyRecoveryTest {
     assertEquals(0,budget.remaining())
   }
 
-  @Test fun onlyNewEvidenceCanReopenConfirmation(){
+  @Test fun aNewReadKeepsTheEarlierBodyAndItsOriginalSourceId(){
     var confirmations=0
     val reader=object:Reader(){
       override fun review(input:String):String{
-        if(JSONObject(input).optBoolean("selectionOnly") && ++confirmations==2)return """{"use":[2]}"""
-        return "{}"
+        val packet=JSONObject(input)
+        val rows=packet.getJSONArray("sources")
+        val byId=(0 until rows.length()).map(rows::getJSONObject).associateBy{it.getInt("id")}
+        assertEquals("Home page",byId.getValue(1).getString("body"))
+        if(++confirmations==1){
+          assertTrue(byId.getValue(2).getBoolean("canRead"))
+          return """{"read":[2]}"""
+        }
+        assertEquals("Read "+notes.label,byId.getValue(2).getString("body"))
+        return """{"use":[2]}"""
       }
     }
     val result=ModelResearch(q,reader,ModelResearch.Budget(listOf(q)),{true}){_,_->}

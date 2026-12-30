@@ -3,6 +3,13 @@ package app.kivio.agent
 /** Derive display state from independent visible controls. This never interprets
  * the user's task or chooses a button. A single action label is not a receipt. */
 internal object PageFacts {
+  // A child clipped to the top of a scrolling viewport can be any row.
+  // Reserve the legacy top-bar hint for fixed content. An explicit heading
+  // keeps its semantics when a section is inside the moving container.
+  fun isHeading(action:Boolean,declared:Boolean,key:String,role:String,top:Int,moving:Boolean)=
+    !action && (declared || key=="breadcrumb_text" || key=="header_title" ||
+      !moving && role=="TextView" && top<164)
+
   /** One read-only observation, never an action target or an inferred
    * conclusion. Keep original labels and repeated values in screen order. */
   data class Observation(val values:List<String>,val selected:List<String>,val actions:List<String>)
@@ -96,6 +103,25 @@ internal object PageFacts {
   // container (or exact tab ID) and an unambiguous label can match.
   val clockMenus=mapOf("menu_alarm" to "闹钟","menu_clock" to "时钟",
     "menu_timer" to "计时器","menu_stopwatch" to "秒表")
+
+  /** A clickable detail card can own several passive fields. Editors,
+   * buttons and list rows break the scope, including their descendants. */
+  class Detail private constructor(private val fields:Rows.Item?,private val excluded:Boolean){
+    constructor():this(null,false)
+    fun child(role:String,clickable:Boolean,skip:Boolean):Detail=when{
+      excluded->this
+      skip || role=="Button" || role=="ImageButton" || role=="SearchView" || role=="SearchBar" ||
+        role=="EditText" || role=="SearchAutoComplete"->Detail(null,true)
+      clickable->Detail(Rows.Item(),false)
+      else->this
+    }
+    fun observe(role:String,labels:List<String>,control:Boolean,heading:Boolean,passive:Boolean):List<String>{
+      if(excluded || control)return emptyList()
+      fields?.add(role,labels,false)
+      return if(heading || passive)labels else emptyList()
+    }
+    fun labels()=fields?.values().orEmpty()
+  }
 
   /** A clickable list item can still contain returned data. Keep the visible
    * body, never the button or tab used to open that list. No new action IDs. */

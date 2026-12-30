@@ -28,12 +28,22 @@ class GoalContinuationTest{
     override fun cancel(){}
   }
 
-  @Test fun malformedReviewsPreserveTheBodyAndOfferAFinalSelectionWithoutRepeatingTheSearch(){
+  @Test fun malformedReviewsKeepTheBodyAndReportTheErrorInTheSameSession(){
     var calls=0
     val reader=object:Reader(){
       override fun review(input:String):String{
         calls++
-        if(JSONObject(input).optBoolean("selectionOnly"))return """{"use":[1]}"""
+        val packet=JSONObject(input)
+        assertEquals(initial,packet.getString("originalQuery"))
+        assertEquals(article.body,packet.getJSONArray("sources").getJSONObject(0).getString("body"))
+        assertEquals(AgentContext.MAX_REPLANS,packet.getInt("remaining"))
+        assertFalse(input.contains("private material"))
+        if(calls==2){
+          assertTrue(packet.has("feedback"))
+          assertEquals("rejected",packet.getJSONArray("attempts").getJSONObject(1).getString("tool"))
+          assertTrue(packet.getBoolean("canQuery"))
+          return """{"use":[1]}"""
+        }
         return """Some commentary {"query":"private material"}"""
       }
     }

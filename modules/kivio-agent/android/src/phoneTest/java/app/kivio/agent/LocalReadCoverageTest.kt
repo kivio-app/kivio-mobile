@@ -11,7 +11,7 @@ class LocalReadCoverageTest {
     val proof=TaskEvidence()
     proof.start(listOf(TaskEvidence.Item(app,goal)))
     proof.observe(app,shown)
-    val d=LocalPageRead.decide(goal,app,shown,1,proof.references(app,shown,prior),prior,false,choose)
+    val d=LocalPageRead.decide(goal,app,shown,1,proof.references(app,shown,prior),prior,false,choose=choose)
     if(d.type=="done"){
       assertFalse(proof.acceptExcerpt(app,shown,shown.copy(text=emptyList()),d))
       assertTrue(proof.acceptExcerpt(app,shown,shown,d))
@@ -58,12 +58,43 @@ class LocalReadCoverageTest {
     assertEquals(PageProgress.EXHAUSTED,read(goal,shown.copy(nodes=listOf(menu.copy(key="delete")))).reason)
   }
 
-  @Test fun siblingDisambiguationCannotInventApprovalOrOverrideZero(){
+  @Test fun methodIsOnlyAnOptionOnTheCurrentFilteredMenu(){
+    val first=Control(72,"Library","Button","catalog",false,"0 0 180 84","tap")
+    val second=first.copy(id=19,label="Returns",bounds="0 90 180 180")
+    val hidden=first.copy(id=3,label="Home",selected=true)
+    val duplicate=first.copy(id=9,label="Other")
+    val list=page().copy(nodes=listOf(hidden,first,duplicate,duplicate.copy(id=14),second))
+    val content=org.json.JSONObject("""{"visibleSteps":[{"move":1,"id":72},{"move":2,"id":19}]}""")
+    val chosen=mutableListOf<Int>()
+    fun readWith(answer:String,expected:Int?,current:ObservedPage=list):Decision{
+      var calls=0
+      val decision=LocalPageRead.decide("查看归还日期",app,current,1,emptyList(),emptyList(),false,
+        readHint={AppReading.Offer(content,2){_,id->chosen.add(id)}}){question->
+          calls++
+          if(expected==null)assertFalse(question.input.contains("历史参考"))
+          else assertTrue(question.input,question.input.contains("第${expected}项"))
+          assertFalse(question.input.contains("Home") || question.input.contains("Other"))
+          answer
+        }
+      assertEquals(1,calls)
+      return decision
+    }
+    assertEquals(72,readWith("1",2).id)
+    assertEquals("ask",readWith("0",2).type)
+    assertEquals(72,readWith("1",null,list.copy(nodes=listOf(first))).id)
+    assertTrue(chosen.isEmpty())
+    assertEquals(19,readWith("2",2).id)
+    assertEquals(19,readWith("1",1,list.copy(nodes=listOf(second,first))).id)
+    assertEquals(listOf(19,19),chosen)
+  }
+
+  @Test fun aMatchingPrefixCannotRetargetTheSelectedControlOrOverrideZero(){
     val a=Control(10,"南码头","Button","port",false,"0 0 180 84","tap")
     val b=a.copy(id=11,label="北码头",bounds="0 90 180 180")
     val list=page().copy(nodes=listOf(a,b))
     val goal="查询北码头水位"
-    assertEquals(11,read(goal,list){"1"}.id)
+    assertEquals(10,read(goal,list){"1"}.id)
+    assertEquals(11,read(goal,list){"2"}.id)
     assertEquals("ask",read(goal,list){"0"}.type)
     assertEquals("ask",read(goal,list){"99"}.type)
     assertEquals(10,read(goal,list.copy(nodes=listOf(a,b.copy(key="delete")))){"1"}.id)

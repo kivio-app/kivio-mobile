@@ -10,6 +10,19 @@ internal fun RunTrace.dispatched(step:Decision,app:String,result:PageDispatch){
   }
 }
 
+// A result belongs to the preceding tool, not the next model proposal.
+// Save it even if the next choice needs repair. Both loops have already
+// checked their active turn, permissions and current app at this point.
+internal fun PageProgress.observeResults(before:ObservedPage,page:ObservedPage,goal:String,
+                                         english:Boolean,events:RunTrace){
+  if(before.window!=page.window || before.app!=page.app ||
+     !PostExcerpt.scoped(before,goal) || !PostExcerpt.scoped(page,goal))return
+  searches.observe(page,goal,english,before,appSearch){
+    events.postLinkResults(it,page.searchFeedback==SearchFeedback.EMPTY)
+  }
+  events.postPage(before,page)
+}
+
 // Only two matching, stable result headers can turn an X submission into
 // a results-page receipt. That page alone never proves a matching post.
 internal fun RunTrace.postPage(before:ObservedPage,page:ObservedPage){

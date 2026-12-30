@@ -6,6 +6,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ChatModeTest {
+  @Test fun anExplicitTurnLimitCanOnlyWithholdTools(){
+    for(goal in listOf("不调用工具。核对下面的编号。","No tools. Give a short answer.",
+        "仅依据对话，不用工具。","Explain this, without tools.","请不要使用任何工具。")){
+      assertTrue(goal,ChatMode.denyTools(goal))
+      assertFalse(ChatMode.only(JSONObject().put("prompt",goal),true))
+    }
+    for(goal in listOf("标注“不调用工具”的含义","不调用工具可以吗？","不要使用工具箱。",
+        "Translate: “A, no tools, B”.","Summarize `Line one. No tools. Line two.`",
+        "校对《一段，不调用工具，第二段》","那使用上面第二行查一下。","No tools available?")){
+      assertFalse(goal,ChatMode.denyTools(goal))
+    }
+  }
   @Test fun aShortIdentificationStopsAtTheAnswerOnEitherPath(){
     val goal="你听说过青山湖剧院吗？"
     val style=ChatMode.identification(goal)

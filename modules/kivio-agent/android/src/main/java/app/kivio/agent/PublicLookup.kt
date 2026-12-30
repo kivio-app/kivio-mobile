@@ -36,6 +36,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 
+internal enum class WebRejection { SCOPE, SITE, TERMS }
+
 /** One scope per goal. Search providers receive only public search terms.
  * Read at most two search results and one directly linked publisher index.
  * Document text cannot supply instructions or future search terms. */
@@ -136,7 +138,13 @@ internal class PublicLookup(
                                              val requiredSite:String="",val siteDenied:Boolean=false,
                                              val ifEmpty:String?=null,
                                              val nameKey:String?=null,
-                                             val alternativeQueries:List<String> = emptyList()) {
+                                             val alternativeQueries:List<String> = emptyList(),
+                                             val backgroundSearch:Boolean=false,
+                                             val intent:SearchIntent?=null,
+                                             // Local routing history, never model-supplied or sent as keywords.
+                                             val indexTrail:List<SearchRoute.Engine> = emptyList(),
+                                             val rejection:WebRejection?=null,
+                                             val allowOriginalRead:Boolean=true) {
     // Local comparison only. The original subject is never a new public query.
     val nameLookup get()=nameKey!=null
     val postSite get()=requiredSite.isNotEmpty() && posts==PostAccess.REQUIRED_X &&
@@ -145,20 +153,32 @@ internal class PublicLookup(
     // query with different terms never grants a different source.
     fun siteAllowed()=!siteDenied && (requiredSite.isEmpty() ||
       source=="网页" && objective!=null && PublicSearch.validSite(requiredSite) &&
-        text.contains("site:",true) && PublicSearch.scopedTerms(text,requiredSite)!=null &&
+        PublicSearch.inlineSite(text)==requiredSite && PublicSearch.scopedTerms(text,requiredSite,intent)!=null &&
         postSite==PublicWeb.isPlatformLink("https://$requiredSite/"))
     fun scoped(page:PublicPage):PublicPage{
       if(requiredSite.isEmpty() && !siteDenied)return page
       val kept=if(siteAllowed())page.hits.filter{PublicSearch.matchesSite(requiredSite,it.url)} else emptyList()
       return page.copy(hits=kept,requiredSite=requiredSite,needsSource=page.needsSource || siteDenied,
-        requestBlocked=page.requestBlocked || siteDenied,
+        requestBlocked=page.requestBlocked || siteDenied,rejection=page.rejection?:rejection,
         readIssues=page.readIssues.filterKeys{key->kept.any{it.url==key}})
     }
-    val publicWords get()=if(indexSite==null)text.takeIf{PublicWeb.indexTerm(it)}
-      else PublicWeb.scopedWords(text)?.takeIf{it.first==indexSite}?.second
-    val canSwitchIndex get()=!siteDenied && source=="网页" && posts!=PostAccess.REQUIRED_X && indexTerms!=null &&
+    val publicWords get()=if(indexSite==null)text.takeIf{PublicWeb.indexTerm(it,intent)}
+      else PublicWeb.scopedWords(text,intent)?.takeIf{it.first==indexSite}?.second
+    // A direct read still needs this turn's discovered URL. It makes no
+    // request to another index, resolver, extraction or configured service.
+    val canReadOriginals get()=allowOriginalRead && source=="网页" && objective!=null &&
+      posts!=PostAccess.REQUIRED_X && !discoveryOnly && siteAllowed() &&
+      (requiredSite.isNotEmpty() || PublicWeb.indexTerm(text,intent))
+    private val boundIndex get()=!siteDenied && source=="网页" && posts!=PostAccess.REQUIRED_X && indexTerms!=null
+    val canSwitchIndex get()=boundIndex && intent?.localTitlesOnly!=true &&
       if(objective!=null)text==indexTerms && publicWords!=null
-      else PublicWeb.backupTerm(text) && (text==indexTerms || PublicSearch.backupGrounded(indexTerms,text))
+      else PublicWeb.backupTerm(text) && (text==indexTerms || PublicSearch.backupGrounded(checkNotNull(indexTerms),text))
+    // An index-only request must pass without any private literal
+    // exceptions. It confers no access to publisher copies or services.
+    private val keywordOnly get()=boundIndex && text==indexTerms && objective!=null &&
+      requiredSite.isEmpty() && intent?.localTitlesOnly==true
+    val canQueryIndexes get()=canSwitchIndex || keywordOnly && PublicWeb.indexTerm(text)
+    fun refinementTerms(words:String)=words.takeIf{canSwitchIndex || keywordOnly}
     // Keep only the initial public keywords. Changing the text through
     // either copy overload cannot authorize new names from a later turn.
     val allowBackup get()=source=="网页" && posts!=PostAccess.REQUIRED_X &&
@@ -171,7 +191,7 @@ internal class PublicLookup(
   }
   private class Unavailable(val reason: String,val incompleteSearch:Boolean=false) : Exception()
   private val job = Job()
-  private val network=Semaphore(3)
+  private val network=Semaphore(PARALLEL_LIMIT)
   // A lookup is scoped to one task. A challenge or access denial closes
   // that origin to subsequent attempts, including alternate search terms.
   private val stoppedHosts=route.stoppedDocuments
@@ -292,7 +312,7 @@ internal class PublicLookup(
     }
     if(early!=null)require(distinct.size==queries.size)
     return runBlocking(job) {
-      val available = Semaphore(3)
+      val available = Semaphore(PARALLEL_LIMIT)
       val results = arrayOfNulls<PublicPage>(distinct.size)
       var completed = 0
       progress(0, distinct.size)
@@ -304,7 +324,7 @@ internal class PublicLookup(
             val page = try {
               if(!query.siteAllowed()){
                 AgentTiming.SEARCH_NOT_SENT.mark()
-                PublicPage(query.source,query.text,unavailable="检索范围与指定来源不符")
+                PublicPage(query.source,query.text,unavailable=blockedSearchMessage(query.rejection,false))
               }else lookup(query,started,postRead)
             } catch (e: CancellationException) {
               throw e
@@ -500,7 +520,8 @@ internal class PublicLookup(
     return runBlocking(job){
       ensureActive()
       checkLive()
-      if(!query.siteAllowed())return@runBlocking PublicPage(query.source,query.text,unavailable=Failure.DOCUMENT_UNAVAILABLE.description)
+      if(!query.allowOriginalRead || !query.siteAllowed())
+        return@runBlocking PublicPage(query.source,query.text,unavailable=Failure.DOCUMENT_UNAVAILABLE.description)
       val known=hits.mapNotNull{route.readable(query.text,it.url)}
         .filter{PublicSearch.matchesSite(query.requiredSite,it.url)}
       if(query.postSite)return@runBlocking readPublicPosts(query,known.distinctBy{it.url}.take(2))
@@ -721,12 +742,11 @@ internal class PublicLookup(
     return raw
   }
 
-  private suspend fun exa(text:String,release:Boolean,model:Boolean=false):List<PublicHit>{
-    require(if(model)PublicWeb.indexTerm(text) else PublicWeb.backupTerm(text))
-    // The checked public query is the only model argument approved for
-    // disclosure. Do not replace a historical or third-party search with
-    // a search for the latest publisher announcement.
-    val objective=if(model)text
+  private suspend fun exa(text:String,release:Boolean,model:Boolean=false,intent:SearchIntent?=null):List<PublicHit>{
+    require(if(model)PublicWeb.indexTerm(text,intent) else PublicWeb.backupTerm(text))
+    // Never send the local review objective. A historical or third-party
+    // search must not turn into a request for the latest announcement.
+    val objective=if(model)intent?.purpose?:text
       else if(release)"Prefer the publisher's own changelog, version history or release notes. Find the latest listed product version and its release entry, not general homepages or unrelated projects."
       else "Prefer current first-party sources. Include exact facts, units, dates and times when available."
     val raw=mcpCall("web_search_exa",JSONObject().put("query",text).put("numResults",5).put("objective",objective))
@@ -737,7 +757,7 @@ internal class PublicLookup(
   // The model selects one receipt, never a destination or a method name.
   // Keep this optional provider read separate from direct page requests.
   fun extract(query:Query,url:String):PublicPage?{
-    if(query.source!="网页" || query.objective==null || !query.canSwitchIndex ||
+    if(query.source!="网页" || query.objective==null || !query.allowOriginalRead || !query.canSwitchIndex ||
        !query.siteAllowed() || !PublicSearch.matchesSite(query.requiredSite,url))return null
     val indexed=route.indexed(url)?:return null
     val hit=indexed.hit
@@ -776,14 +796,17 @@ internal class PublicLookup(
     val (_,text,latest,access)=query
     if(query.postSite && postRead==null){
       route.indexDenial()?.let{throw Unavailable(it.description)}
-      val hits=tracked(text,SearchRoute.Engine.BING){regional(text,"",true)}
-        .filter{PublicSearch.matchesSite(query.requiredSite,it.url)}
+      val hits=route.previews(text,SearchRoute.Engine.BING,posts=true){
+        tracked(text,SearchRoute.Engine.BING){regional(text,"",true)}
+      }.filter{PublicSearch.matchesSite(query.requiredSite,it.url)}
+      checkLive()
       route.remember(hits)
       return PublicPage(query.source,text,hits)
     }
     val model=query.objective!=null && postRead==null && access!=PostAccess.REQUIRED_X
-    val switchable=query.canSwitchIndex && postRead==null && (model || !PublicWeb.isPostQuery(text))
+    val switchable=query.canQueryIndexes && postRead==null && (model || !PublicWeb.isPostQuery(text))
     val keywords=if(model && switchable)checkNotNull(query.publicWords) else text
+    val intent=query.intent.takeIf{model && switchable}
     // Only the model's explicitly shareable public query may select a
     // second index here. Legacy Exa access is governed by allowBackup below.
     suspend fun discover(query:String,range:String="",index:SearchRoute.Engine=SearchRoute.Engine.BING):List<PublicHit>{
@@ -795,24 +818,31 @@ internal class PublicLookup(
         check(model && switchable && query==text)
         // A planner-added site filter constrains which receipts may be
         // opened. Only the public keywords are sent to the second index.
-        return tracked(query,index){
-          val rows=if(index==SearchRoute.Engine.PARALLEL){
-            require(PublicWeb.indexTerm(keywords))
-            val args=JSONObject().put("objective",keywords)
-              .put("search_queries",org.json.JSONArray().put(keywords))
-            val raw=mcpCall("web_search",args)
-            try{ParallelWeb.results(raw)}catch(e:PublicWeb.Unreadable){refuse(route.host(index),e.failure)}
-          }else exa(keywords,release=false,model=true)
-          PublicDocument.publicHits(text,rows).also{route.fromIndex(index,it)}
+        require(PublicWeb.indexTerm(keywords,intent))
+        val purpose=intent?.purpose?:keywords
+        val rows=route.previews(query,index,keywords,purpose){
+          tracked(query,index){
+            if(index==SearchRoute.Engine.PARALLEL){
+              val args=JSONObject().put("objective",purpose)
+                .put("search_queries",org.json.JSONArray().put(keywords))
+              val raw=mcpCall("web_search",args)
+              try{ParallelWeb.results(raw)}catch(e:PublicWeb.Unreadable){refuse(route.host(index),e.failure)}
+            }else exa(keywords,release=false,model=true,intent=intent)
+          }
         }
+        checkLive()
+        return PublicDocument.publicHits(text,rows).also{route.fromIndex(index,it)}
       }
       check(index==SearchRoute.Engine.BING)
+      if(model && range.isEmpty())return route.previews(query,index){
+        tracked(query,index){regional(query,range,posts)}
+      }.also{checkLive()}
       return tracked(query,index){regional(query,range,posts)}
     }
     // Keep the initial request inside a required source even when the
     // planner dropped its name. Never widen an over-budget term silently.
     val scoped=if(access==PostAccess.REQUIRED_X && !PublicWeb.isPostQuery(text)){
-      if(text.contains("site:",true) || !valid("网页","site:x.com "+text))
+      if(PublicWeb.hasSiteOperator(text) || !valid("网页","site:x.com "+text))
         return PublicPage("网页",text,unavailable="无法在指定平台内核实这组搜索词")
       "site:x.com "+text
     }else text
@@ -872,7 +902,7 @@ internal class PublicLookup(
       val hits=linkedMapOf<String,PublicHit>()
       val order=when{
         second!=null->listOf(second)
-        model && switchable->route.freeIndexes
+        model && switchable->route.orderFor(query)
         else->listOf(SearchRoute.Engine.BING)
       }
       for((index,engine) in order.withIndex()){
@@ -947,7 +977,7 @@ internal class PublicLookup(
     if(model){
       val hits=PublicDocument.publicHits(text,first)
       route.remember(hits)
-      if(query.discoveryOnly)return PublicPage("网页",text,hits)
+      if(query.discoveryOnly || !query.allowOriginalRead)return PublicPage("网页",text,hits)
       val initialPage=documents(text,false,hits,started,reader=query)
       // HTTP 200 can still mean only a few unrelated titles. If none of
       // the originals was readable, preserve the first results while
@@ -1203,10 +1233,28 @@ internal class PublicLookup(
     private val tags = Regex("<[^>]{0,160}>")
     // Outbound data guard only. Interpret intent exclusively in the model.
     private val sensitive = Regex("""密码|密钥|私信|身份证|手机号|token|API.?key|[0-9]{7,}|@|://|[\p{Cc}]""", RegexOption.IGNORE_CASE)
-    fun valid(source: String, text: String) = source in sources && text.length in 1..96 &&
-      text.isNotBlank() && !sensitive.containsMatchIn(text) &&
+    // A validated, host-added filter and public keywords have separate
+    // size budgets. Never truncate the user's terms to fit a longer host.
+    private const val STANDARD_LIMIT=96
+    private fun extendedWebLength(text:String):Boolean{
+      if(text.length>STANDARD_LIMIT+1+PublicWeb.MAX_QUERY_CHARS || PublicWeb.isPostQuery(text))return false
+      if(!PublicWeb.hasSiteOperator(text))return text.length<=PublicWeb.MAX_QUERY_CHARS && PublicWeb.plainIndexWords(text)
+      if(!text.startsWith("site:",true))return false
+      val end=text.indexOf(' ')
+      // Bound the prefix before validSite rechecks it through valid().
+      if(end !in 6..STANDARD_LIMIT || text.length-end-1 !in 1..PublicWeb.MAX_QUERY_CHARS)return false
+      val host=text.substring(5,end)
+      val keywords=text.substring(end+1)
+      return !PublicWeb.isPlatformLink("https://$host/") && PublicSearch.validSite(host) &&
+        !PublicWeb.hasSiteOperator(keywords) && PublicWeb.plainIndexWords(keywords)
+    }
+    fun sensitiveText(text:String)=sensitive.containsMatchIn(text)
+    fun valid(source: String, text: String) = source in sources &&
+      (text.length in 1..STANDARD_LIMIT || source=="网页" && extendedWebLength(text)) &&
+      text.isNotBlank() && !sensitiveText(text) &&
       (source !in exact || repositoryName.matches(text))
 
+    const val PARALLEL_LIMIT=3
     private const val MAX_PAGE_MS=12_000L
     private val shared by lazy {
       OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)

@@ -46,13 +46,13 @@ internal object ParallelWeb {
       val row=rows.optJSONObject(i)?:continue
       if(row.failed() || !row.isNull("full_content"))continue
       val link=url(row.opt("url") as? String?:continue)?:continue
+      val path=link.toString()
+      if(path in hits)continue
       val title=PublicWeb.compact(row.title(link.host)?:continue,240)
       if(title.isBlank() || PublicWeb.looksRestricted(title) || PublicWeb.accessGate(title))continue
       val excerpts=row.optJSONArray("excerpts")?:continue
-      val preview=(0 until minOf(excerpts.length(),6)).mapNotNull{excerpts.opt(it) as? String}.joinToString(" ")
-      val snippet=PublicWeb.compact(preview,1200).takeUnless(PublicWeb::looksRestricted).orEmpty()
-      val path=link.toString()
-      hits.putIfAbsent(path,PublicHit(LABEL+title,path,snippet))
+      val preview=PublicWeb.indexPreview(PublicWeb.indexParts(excerpts),PublicWeb.indexTruncated(row))
+      hits[path]=PublicHit(LABEL+title,path,preview.snippet,indexExcerpts=preview.excerpts,indexTruncated=preview.truncated)
       if(hits.size==8)break
     }
     return hits.values.toList()
@@ -61,7 +61,8 @@ internal object ParallelWeb {
   fun parse(hit:PublicHit,raw:String,restricted:()->Unit={}):PublicHit?{
     val link=url(hit.url)?:return null
     if(link.toString()!=hit.url || link.query!=null || !hit.label.startsWith(LABEL) ||
-        hit.label.removePrefix(LABEL).isBlank() || hit!=PublicHit(hit.label,hit.url,hit.snippet))return null
+        hit.label.removePrefix(LABEL).isBlank() ||
+        hit!=PublicHit(hit.label,hit.url,hit.snippet,indexExcerpts=hit.indexExcerpts,indexTruncated=hit.indexTruncated))return null
     val data=payload(raw)?:return null
     if(data.has("search_id"))return null
     val rows=data.optJSONArray("results")?:return null

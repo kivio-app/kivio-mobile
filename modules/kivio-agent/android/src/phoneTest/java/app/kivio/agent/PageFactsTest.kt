@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PageFactsTest {
+  @Test fun rowsDoNotBecomeHeadingsWhenClippedToTheTopOfAList(){
+    fun heading(top:Int,moving:Boolean,declared:Boolean=false,key:String="",action:Boolean=false)=
+      PageFacts.isHeading(action,declared,key,"TextView",top,moving)
+    for(top in listOf(0,78,482)){
+      assertFalse(heading(top,true))
+      assertTrue(heading(top,true,declared=true))
+      assertTrue(heading(top,true,key="header_title"))
+      assertFalse(heading(top,true,declared=true,action=true))
+    }
+    assertTrue(heading(0,false))
+    assertFalse(heading(482,false))
+  }
+
   private val clock=TargetApp("com.android.deskclock","Clock")
   private fun control(id:Int,key:String,name:String)=Control(id,name,"Button",key,false,"0","tap")
   private fun screen(pause:String="Pause",lap:String="Lap",reset:String="Reset")=ObservedPage(

@@ -17,6 +17,14 @@ internal object MobileSkills {
   private fun clean(s:String,n:Int)=s.trim().also{ require(it.length<=n && !it.contains('\u0000')) }
   fun empty()=JSONObject().put("revision",0).put("remember",true).put("auto",true)
     .put("disabled",JSONArray()).put("custom",JSONArray()).put("patterns",JSONArray())
+  // The storage key owns the scope. It is removed before writing the book,
+  // so background observations must restore it from their checked owner.
+  fun learningBook(raw:String?,scope:String):JSONObject? {
+    if(scope.isBlank() || scope==DETACHED)return null
+    val book=raw?.let{JSONObject(it)}?:empty()
+    if(book.has("scope") && book.opt("scope")!=scope)return null
+    return book.put("scope",scope)
+  }
   // A removed project inherits disabled built-ins only. In particular,
   // neither an explicit skill id nor a manual save can adopt a personal book.
   fun detached(source:JSONObject)=empty().put("scope",DETACHED)
@@ -135,6 +143,10 @@ internal object MobileSkills {
       explicit=ids.entries.firstOrNull{it.value==manual}?.key
     }
     fun resolve(value:String)=ids[value].orEmpty()
+    fun selectedGuide(localId:String):JSONObject? {
+      val token=ids.entries.singleOrNull{it.value==localId}?.key?:return null
+      return guide(token)
+    }
     fun guide(token:String):JSONObject?{
       if(explicit!=null && explicit!=token)return null
       val body=guides[token]?.invoke()?:return null
@@ -150,7 +162,10 @@ internal object MobileSkills {
   @JvmOverloads fun menu(book:JSONObject,manual:String,automatic:Boolean=true):JSONArray {
     // The selector receives this short catalog through Index. Personal
     // instructions remain exclusive to the answering model after selection.
-    val choices=all(book).filter{automatic || manual.isNotBlank() || !it.optString("id").startsWith("learn-")}
+    val choices=all(book).filter{
+      manual.isNotBlank() || !it.getString("id").startsWith("learn-") ||
+        automatic && reusable(book,it.optString("from").split('|'))===it
+    }
     val chosen=choices.filter{it.optString("id")==manual}
     require(manual.isBlank() || chosen.size==1)
     return JSONArray((if(manual.isBlank())choices else chosen).map{
@@ -206,15 +221,21 @@ internal object MobileSkills {
   // requests, observations, search terms, addresses, app labels, filenames or results.
   private val steps by lazy{table.getJSONObject("steps")}
   val names by lazy{steps.keys().asSequence().associateWith{steps.getJSONArray(it).getString(0)}}
-  fun recipe(plan:GoalPlan)=plan.steps.flatMap { step->
-    if(step.tool=="status")return@flatMap DeviceReadings.fields(step.value)?:listOf("status")
-    listOfNotNull(when(step.tool){
-      "phone" -> listOf(step.target+"."+step.value,step.value,"phone").first{it in names &&
-        (it=="phone" || it=="inspect" || '.' in it)}
-      "calculate","open","search","screen_text","screen_image" -> step.tool
-      else -> null
-    })
-  }.fold(mutableListOf<String>()){out,item->out.apply{if(lastOrNull()!=item)add(item)}}.takeIf{it.size<=8}.orEmpty().let{SkillRecipes.withFormat(it,plan.format)}
+  // The order of independent reads is scheduling, not a different method.
+  // Keep all dependent and mutating steps in their original order.
+  fun recipe(plan:GoalPlan):List<String> {
+    val steps=if(plan.tail==null && AppReading.branch(plan.steps)!=null && plan.steps.size>1)
+      plan.steps.sortedBy{it.tool!="search"} else plan.steps
+    return steps.flatMap { step->
+      if(step.tool=="status")return@flatMap DeviceReadings.fields(step.value)?:listOf("status")
+      listOfNotNull(when(step.tool){
+        "phone" -> listOf(step.target+"."+step.value,step.value,"phone").first{it in names &&
+          (it=="phone" || it=="inspect" || '.' in it)}
+        "calculate","open","search","screen_text","screen_image" -> step.tool
+        else -> null
+      })
+    }.fold(mutableListOf<String>()){out,item->out.apply{if(lastOrNull()!=item)add(item)}}.takeIf{it.size<=8}.orEmpty().let{SkillRecipes.withFormat(it,plan.format)}
+  }
   // Called only after a changed search strategy produced a verified result.
   // Record the method once, never the failed calls or their arguments. Keep
   // every other verified step, including the optional final presentation.

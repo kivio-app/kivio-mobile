@@ -45,6 +45,35 @@ class TaskResearchTest {
     override fun cancel(){cancelled.incrementAndGet()}
   }
 
+  @Test fun aConfirmedReadMovesTheLiveOrSettledWebResultOnceWithoutRequerying(){
+    fun row(id:String)=JSONObject().put("recordId",id)
+    for(finished in listOf(false,true)){
+      val driver=Driver()
+      val engine=Fake()
+      val task=TaskResearch(queries,true,engine,driver::post)
+      val origin=row("before")
+      val next=row("after")
+      val holder=AppContinuation.PublicRead()
+      val waiting=TaskSources.waiting(queries).bind(task)
+      holder.attach(origin,waiting)
+      task.start()
+      if(finished)driver.runUntil{!task.pending}
+      assertNull(holder.move(row("before"),next,task))
+      if(!finished)assertNull(holder.move(origin,next,null))
+      val transferred=holder.move(origin,next,if(finished)null else task)
+      assertSame(waiting,transferred)
+      assertSame(task,transferred?.research)
+      assertFalse(holder.owns(origin))
+      assertTrue(holder.owns(next))
+      assertNull(holder.move(next,row("replay"),task))
+      driver.runUntil{!task.pending}
+      assertTrue(task.current.verified)
+      assertEquals(listOf(web.value),engine.searches)
+      next.put("reported",true)
+      assertFalse(holder.owns(next))
+    }
+  }
+
   @Test fun aRepositoryListingOrAPostTitleCannotCertifyACurrentVersion(){
     for(name in listOf("GitHub","GitHub 仓库","GitHub Release","Hacker News")){
       val driver=Driver()
@@ -60,6 +89,63 @@ class TaskResearchTest {
       assertEquals(0,task.current.count)
       assertFalse(task.current.report("",false).contains("9.9.1"))
     }
+  }
+
+  @Test fun closedObjectivesKeepTheirEvidenceAndFailureWithoutAnotherPlanner(){
+    val q=PublicSearch.planned(web,"Check Acme's public release notes")
+    val other=PublicSearch.planned(web.copy(value="Beacon manual"),"Check the Beacon manual")
+    val done=PublicPage(q.source,q.text,listOf(PublicHit("Acme",link,body=first)),
+      selectedByModel=true,reviewClosed=true)
+    val failure=PublicLookup.Failure.DOCUMENT_TIMEOUT
+    val missing=PublicPage(other.source,other.text,unavailable=failure.description,
+      readIssues=mapOf("https://beacon.org/docs" to failure),reviewClosed=true)
+    val engine=Fake()
+    val pages=listOf(done,missing)
+    val result=TaskResearch.reviewAll(listOf(q,other),pages,engine,5000,null)
+    assertEquals(pages,result)
+    assertEquals(0,engine.calls.get())
+    assertTrue(engine.searches.isEmpty())
+    assertEquals(1,engine.cancelled.get())
+  }
+
+  @Test fun exhaustedDeadlineNeverStartsDiscoveryOrReviewsAnUnselectedDocument(){
+    val q=PublicSearch.planned(web,"Check Acme's public release notes")
+    val page=PublicPage(q.source,q.text,listOf(PublicHit("Acme",link,body=first)))
+    val engine=Fake()
+    val result=TaskResearch.reviewAll(listOf(q),listOf(page),engine,0,null).single()
+    assertFalse(result.verified)
+    assertEquals(page.hits,result.hits)
+    assertEquals(0,engine.calls.get())
+    assertEquals(1,engine.cancelled.get())
+
+    val driver=Driver()
+    val empty=Fake()
+    val task=TaskResearch(listOf(q),false,empty,driver::post,0)
+    task.start()
+    driver.runUntil{!task.pending}
+    assertTrue(empty.searches.isEmpty())
+    assertEquals(0,empty.calls.get())
+    assertFalse(task.current.verified)
+  }
+
+  @Test fun theParallelReaderRequestsAnInlineAnswerWithoutASecondPassagePlanner(){
+    val q=PublicSearch.planned(web,"Check Acme's public release notes")
+    val driver=Driver()
+    val engine=object:Fake(){
+      val requests=mutableListOf<JSONObject>()
+      override fun planResearch(input:String):String{
+        requests.add(JSONObject(input))
+        return """{"use":[1]}"""
+      }
+    }
+    val task=TaskResearch(listOf(q),false,engine,driver::post,5000,inlineAnswer=true)
+    task.start()
+    driver.runUntil{!task.pending}
+    assertTrue(task.current.verified)
+    assertTrue(engine.requests.single().getBoolean("inlineAnswer"))
+    assertEquals(0,engine.calls.get())
+    assertEquals(listOf(q.text),engine.searches)
+    assertFalse(task.searchRecovered)
   }
 
   @Test fun standaloneWebRecoveryReusesTheFirstFetchAndNeverCreatesADeviceTask(){
@@ -134,6 +220,23 @@ class TaskResearchTest {
     assertEquals("done",task.current.steps(x,false).getJSONObject(0).getString("state"))
     assertEquals(1,x.length())
     assertEquals("done",task.events.getJSONObject(0).getString("state"))
+  }
+
+  @Test fun webFirstRetainsTheSourceUntilTheIndependentAppReadFinishes(){
+    val driver=Driver()
+    val engine=Fake()
+    val task=TaskResearch(queries,true,engine,driver::post)
+    task.start()
+    driver.runUntil{!task.pending}
+    assertTrue(task.current.verified)
+    val app=JSONArray().put(JSONObject().put("app","reader").put("state","active"))
+    val joined=task.current.steps(app,false)
+    assertEquals(2,joined.length())
+    assertEquals("done",joined.getJSONObject(0).getString("state"))
+    assertEquals("active",joined.getJSONObject(1).getString("state"))
+    val final=task.current.report("phone-result",false)
+    assertTrue(final.contains(first) && final.contains(link) && final.contains("phone-result"))
+    assertEquals(1,engine.calls.get())
   }
 
   @Test fun onlyTheFailedWebBranchCanTryADifferentQuery(){
@@ -571,5 +674,70 @@ class TaskResearchTest {
       listOf(web,inspect.copy(lookup=LookupTarget("contact","somebody"))))){
       assertTrue(TaskResearch.queries(GoalPlan(steps),prompt).isEmpty())
     }
+  }
+
+  @Test fun aRestrictionOnTheIndependentReadCannotCancelAnExplicitPublicSource(){
+    val lookup=GoalStep("search","网页","Beacon museum opening date","查官网开放日期",requiredSite="beacon.org")
+    val local=GoalStep("phone","Notebook","inspect","只读查看本机条目")
+    val both=GoalPlan(listOf(lookup,local))
+    fun query(text:String)=TaskResearch.queries(both,text,planned=true).single()
+    val request="上网查 Beacon 博物馆官网开放日期。"
+    val device="在 Notebook 查看条目，只看，不要新增或更改。"
+    for(goal in listOf(request+device,device+request,"Search the web for the Beacon museum opening date. Read Notebook, do not modify anything.")){
+      val result=query(goal)
+      assertFalse(goal,result.siteDenied)
+      assertEquals("beacon.org",result.requiredSite)
+      assertTrue(goal,result.canSwitchIndex)
+      assertFalse(result.text.contains("Notebook"))
+    }
+    assertFalse(query(request+"在 Notebook 中查看条目。只看，不要新增或更改。每项一句。").siteDenied)
+    for(veto in listOf("不要上网。","只在应用内查。","不要用这个网站。","不要从官网找。","不要联网。","Do not search the web. ")){
+      assertTrue(veto,query(request+device+veto).siteDenied)
+    }
+    assertTrue(query(request+"在 Notebook 里看我的密码。").siteDenied)
+  }
+
+  @Test fun selectedPassageAndItsSourceSurviveParallelHandoffAndPartialCompletion(){
+    val lead="A behind-the-scenes overview. ".repeat(24)
+    val quote="The museum opened on 12 July 2021."
+    val selected=PublicHit("Archive","https://archive.beacon.org/history",body=lead+quote)
+    val hit=ArticleWindows(selected).apply{keep(quote)}.receipt()
+    assertEquals(listOf(quote),hit.passages?.saved)
+    assertNotNull(SourceCitations.link("网页",hit))
+    fun report(value:PublicHit):String {
+      val page=PublicPage("网页","museum",listOf(PublicHit("Home",link,body=lead),value),selectedByModel=true)
+      val ev=GoalEvidence().apply{add(page)}
+      assertTrue(ev.assessmentPages().single().selectedByModel)
+      val sources=TaskSources.collect(ev)
+      return TaskSources.restore(sources.attach(JSONObject())).report("Device still pending",true)
+    }
+    val delivered=report(hit)
+    assertTrue(delivered,delivered.contains(quote))
+    assertTrue(delivered.contains(selected.url))
+    assertTrue(delivered.contains("Device still pending"))
+    assertFalse(delivered.contains(link))
+    assertFalse(report(hit.copy(body=lead)).contains(quote))
+    assertFalse(report(hit.copy(url="https://other.beacon.org/archive")).contains(quote))
+    assertFalse(report(hit.copy(url="https://city.example.org/archive")).contains(quote))
+  }
+
+  @Test fun anIdOnlySelectionCanRecoverOneExtractWithoutResendingTheRequestOrOpeningTools(){
+    val answer="The opening was Tuesday."
+    val hit=PublicHit("Course",link,body="Unrelated introduction. ".repeat(38)+answer)
+    val page=PublicPage("网页","opening",listOf(hit),selectedByModel=true)
+    var calls=0
+    val out=PassageDelivery.complete(page,"When was the opening?"){packet->
+      calls++
+      assertEquals(setOf("goal","selectionOnly","selectPassages","passages"),packet.keys().asSequence().toSet())
+      val rows=packet.getJSONArray("passages")
+      val index=(0 until rows.length()).first{answer in rows.getJSONObject(it).getString("text")}
+      JSONObject().put("use",JSONArray().put(rows.getJSONObject(index).getInt("id"))).toString()
+    }
+    assertEquals(1,calls)
+    fun report(p:PublicPage)=TaskSources.collect(GoalEvidence().apply{add(p)}).report("Device complete",true)
+    assertTrue(answer in report(out))
+    assertEquals(out,PassageDelivery.complete(out,"Opening"){error("duplicate request")})
+    for(invalid in listOf("""{"use":[1,999]}""","""{"use":[0]}""","""{"use":[1],"tool":"search_web"}""","""{}"""))
+      assertEquals(page,PassageDelivery.complete(page,"Opening"){invalid})
   }
 }

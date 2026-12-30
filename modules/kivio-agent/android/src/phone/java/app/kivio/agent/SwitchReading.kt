@@ -1,9 +1,10 @@
 package app.kivio.agent
 
 /** Native facts from one window. Neither a Control nor a reusable page excerpt. */
-internal data class SwitchReading(val label:String,val on:Boolean?,val bounds:ScreenLine,val key:String){
-  /** A switch may have a label or share a single row with a passive title.
-   * Only its immediate parent can supply that title. Every clickable ancestor
+internal data class SwitchReading(val label:String,val on:Boolean?,val bounds:ScreenLine,val key:String,
+  private val row:List<String> = emptyList()){
+  /** A switch may have a label or share a visible row with a title.
+   * Android can flatten several rows into one parent. Every clickable ancestor
    * is excluded as a tap target, even if the value is unknown. */
   class Scan{
     private data class Entry(val parent:Int,val labels:List<String>,val value:SwitchReading)
@@ -12,25 +13,47 @@ internal data class SwitchReading(val label:String,val on:Boolean?,val bounds:Sc
     fun add(parent:Int,labels:List<String>,checked:Boolean?,bounds:ScreenLine,key:String){
       entries.add(Entry(parent,labels,SwitchReading("",checked,bounds,key)))
     }
-    fun wraps(id:Int,start:Int,words:List<String>,eligible:Boolean):Boolean{
+    fun wraps(id:Int,start:Int,actionLabels:List<String>,eligible:Boolean,
+      positions:List<ScreenLine> = emptyList(),firstPosition:Int=0):Boolean{
       if(start==size)return false
-      if(words.isNotEmpty())for(i in start until size){
+      // Accessibility providers can elide row containers. Use the full
+      // visible subtree for reading, independently of inherited tap labels.
+      // A label and a control must be each other's unique aligned neighbour.
+      val lines=positions.subList(firstPosition,positions.size)
+      val controls=entries.subList(start,size)
+      for(i in start until size){
         val child=entries[i]
         if(child.parent!=id || child.labels.isNotEmpty())continue
         val value=child.value
-        entries[i]=child.copy(labels=words,value=if(eligible && size==start+1)value else value.copy(on=null))
+        val title=lines.singleOrNull(value::beside)
+        if(title!=null && !title.paired && controls.count{it.value.beside(title)}==1){
+          entries[i]=child.copy(labels=listOf(title.text),value=value.copy(row=listOf(title.text)))
+          continue
+        }
+        if(actionLabels.isEmpty())continue
+        entries[i]=child.copy(labels=actionLabels,value=when{
+          !eligible || size!=start+1 || lines.any(value::beside) -> value.copy(on=null)
+          actionLabels.size==1 -> value
+          else -> value.copy(row=actionLabels)
+        })
       }
       return true
     }
     fun readings()=entries.flatMap{entry->
       // Retain ambiguous names as exclusions. They cannot become text evidence.
-      entry.labels.map{entry.value.copy(label=it,on=entry.value.on.takeIf{entry.labels.size==1})}
+      entry.labels.map{entry.value.copy(label=it,on=entry.value.on.takeIf{entry.labels.size==1 || entry.value.row.isNotEmpty()})}
     }
   }
 
+  private fun aligned(line:ScreenLine):Boolean{
+    val overlap=minOf(line.bottom,bounds.bottom)-maxOf(line.top,bounds.top)
+    return overlap>0 && overlap*2>=minOf(line.bottom-line.top,bounds.bottom-bounds.top)
+  }
+  private fun beside(line:ScreenLine)=(line.right<=bounds.left || line.left>=bounds.right) && aligned(line)
+
   private fun readable(page:ObservedPage):Boolean{
     if(on==null || label.length !in 2..80 || label.none(Char::isLetterOrDigit) ||
-       label.any{!it.isLetterOrDigit() && it !in " -_.()/+"} || "..." in label ||
+       label.any{!it.isLetterOrDigit() && !Character.isSpaceChar(it) && it !in "-_.()/+:："} || "..." in label ||
        !NavigationGoal.safe(label) || ScreenPrivacy.scrub(label)!=label ||
        ScreenPrivacy.sensitiveCaption.containsMatchIn(label) || label !in page.text)return false
     val area=page.viewport
@@ -38,8 +61,10 @@ internal data class SwitchReading(val label:String,val on:Boolean?,val bounds:Sc
       line.right<=area[2] && line.bottom<=area[3] && line.right>line.left && line.bottom>line.top
     val title=page.positions.singleOrNull{it.text.equals(label,true)}?:return false
     if(title.text!=label || title.paired || !inside(title) || !inside(bounds))return false
-    val overlap=minOf(title.bottom,bounds.bottom)-maxOf(title.top,bounds.top)
-    return overlap*2>=minOf(title.bottom-title.top,bounds.bottom-bounds.top)
+    if(row.isEmpty())return aligned(title)
+    // Never attribute the container's description or a second line to a
+    // switch. Its immediate row must contain exactly one aligned title.
+    return page.positions.singleOrNull{it.text in row && beside(it)}==title
   }
 
   // This is a projection for selecting native evidence only. Keep the full
@@ -61,6 +86,14 @@ internal data class SwitchReading(val label:String,val on:Boolean?,val bounds:Sc
     fun names(page:ObservedPage):Set<String>{
       if(page.switches.isEmpty() || !state)return emptySet()
       return retained(page.switches.map{it.label.lowercase()}.filter{it.length>=2})
+    }
+
+    // The user may be asking to discover the contents of a list. Offer
+    // these native facts alongside text, without locking the task to them.
+    fun discover(page:ObservedPage):Set<String>{
+      if(!state || page.switches.isEmpty() || names(page).isNotEmpty())return emptySet()
+      return page.switches.filter{it.row.isNotEmpty() && it.readable(page)}
+        .mapTo(linkedSetOf()){it.label.lowercase()}
     }
 
     fun retained(labels:Collection<String>):Set<String>{

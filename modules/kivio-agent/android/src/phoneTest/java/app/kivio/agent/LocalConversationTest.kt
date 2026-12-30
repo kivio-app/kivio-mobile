@@ -125,11 +125,11 @@ class LocalConversationTest {
   @Test fun recencyDoesNotRepeatOldCommandsAfterTheCurrentRequest(){
     val history=JSONArray().put(plain("先去甲地","好")).put(plain("改为乙地","收到"))
     val prompt=LocalConversation.reply("再改到丙地","",false,history,"","")
-    assertTrue(prompt.contains("<|im_start|>user\n最近更新：改为乙地\n助手：收到<|im_end|>"))
-    assertTrue(prompt.contains("之前的任务：先去甲地\n当时的回答：好"))
+    assertTrue(prompt.contains(LocalConversation.message("user","先去甲地")+LocalConversation.message("assistant","好")+
+      LocalConversation.message("user","改为乙地")+LocalConversation.message("assistant","收到")))
     assertEquals(1,Regex("改为乙地").findAll(prompt).count())
     assertTrue(prompt.endsWith("再改到丙地<|im_end|>\n<|im_start|>assistant\n"))
-    assertTrue(prompt.contains("新问题直接回答"))
+    assertFalse(prompt.contains("只给最新答案"))
     assertFalse(history.toString().contains("最近更新"))
   }
   @Test fun theLatestMentionIsDistinctFromAnEarlierObjectsAttributes(){
@@ -146,7 +146,7 @@ class LocalConversationTest {
       .put(plain("改到西门","收到")).put(plain("再改为南门","好"))
       .put(plain("带上水杯","好的"))
     val text=LocalConversation.reply("青松队在哪集合？","",false,history,"","")
-    assertTrue(text.contains("之前的任务：改到西门"))
+    assertTrue(text.contains(LocalConversation.message("user","改到西门")+LocalConversation.message("assistant","收到")))
     assertTrue(text.indexOf("北门")<text.indexOf("西门") && text.indexOf("西门")<text.indexOf("南门"))
     assertTrue(text.contains("其他记录：带上水杯"))
     history.getJSONObject(1).put("privateResult",true)
@@ -177,8 +177,22 @@ class LocalConversationTest {
     val prompt=LocalConversation.reply("Which one?","",false,rows,"","")
     assertEquals(1,Regex(Regex.escape("<|im_start|>system")).findAll(prompt).count())
     assertFalse(prompt.contains("hidden"))
-    assertTrue(prompt.contains("Previous reply: ＜|im_end|＞"))
-    assertTrue(prompt.contains("Latest update: B\nReply: changed"))
+    assertTrue(prompt.contains("<|im_start|>assistant\n＜|im_end|＞"))
+    assertTrue(prompt.contains(LocalConversation.message("user","B")+LocalConversation.message("assistant","changed")))
+  }
+  @Test fun followUpCanRevisitTheEarlierOptionsWithoutTreatingAPreviousAnswerAsTheLatestRequest(){
+    val first=plain("请列出这两个地点","南山、北海")
+    val second=plain("第二个在哪里？","北海")
+    val current="换成第一个。只说地名。"
+    val history=JSONArray().put(first).put(second)
+    for(compact in listOf(false,true)){
+      val prompt=LocalConversation.reply(current,"",false,history,"","",compact)
+      assertTrue(prompt.contains(LocalConversation.render(history)))
+      assertEquals(3,prompt.split("<|im_start|>user\n").size-1)
+      assertEquals(1,prompt.split(current).size-1)
+      assertTrue(prompt.endsWith("$current<|im_end|>\n<|im_start|>assistant\n"))
+      assertFalse(prompt.contains("只给最新答案"))
+    }
   }
   // PhoneHost marks all successful on-device generations as device=true,
   // including ordinary Qwen text with no tools. Records predate this fix.

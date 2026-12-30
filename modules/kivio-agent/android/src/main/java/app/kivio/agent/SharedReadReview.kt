@@ -139,7 +139,7 @@ internal class SharedReadReview private constructor(private val goals:List<Publi
     }
     if(checked.checks.any{it.index !in local})return null
     fun verify(hits:List<PublicHit>)=inspect(hits).filterIndexed{i,_->i in local}.flatMap{it.checks}
-    val complete=select && checked.complete
+    val complete=checked.complete && (select || merged)
     val sources=menu.optJSONArray("sources")?:return null
     val byUrl=linkedMapOf<String,Int>()
     val visible=mutableListOf<PublicHit>()
@@ -217,7 +217,7 @@ internal class SharedReadReview private constructor(private val goals:List<Publi
     }
     if(ids.isEmpty())return null
     val result=if(complete){
-      if(ids!=shown.keys)return null
+      if(ids!=byUrl.values.toSet() || facts!=checked.checks)return null
       // A page that only repeats an identifier need not be cited for
       // the date. Preserve all alternatives in sourcesByField. Suggest
       // dropping a page only when another supports every one of its
@@ -233,9 +233,9 @@ internal class SharedReadReview private constructor(private val goals:List<Publi
         })
         if(subset.map{it.copy(urls=emptySet())}==facts.map{it.copy(urls=emptySet())})lean else ids
       }
-      JSONObject().put("clock",menu.opt("clock")).put("site",menu.opt("site"))
-        .put("goal",menu.opt("goal")).put("selectionOnly",true).put("remaining",0)
-        .put("sources",excerpts).put("candidate",JSONObject().put("use",JSONArray(suggested)))
+      // These are suggestions. An apparently complete local projection
+      // must not revoke this turn's search, read or continuation tools.
+      JSONObject(menu.toString()).put("sources",excerpts).put("candidate",JSONObject().put("use",JSONArray(suggested)))
     }else JSONObject(menu.toString()).put("sources",excerpts)
     return result.put(if(complete)"objectives" else "observedFields",JSONArray(objectives))
       .takeIf{it.toString().toByteArray().size<=ModelResearch.PACKET_BYTES}

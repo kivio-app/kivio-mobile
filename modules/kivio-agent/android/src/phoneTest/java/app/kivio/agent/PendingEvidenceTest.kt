@@ -147,14 +147,19 @@ class PendingEvidenceTest {
         override fun review(input:String):String{
           val menu=JSONObject(input)
           choices+=menu
-          return menu.optJSONObject("candidate")?.toString()?:"{}"
+          return when(choices.size){
+            1->JSONObject().put("tool","search_web").put("query",menu.getString("suggestedQuery")).toString()
+            2->"""{"tool":"read_source","source_id":2}"""
+            else->menu.getJSONObject("candidate").toString()
+          }
         }
       }
       val index=q.scoped(PublicPage(q.source,q.text,listOf(guide)))
       val selected=ModelResearch(q,engine,budget,{true},route){_,_->}.run(index)
       assertEquals(listOf(guide.url,release.url),reads)
       assertEquals(listOf("site:$site "+words.replace("2.0.0","\"2.0.0\"")),terms)
-      val target=choices.single().getJSONArray("objectives")
+      assertEquals(3,choices.size)
+      val target=choices.last().getJSONArray("objectives")
       assertEquals(1,target.length())
       assertTrue(target.toString().contains("2.0.0"))
       assertFalse(target.toString().contains("1.2.0"))

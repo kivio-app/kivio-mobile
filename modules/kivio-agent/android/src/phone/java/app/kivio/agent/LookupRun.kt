@@ -54,6 +54,10 @@ internal class LookupRun(
   private var usedIndex=false
   private var openedSearch=false
   private var returned=false
+  // A confirmed name and the row that led to the wrong detail are
+  // different facts. Retire the failed row, not the user's target.
+  private var rejectedRow:Pair<String,String>?=null
+  private var returningFrom:ObservedPage?=null
   private var entered=false
   private var clickedProfile=false
   private var recentUsed=false
@@ -184,6 +188,7 @@ internal class LookupRun(
     // approximate names. A recent-chat preview is never a contact remark.
     val friends=locateContact && allowSound
     val scored=entries.mapNotNull{control->
+      if(rejectedRow==(control.title to control.detail))return@mapNotNull null
       if(corrected && target.contact && transition.recycled(wanted,control.title,control.detail))return@mapNotNull null
       val rank=if(friends)names.contactRank(control.title,written.ifEmpty{wanted}) else names.match(control.title)
       if(rank==NameEvidence.Match.NONE || !allowSound && rank!=NameEvidence.Match.EXACT)null
@@ -245,6 +250,12 @@ internal class LookupRun(
           it.section=="people" && names.contactCandidate(it.title,written)})observedContact=true
     }
     if(seen<2)return Action.Wait
+    returningFrom?.let{detail->
+      if(page.hasDraft || page.hasEditor)return stop("已停止，保留当前输入")
+      if(stable(detail,page) || page.headings.isNotEmpty() && page.headings==detail.headings)
+        return if(elapsed<5)Action.Wait else stop("未能返回列表，已停止操作")
+      returningFrom=null
+    }
     val buttons=page.nodes.filter{it.kind=="tap" && !it.selected && it.label.isNotBlank() &&
       NavigationGoal.safe(it.label+" "+it.key)}
     fun one(titles:Collection<String>)=buttons.singleOrNull{c->
@@ -272,7 +283,24 @@ internal class LookupRun(
           one(profile)?.let{clickedProfile=true;return act(it,"进入已核对的会话")}
         }
       }
-      return if(elapsed<9)Action.Wait else clarify("打开后的标题和所选名称对不上，未读取其他内容。")
+      // Wait for the new heading to settle. Never back out of a chat,
+      // a draft, an editor or an ambiguous navigation affordance.
+      val wrong=page.headings.isNotEmpty() && !heading(page,resolved)
+      if(wrong && seen>=3 && rejectedRow==null && !target.contact && !page.hasDraft &&
+          !page.hasEditor && editors.isEmpty()){
+        val row=selected
+        val up=one(back)
+        if(row!=null && up!=null){
+          rejectedRow=row.title to row.detail
+          returningFrom=page
+          entered=false
+          selected=null
+          picked=null
+          return act(up,"返回列表，重新核对目标")
+        }
+      }
+      return if(elapsed<9 && (!wrong || seen<3))Action.Wait
+        else stop("详情页与所选名称不符，未读取其他内容。")
     }
     if(target.contact && page.hasEditor){
       if(heading(page,wanted) && written.isEmpty() && !corrected){
@@ -335,6 +363,7 @@ internal class LookupRun(
           else->rows
         }
         choose(page,visible,!target.contact)?.let{return it}
+        if(rejectedRow!=null)return stop("没有其他可核对的条目，未重复打开错误详情。")
         return clarify("没找到搜索入口或对应条目，还没有核实结果。")
       }
       return type(page,edit,wanted)
@@ -360,6 +389,7 @@ internal class LookupRun(
     val alias=if(written !in queries || corrected && target.contact)null else hint.alternative(queries,tried)
     if(alias!=null)return type(page,edit,alias)
     if(target.contact)return askAgain(page,if(page.searchFeedback==SearchFeedback.EMPTY)ContactRefresh.EMPTY else ContactRefresh.BLANK)
+    if(rejectedRow!=null)return stop("未找到其他匹配结果，未重复打开错误详情。")
     return ask(page,emptyList())
   }
 }

@@ -177,12 +177,19 @@ internal class GoalCoverage private constructor(val checks:List<Check>) {
       val targets=ReleaseTargets.byTerm(goal,pages)
       val requestedVersions=ReleaseEvidence.versions(goal)
       val pinned=requestedVersions.singleOrNull()
-      // Accept a split only when every requested version has one explicit
-      // query and vice versa. An incidental version in a result or an
-      // invented planner query must not narrow the evidence.
-      val byQuery=if(targets.isEmpty() && requestedVersions.size>1 && pages.size==requestedVersions.size)
-        pages.map{ReleaseEvidence.versions(it.term).singleOrNull()}.takeIf{it.toSet()==requestedVersions}
-        else null
+      // A search key can locate a neighbouring release or be repeated.
+      // In an explicit split, keep the user's checklist even then. Preserve
+      // exact matches first. An unmatched slot must still prove a missing
+      // requested version from its own body, never the search key.
+      val byQuery=if(targets.isEmpty() && requestedVersions.size>1 && pages.size==requestedVersions.size){
+        val keys=pages.map{ReleaseEvidence.versions(it.term).singleOrNull()}
+        if(null in keys)null else{
+          val remaining=requestedVersions.toMutableSet()
+          val pinnedKeys=keys.map{key->key?.takeIf{remaining.remove(it)}}
+          val unmatched=remaining.iterator()
+          pinnedKeys.map{it?:unmatched.next()}
+        }
+      }else null
       val global=ResearchBrief.forRequest(goal)
       return GoalCoverage(pages.flatMapIndexed{i,page->
         if(page.source !in setOf("网页","GitHub Release","GitHub Releases"))return@flatMapIndexed emptyList()

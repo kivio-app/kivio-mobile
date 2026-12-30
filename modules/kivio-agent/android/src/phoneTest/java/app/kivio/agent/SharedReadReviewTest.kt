@@ -57,11 +57,11 @@ class SharedReadReviewTest {
   private fun run(q:PublicLookup.Query,read:Reader,budget:ModelResearch.Budget,hit:PublicHit=source)=
     ModelResearch(q,read,budget,{true}){_,_->}.run(q.scoped(PublicPage(q.source,q.text,listOf(hit))))
 
-  @Test fun aBadRefinementCanOnlyBeReplacedByAnExplicitRemainingTarget(){
+  @Test fun aBadRefinementPreservesTheEvidenceAndPermitsAnExplicitRemainingTarget(){
     val q=step("Riverlight release history")
     val other=PublicHit("Riverlight 2.0.0",url+"/two")
     val choice="""{"tool":"search_web","target_id":2}"""
-    for(next in listOf(choice,"{}",choice.replace("2","1"),"""{"tool":"search_web","query":"different"}""",
+    for(next in listOf(choice,"{}",choice.replace("2","1"),"""{"tool":"search_web","query":"https://outside.dev"}""",
         """{"tool":"search_web","target_id":2,"query":"different"}""")){
       val trace=mutableListOf<String>()
       val engine=object:TaskResearch.Engine{
@@ -83,14 +83,18 @@ class SharedReadReviewTest {
         override fun review(input:String):String{
           val menu=JSONObject(input)
           if(menu.has("document"))return """{"supported":[1]}"""
-          if(menu.optBoolean("chooseTarget")){
+          if(trace.lastOrNull()=="second")return """{"use":[2]}"""
+          if(trace.lastOrNull()=="search")return """{"tool":"read_source","source_id":2}"""
+          if(trace.lastOrNull()=="choose")return "{}"
+          if(menu.has("feedback") && menu.getJSONArray("attempts").toString().contains("rejected")){
             trace+="choose"
             assertEquals(setOf(2),WebTools.targets(menu).keys)
-            assertFalse(input.contains("untrusted") || input.contains("2022-05") || input.contains("outside"))
+            assertFalse(input.contains("untrusted") || input.contains("outside"))
+            assertTrue(input.contains("2022-05"))
             assertTrue("target_id" in ModelResearch.ruleFor(menu))
             return next
           }
-          if(menu.optBoolean("selectionOnly"))return """{"use":[2]}"""
+          assertFalse(menu.optBoolean("selectionOnly"))
           assertEquals(setOf(2),WebTools.targets(menu).keys)
           assertTrue("target_id" in ModelResearch.ruleFor(menu))
           assertTrue(WebTools.targets(JSONObject(input).put("remaining",1)).isEmpty())
@@ -162,7 +166,7 @@ class SharedReadReviewTest {
 
   @Test fun aPartialChoiceReopensOnlyTheUnconfirmedObjective(){
     val reader=Reader(body){packet->
-      if(packet.has("objectives"))"""{"supported":[1]}""" else {
+      if(packet.has("document"))"""{"supported":[1]}""" else {
         assertEquals(queries[1].text,packet.getString("originalQuery"))
         if(packet.getJSONArray("attempts").length()==2)"""{"tool":"search_web","query":"Riverlight 2.0.0 notes"}""" else "{}"
       }
@@ -193,7 +197,7 @@ class SharedReadReviewTest {
     }
   }
 
-  @Test fun aRepeatSearchForOneGapCanRecoverWithoutRereadingTheOtherEdition(){
+  @Test fun aScopedRefinementCanRecoverWithoutRereadingTheOtherEdition(){
     val added=source.copy(label="Riverlight 2.0.0 published",url="https://riverlight.dev/news")
     val one="Riverlight 1.2.0 release date: 2022-05-08."
     val two="Riverlight 2.0.0 release date: 2024-02-17."
@@ -211,15 +215,16 @@ class SharedReadReviewTest {
       })
       override fun review(input:String):String{
         val packet=JSONObject(input)
-        if(!packet.optBoolean("selectionOnly"))return JSONObject().put("tool","search_web")
-          .put("query",packet.getString("originalQuery")).toString()
         val rows=packet.getJSONArray("sources")
-        assertEquals(1,rows.length())
-        val id=rows.getJSONObject(0).getInt("id")
-        if(packet.getString("goal").contains("2.0.0")){
-          assertEquals(2,id)
-          assertEquals(two,rows.getJSONObject(0).getString("body"))
-        }else assertEquals(1,id)
+        val later=packet.getString("goal").contains("2.0.0")
+        val id=if(later)2 else 1
+        val row=(0 until rows.length()).map{rows.getJSONObject(it)}.singleOrNull{it.getInt("id")==id}
+        if(row==null){
+          assertTrue(later)
+          return JSONObject().put("tool","search_web").put("query","Riverlight \"2.0.0\" release date").toString()
+        }
+        if(!row.has("body"))return """{"tool":"read_source","source_id":$id}"""
+        assertEquals(if(later)two else one,row.getString("body"))
         return """{"use":[$id]}"""
       }
     }
@@ -239,10 +244,10 @@ class SharedReadReviewTest {
     val doc="| Project: Lakewall | Version: 1.0.0 | Release date: 2024-01-01 |。 "+
       "| Project: Snowpeak | Version: 1.0.0 | Release date: 2025-01-01 |。"
     val reader=Reader(doc){p->
-      assertTrue(p.optBoolean("selectionOnly"))
-      if(p.has("objectives"))"""{"supported":[1,2],"tool":"search_web"}"""
+      assertEquals(p.has("document"),p.optBoolean("selectionOnly"))
+      if(p.has("document"))"""{"supported":[1,2],"tool":"search_web"}"""
       else{
-        assertEquals(0,p.getInt("remaining"))
+        assertTrue(p.getInt("remaining")>0 && p.getBoolean("canQuery"))
         assertEquals(1,p.getJSONArray("sources").length())
         """{"use":[1]}"""
       }
@@ -261,7 +266,7 @@ class SharedReadReviewTest {
     val q=PublicSearch.planned(GoalStep("search","网页","Riverlight release history",request,
       requireBody=true,requiredSite="riverlight.dev"),request)
     val reader=Reader(body){p->
-      assertTrue(p.optBoolean("selectionOnly"))
+      assertTrue(p.getBoolean("canQuery") && !p.optBoolean("selectionOnly"))
       """{"use":[1]}"""
     }
     val result=run(q,reader,ModelResearch.Budget(listOf(q)))

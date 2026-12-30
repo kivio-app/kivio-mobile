@@ -272,6 +272,7 @@ fn value(text: &str) -> Option<Value> {
 async fn ask(provider: Provider, system: &str, input: Value, stop: &Notify) -> Option<Value> {
     let key = provider.key.clone();
     let request = mobile::Observation {
+        conversation: Vec::new(),
         provider,
         system: system.to_owned(),
         input: input.to_string(),

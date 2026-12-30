@@ -4,6 +4,7 @@ package app.kivio.agent
  * text or previous provider's details cross this boundary. */
 internal enum class PlanRepair(private val reason:String) {
   FALLBACK(""),
+  INPUT("先看用户已给的材料能否直接完成请求。能直接回答就用 chat，只在确实缺少必要信息时才提问"),
   REPLY("先核对原问题、你的追问和用户补充。若已给出区分线索，不再泛泛追问。公开对象身份或资料不确定用 search，已知则 chat。单步 chat、ask、search 的顶层 replyTo 用原问倒数序号，取消或新问题用 0"),
   RESUME("上轮查证仍有缺口。复核本句是否只是在纠正途径或补充条件。若要求继续查证，保留主题并用对应工具查阅，不能以只开首页、重复询问已知条件或直接表示做不到代替。若是停止、讨论、另做创作或换题，尊重最新要求"),
   SUBJECT("先用近期问答核对指代。上轮资料有缺项仍可辨认对象，确有歧义才问。本轮点名应用查找或播放时，用单步 phone，value=inspect，target 照录本轮应用，objective 写完整目标，省略 lookup 和 coverage。subject 只摘取已知的公开名称，playback 明确是否要求现在播放，取消则不执行"),
@@ -28,7 +29,7 @@ internal enum class PlanRepair(private val reason:String) {
 
   val instruction get()=if(reason.isEmpty())"" else "\n上次计划未通过校验，尚未执行。$reason。按原目标和限制重拟，只输出 JSON。"
 
-  class Invalid(val issue:PlanRepair):IllegalArgumentException(issue.name)
+  class Invalid(val issue:PlanRepair,val detail:DeviceSubject.Issue?=null):IllegalArgumentException(issue.name)
   fun ensure(valid:Boolean) { if(!valid)throw Invalid(this) }
   inline fun <T> checked(block:()->T):T = try { block() }
     catch(e:Invalid){throw e}

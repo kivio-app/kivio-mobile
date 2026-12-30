@@ -163,6 +163,19 @@ class AppDiscoveryTest {
     })
   }
 
+  @Test fun oneDiscoveryServesAnIndependentPublicReadButDoesNotAuthorizeOtherTools(){
+    val task="查一下这次公开发布的时间"
+    val discovery=AgentContext.Discovery()
+    assertTrue(discovery.inspect(find("News Reader")){it})
+    val app=GoalStep("phone","News Reader","inspect",task)
+    val web=GoalStep("search","网页","public release")
+    val plan=GoalPlan(listOf(web,app))
+    assertEquals("$task News Reader",discovery.bind(task,plan))
+    assertEquals(task,discovery.bind(task,plan.copy(steps=listOf(web,app.copy(tool="open")))))
+    val limited="只查网页，不要打开应用"
+    assertEquals(limited,discovery.bind(limited,plan))
+  }
+
   @Test fun unavailableNamesAndSkillsShareTheOriginalBudget(){
     val catalog=MobileSkills.Index(MobileSkills.menu(MobileSkills.empty(),""),"")
     val discovery=AgentContext.Discovery(2,catalog,namedIn="在 Missing 和微信里查")

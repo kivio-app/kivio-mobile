@@ -1,4 +1,4 @@
-import type { Progress } from '../../modules/kivio-agent'
+import type { Progress, ToolEvent, Turn } from '../../modules/kivio-agent'
 import type { Translate } from './kit'
 import type { TraceGroup } from './phoneTrace'
 
@@ -10,6 +10,15 @@ interface WorkState {
   manual?: boolean
   saved?: boolean
   groups: readonly TraceGroup[]
+}
+
+// A disclosure describes the search activity. Evidence quality belongs to
+// its source and individual receipts, not a verdict on the whole reply.
+export function searchHistoryTitle(turn: Turn, events: readonly ToolEvent[], t: Translate) {
+  if (!turn.text?.trim() || turn.error || turn.privateResult || turn.messageOutcome || turn.action || turn.art || turn.draft) return ''
+  if (!events.some(event => event.kind === 'search') ||
+      events.some(event => !['plan', 'search', 'retry', 'review'].includes(event.kind))) return ''
+  return t('搜索记录', 'Search activity')
 }
 
 /** A gap between calls is still part of the active work. Use rendered reply

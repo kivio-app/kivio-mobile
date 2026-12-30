@@ -86,6 +86,17 @@ internal class ArticleWindows(private val first:PublicHit) {
       nominal+=2500
     }
   }
+  // Keep the original page numbering and unread cursor intact. These
+  // additional windows are continuous, local excerpts, not page reads.
+  private var focus:List<String> = emptyList()
+  fun locate(query:String,objective:String,find:String?):PublicHit{
+    if(first.remainingText.isBlank() || find==null && first.remainingText.length<=1600)return first
+    val exact=find?.let{first.body+first.remainingText}?:first.remainingText
+    focus=SearchPassages.locate(exact,query,objective,first.evidenceSnippet,find)
+      .filterNot{it.isBlank() || it in first.body}
+    return if(focus.isEmpty())first else receipt()
+  }
+
   private val viewed=sortedSetOf(1)
   private val saved=linkedSetOf<String>()
   private var current=1
@@ -99,6 +110,7 @@ internal class ArticleWindows(private val first:PublicHit) {
       .put("totalChars",first.body.length+first.remainingText.length)
       .put("returnedChars",parts[current-1].length)
     if(hasUnread)row.put("canReadMore",true).put("unread",JSONArray(unread))
+    if(focus.isNotEmpty())row.put("locatedPassages",focus.size)
     if(saved.isNotEmpty())row.put("kept",JSONArray(saved))
   }
   fun next(request:JSONObject?):Int?{
@@ -116,7 +128,7 @@ internal class ArticleWindows(private val first:PublicHit) {
     val quote=(raw as? String)?.trim()?:return
     if(saved.size<6 && quote.length in 4..180 && quote.any(Char::isLetterOrDigit) &&
         !quote.first().isLowSurrogate() && !quote.last().isHighSurrogate() &&
-        quote in shown && viewed.any{quote in parts[it-1]})saved+=quote
+        quote in shown && (focus.any{quote in it} || viewed.any{quote in parts[it-1]}))saved+=quote
   }
   fun show(page:Int):PublicHit{
     require(page in unread)
@@ -127,7 +139,7 @@ internal class ArticleWindows(private val first:PublicHit) {
   }
   fun receipt():PublicHit=receipt(null)
   private fun receipt(extra:Int?):PublicHit{
-    if(extra==null && viewed.size==1 && saved.isEmpty())return first.copy(remainingText="")
+    if(extra==null && viewed.size==1 && saved.isEmpty() && focus.isEmpty())return first.copy(remainingText="")
     val pages=if(extra==null)viewed else (viewed+extra).sorted()
     val read=pages.map{page->
       val part=parts[page-1]
@@ -141,13 +153,21 @@ internal class ArticleWindows(private val first:PublicHit) {
         last=page
       }
     }
-    return first.copy(body=text,remainingText="",passages=ReadPassages(read,saved.toList()))
+    val extraText=focus.filterNot{it in text}
+    // Keep the real provenance prefix on extracted copies. Feed the same
+    // independently bounded spans to the reviewer and final renderer.
+    val combined=if(extraText.isEmpty())text else text+" … "+extraText.joinToString(" … ")
+    return first.copy(body=combined,remainingText="",passages=ReadPassages(read+extraText,saved.toList(),first.url))
   }
 }
 
 /** The final synthesis has a fixed budget across all sources. Use exact
  * selected quotes first, then share the space across the read windows. */
-internal data class ReadPassages(val parts:List<String>,val saved:List<String>){
+internal data class ReadPassages(val parts:List<String>,val saved:List<String>,private val origin:String=""){
+  // A copied hit is not a new grant to cite a passage under another URL.
+  fun selected(hit:PublicHit)=if(origin.isEmpty() || origin!=hit.url)emptyList() else
+    saved.filter{quote->quote.length in 4..180 && quote in hit.body && parts.any{quote in it}}.distinct()
+
   // The same words can appear in different sections of a document. Only
   // expand an unambiguous quote inside its own, already reviewed window.
   private fun context(quote:String,extra:Int):String{
@@ -209,5 +229,69 @@ internal data class ReadPassages(val parts:List<String>,val saved:List<String>){
       add(part,space)
     }
     return result.toString()
+  }
+}
+
+/** When no separate answer model will read the full document, a document ID
+ * alone cannot stand in for an answer. A single selection from already-read
+ * passages can supply the missing extract, without a new lookup or tool. */
+internal object PassageDelivery {
+  private data class Option(val source:Int,val text:String)
+  fun complete(page:PublicPage,goal:String,choose:(JSONObject)->String):PublicPage{
+    if(!page.verified || !page.selectedByModel || page.publicationSet || page.source!="网页" ||
+      page.hits.any{it.release!=null} || goal.isBlank())return page
+    if(page.hits.any{!it.passages?.selected(it).isNullOrEmpty()}){
+      AgentTiming.SEARCH_QUOTED.mark()
+      return page
+    }
+    val options=mutableListOf<Option>()
+    var bytes=21_000
+    val menu=JSONArray()
+    val limit=12000/page.hits.size.coerceAtLeast(1)
+    page.hits.forEachIndexed{index,hit->
+      if(hit.body.isBlank() || SourceCitations.link(page.source,hit)==null)return@forEachIndexed
+      val windows=hit.passages?.parts?:listOf(hit.body)
+      var remaining=limit
+      for(part in windows){
+        if(part !in hit.body)continue
+        var start=0
+        while(start<part.length && remaining>=4 && bytes>0){
+          val tail=part.substring(start,minOf(start+181,part.length))
+          val end=minOf(tail.length,180,remaining)
+          val length=(3 until end).firstOrNull{sentenceEnd(tail,it)}?.plus(1)
+            ?:headEnd(tail,end).coerceAtLeast(1)
+          val text=tail.take(length).dropLastWhile{it.isHighSurrogate()}.trim()
+          start+=if(tail[length-1].isHighSurrogate() && length>1)length-1 else length
+          remaining-=length
+          if(text.length<4 || text.none(Char::isLetterOrDigit))continue
+          val item=JSONObject().put("id",options.size+1).put("source",index+1).put("text",text)
+          bytes-=item.toString().toByteArray().size+1
+          if(bytes<0)break
+          options.add(Option(index,text))
+          menu.put(item)
+        }
+      }
+    }
+    if(options.isEmpty())return page
+    AgentTiming.SEARCH_SELECT_PASSAGES.mark()
+    val packet=JSONObject().put("goal",goal).put("selectionOnly",true).put("selectPassages",true)
+      .put("passages",menu)
+    val answer=PlanWire.modelObject(choose(packet))
+    fun rejected():PublicPage{
+      (if(answer?.length()==0)AgentTiming.PASSAGE_DECLINED else AgentTiming.PASSAGE_INVALID).mark()
+      return page
+    }
+    val refs=answer?.takeIf{it.length()==1}?.optJSONArray("use")
+    if(refs==null || refs.length() !in 1..8)return rejected()
+    val selected=(0 until refs.length()).map{i->
+      val id=refs.opt(i) as? Int?:return rejected()
+      options.getOrNull(id-1)?:return rejected()
+    }.distinct().groupBy{it.source}
+    AgentTiming.PASSAGE_SELECTED.mark()
+    return page.copy(hits=page.hits.mapIndexed{i,hit->
+      val rows=selected[i]?:return@mapIndexed hit
+      val parts=hit.passages?.parts?:listOf(hit.body)
+      hit.copy(passages=ReadPassages(parts,rows.map{it.text},hit.url))
+    })
   }
 }

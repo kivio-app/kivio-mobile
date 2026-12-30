@@ -104,6 +104,7 @@ pub(super) async fn suggest(
     });
     let secret = provider.key.clone();
     let request = mobile::Observation {
+        conversation: Vec::new(),
         provider,
         system: POLICY.to_owned(),
         input: serde_json::to_string(&data).map_err(|_| INVALID)?,

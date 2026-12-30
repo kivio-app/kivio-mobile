@@ -3,6 +3,11 @@ package app.kivio.agent
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -13,6 +18,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SearchRouteTest{
+  @Test fun cancelledWaitersAndFailedRequestsCannotPoisonSearchOrSuppressAnotherIndex()=runBlocking{
+    val route=SearchRoute.global()
+    val first=SearchRoute.Engine.PARALLEL
+    val other=SearchRoute.Engine.EXA
+    val gate=CompletableDeferred<Unit>()
+    var calls=0
+    val owner=async(start=CoroutineStart.UNDISPATCHED){
+      route.previews(term,first){calls++;gate.await();emptyList()}
+    }
+    val waiter=async(start=CoroutineStart.UNDISPATCHED){
+      route.previews(term,first){error("duplicate network request")}
+    }
+    waiter.cancelAndJoin()
+    gate.complete(Unit)
+    assertTrue(owner.await().isEmpty())
+    assertTrue(route.previews(term,first){error("successful empty result was lost")}.isEmpty())
+    assertEquals(1,calls)
+    val failure=runCatching{route.previews(term,other){calls++;throw UnknownHostException()}}
+    assertTrue(failure.exceptionOrNull() is UnknownHostException)
+    route.previews(term,other){calls++;emptyList()}
+    route.previews(term,first,purpose="Check release notes"){calls++;emptyList()}
+    route.previews("$term guide",first){calls++;emptyList()}
+    assertEquals(5,calls)
+  }
+
   private val term="Mira accessibility"
   private val query=PublicSearch.query(GoalStep("search","网页",term),"请上网查 Mira accessibility")
   private val link="https://docs.mira.dev/help"
@@ -61,13 +91,62 @@ class SearchRouteTest{
     }.toString()
   }
 
-  @Test fun publicIndexOrderIsIndependentOfLocaleUnlessDomesticWasSelected(){
+  @Test fun aPartialDeliveryKeepsItsVerdictAndCannotBeConsumedAsACompleteAnswer(){
+    val route=SearchRoute.global()
+    val hit=PublicHit(term,link,body="Large type is supported.")
+    val page=PublicPage(query.source,term,listOf(hit),selectedByModel=true)
+    val text="Large type is supported. <$link> Other settings are unconfirmed."
+    val pages=listOf(page)
+    val receipts=listOf(link)
+    route.offerAnswer(term,page,text,complete=false)
+    val answer=route.takeDelivery(term,pages,receipts)!!
+    assertEquals(text,answer.text)
+    assertFalse(answer.complete)
+    assertNull(route.takeDelivery(term,pages,receipts))
+    route.offerAnswer(term,pages,text,complete=false)
+    assertNull(route.takeAnswer(term,page,receipts))
+    assertNull(route.takeDelivery(term,pages,receipts))
+    route.offerAnswer(term,page,hit.body)
+    assertTrue(route.takeDelivery(term,pages,receipts)!!.complete)
+    assertNull(route.takeAnswer(term,pages,receipts))
+  }
+
+  @Test fun partialDeliveriesRequireTheSameTurnPagesReceiptsAndIndexPermission(){
+    val route=SearchRoute.global()
+    val hit=PublicHit(term,link,body="Large type is supported.")
+    val page=PublicPage(query.source,term,listOf(hit),selectedByModel=true)
+    val pages=listOf(page,PublicPage(query.source,"Other settings",unavailable="Missing"))
+    val receipts=listOf(link)
+    fun offer()=route.offerAnswer(term,pages,hit.body,complete=false)
+    offer()
+    assertNull(route.takeDelivery("another question",pages,receipts))
+    assertNull(route.takeDelivery(term,pages,receipts))
+    offer()
+    assertNull(route.takeDelivery(term,pages.reversed(),receipts))
+    offer()
+    assertNull(route.takeDelivery(term,pages,emptyList()))
+    offer()
+    assertFalse(route.takeDelivery(term,pages,receipts)!!.complete)
+    val preview=page.copy(hits=listOf(hit.copy(snippet=hit.body,body="")))
+    route.offerAnswer(term,preview,hit.body,complete=false)
+    assertNull(route.takeDelivery(term,listOf(preview),receipts))
+    offer()
+    route.stop(SearchRoute.PARALLEL_HOST,PublicLookup.Failure.CHALLENGE)
+    assertNull(route.takeDelivery(term,pages,receipts))
+  }
+
+  @Test fun publicIndexOrderFollowsTheSelectedPreferenceRegardlessOfLocale(){
     val global=listOf(SearchRoute.Engine.PARALLEL,SearchRoute.Engine.EXA,SearchRoute.Engine.BING)
     val domestic=listOf(SearchRoute.Engine.BING,SearchRoute.Engine.EXA,SearchRoute.Engine.PARALLEL)
+    val exa=listOf(SearchRoute.Engine.EXA,SearchRoute.Engine.PARALLEL,SearchRoute.Engine.BING)
+    assertTrue("exa" in SearchRoute.choices)
     assertEquals(global,SearchRoute.global().freeIndexes)
     for(locale in listOf(Locale.US,Locale.CHINA)){
       for(mode in listOf("auto","global"))assertEquals(global,SearchRoute.resolve(mode,locale).freeIndexes)
       assertEquals(domestic,SearchRoute.resolve("cn",locale).freeIndexes)
+      val chosen=SearchRoute.resolve("exa",locale)
+      assertEquals(exa,chosen.freeIndexes)
+      assertEquals(SearchRoute.resolve("auto",locale).domestic,chosen.domestic)
     }
   }
 
@@ -78,7 +157,7 @@ class SearchRouteTest{
       assertFalse(SearchRoute.resolve("auto",locale).domestic)
     assertFalse(SearchRoute.resolve("global",Locale.CHINA).domestic)
     assertTrue(SearchRoute.resolve("cn",Locale.US).domestic)
-    for(mode in listOf("cn","global","auto","profile:other","mistake"))assertNull(route(mode).firstService(query))
+    for(mode in listOf("cn","global","auto","exa","profile:other","mistake"))assertNull(route(mode).firstService(query))
     assertNull(route().firstService(PublicLookup.Query("网页",term)))
     assertNull(route().firstService(query.copy(text="Mira 合成地名")))
     assertNull(route().firstService(query.copy(posts=PublicLookup.PostAccess.REQUIRED_X)))
@@ -197,6 +276,26 @@ class SearchRouteTest{
       .put("text",JSONObject().put("results",JSONArray().put(JSONObject()
         .put("title",term).put("url",link).put("text","Search preview only"))).toString())))).toString()
 
+  @Test fun exaPreferenceUsesTheKeylessEndpointAndRetainsTheNormalStopRules(){
+    val q=PublicSearch.planned(GoalStep("search","网页",term),"请上网查 $term")
+    assertTrue(q.canSwitchIndex)
+    val selected=route("exa")
+    val (pages,calls)=synthetic(selected,q=q){request->when(request.url.host){
+      "mcp.exa.ai"->200 to exaResult()
+      "docs.mira.dev"->200 to doc
+      else->error("unexpected destination")
+    }}
+    assertTrue(pages.single().verified)
+    assertEquals(listOf("mcp.exa.ai","docs.mira.dev"),calls.map{it.url.host})
+    assertEquals("web_search_exa",body(calls.first()).getJSONObject("params").getString("name"))
+    assertTrue(calls.all{it.header("Authorization")==null && it.header("Cookie")==null})
+    assertEquals(SearchRoute.Engine.PARALLEL,selected.unusedIndex(q))
+    val blocked=route("exa")
+    val (_,stopped)=synthetic(blocked,q=q){403 to "Access denied"}
+    assertEquals(listOf("mcp.exa.ai"),stopped.map{it.url.host})
+    assertNull(blocked.unusedIndex(q))
+  }
+
   @Test fun legacyQueriesWithoutBackupPermissionNeverLeaveBing(){
     for((goal,words) in listOf("美元兑人民币今日汇率是多少" to "美元兑人民币 今日汇率",
         "北京天气如何" to "北京 今日 天气","tell me about aurora formation" to "aurora formation")){
@@ -300,5 +399,71 @@ class SearchRouteTest{
       assertThrows(java.util.concurrent.CancellationException::class.java){lookup.collect(listOf(query))}
       assertEquals(listOf(BingSearch.HOST),calls.map{it.url.host})
     }finally{client.dispatcher.executorService.shutdownNow();client.connectionPool.evictAll()}
+  }
+
+  @Test fun aNewQueryUsesIndependentPublicResultsWithoutFanoutOrChangingAnotherGoal(){
+    val route=route("auto")
+    val initial=PublicSearch.planned(GoalStep("search","网页",term),"请上网查 $term")
+    assertTrue(initial.canSwitchIndex)
+    assertEquals(route.freeIndexes,route.orderFor(initial))
+    route.note(initial.text,SearchRoute.Engine.PARALLEL)
+    val words="Mira accessibility guide"
+    val next=initial.copy(text=words,indexTerms=words,allowService=false,discoveryOnly=true,
+      indexTrail=route.refinementTrail(initial))
+    val (pages,calls)=synthetic(route,q=next){200 to exaResult()}
+    assertEquals(listOf("mcp.exa.ai"),calls.map{it.url.host})
+    assertEquals(link,pages.single().hits.single().url)
+    assertEquals(route.freeIndexes,route.orderFor(initial))
+    assertEquals(SearchRoute.Engine.BING,route.orderFor(next.copy(indexTrail=route.refinementTrail(next))).first())
+    val pinned=PublicSearch.planned(GoalStep("search","网页","site:docs.mira.dev Mira access"),
+      "Read the original guide.").copy(indexTrail=listOf(SearchRoute.Engine.PARALLEL,SearchRoute.Engine.EXA))
+    assertTrue(pinned.canSwitchIndex)
+    assertEquals(listOf(SearchRoute.Engine.EXA,SearchRoute.Engine.PARALLEL,SearchRoute.Engine.BING),route.orderFor(pinned))
+    val narrow=SearchRoute.indexes(SearchRoute.Engine.EXA)
+    assertEquals(listOf(SearchRoute.Engine.EXA),narrow.orderFor(next))
+    route.stop(SearchRoute.PARALLEL_HOST,PublicLookup.Failure.CHALLENGE)
+    val (_,blocked)=synthetic(route,q=next){error("denied service")}
+    assertTrue(blocked.isEmpty())
+  }
+
+  @Test fun websiteInSearchTextDoesNotGrantOrImpersonateASiteFilter(){
+    val words="Mira website: hours"
+    val host="docs.mira.dev"
+    val plain=PublicLookup.Query("网页",words,objective=words,discoveryOnly=true)
+    val (pages,calls)=synthetic(SearchRoute.indexes(SearchRoute.Engine.BING),q=plain){200 to result}
+    assertEquals(BingSearch.HOST,calls.single().url.host)
+    assertEquals(words,calls.single().url.queryParameter("q"))
+    assertEquals(link,pages.single().hits.single().url)
+
+    val pinned=plain.copy(requiredSite=host)
+    assertTrue(pinned.copy(text="SITE:$host $words").siteAllowed())
+    for(text in listOf(words,"site:other.dev $words","site:$host site:$host $words","(site:$host) $words")){
+      val invalid=pinned.copy(text=text)
+      assertFalse(text,invalid.siteAllowed())
+      assertTrue(synthetic(SearchRoute.global(),q=invalid){error("scope lost")}.second.isEmpty())
+    }
+    for(text in listOf("site: hours","(site:$host) hours","site:$host site: hours")){
+      assertTrue(text,PublicDocument.publicHits(text,listOf(PublicHit(term,link))).isEmpty())
+    }
+    val post=pinned.copy(text="site:x.com Mira updates",requiredSite="x.com",posts=PublicLookup.PostAccess.REQUIRED_X)
+    assertTrue(post.postSite && post.siteAllowed() && !post.canSwitchIndex)
+    assertFalse(post.copy(text=words).siteAllowed())
+  }
+
+  @Test fun onlyPublicWebWordsGetTheLongerBudgetAndTheSitePrefixStaysBounded(){
+    val words="catalog ".repeat(39)+"editions"
+    assertEquals(PublicWeb.MAX_QUERY_CHARS,words.length)
+    assertTrue(PublicLookup.valid("网页",words))
+    assertFalse(PublicLookup.valid("网页",words+"Z"))
+    val host="docs.mira.dev"
+    val scoped=PublicLookup.Query("网页","site:$host $words",objective=words,requiredSite=host)
+    assertTrue(scoped.siteAllowed())
+    assertFalse(scoped.copy(text=scoped.text+"Z").siteAllowed())
+    for(bad in listOf("site:"+"a".repeat(60)+"."+"b".repeat(30)+".dev hours",
+        "site:x.com "+words.take(120),words.take(140)+" token",words.take(160)+" 1234567")){
+      assertFalse(bad,PublicLookup.valid("网页",bad))
+    }
+    assertTrue(PublicLookup.valid("Wikipedia",words.take(96)))
+    assertFalse(PublicLookup.valid("Wikipedia",words.take(97)))
   }
 }

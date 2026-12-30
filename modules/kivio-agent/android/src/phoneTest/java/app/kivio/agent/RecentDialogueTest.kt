@@ -64,7 +64,7 @@ class RecentDialogueTest {
       assertFalse(history.requiresResolution)
       assertNull(history.read("selector"))
       val sdk=sdk().put("prompt",next)
-      RecentDialogue.restoreAnswer(sdk,rows)
+      RecentDialogue.open(sdk,rows)
       assertFalse(sdk.has("snapshot"))
       assertEquals(history.read(chat).toString(),sdk.getJSONArray("imported").toString())
       val turn=JSONObject().put("goal",next).put("recentDialogue",history.read(chat)).put("imageStudio",JSONArray())
@@ -170,7 +170,7 @@ class RecentDialogueTest {
     assertTrue(turn.publicTopic)
     assertFalse(turn.requiresResolution)
     val input=sdk().put("prompt","我是让你直接出图")
-    RecentDialogue.restoreAnswer(input,rows)
+    RecentDialogue.open(input,rows)
     assertFalse(input.has("snapshot"))
     val text=turn.read(chat).toString()
     assertEquals(text,input.getJSONArray("imported").toString())
@@ -192,7 +192,7 @@ class RecentDialogueTest {
     val ticket=third.getJSONObject("art").getString("ticket")
     val history=JSONArray().put(first).put(second)
     val before=sdk().put("prompt",third.getString("prompt"))
-    RecentDialogue.restoreAnswer(before,history)
+    RecentDialogue.open(before,history)
     assertFalse(before.has("snapshot"))
     assertTrue("Ardia" in before.getJSONArray("imported").toString())
     ArtPlan.close(third,"declined",false)
@@ -202,7 +202,7 @@ class RecentDialogueTest {
     assertTrue(recent.requiresResolution)
     assertNull(recent.read("light"))
     val input=sdk()
-    RecentDialogue.restoreAnswer(input,history)
+    RecentDialogue.open(input,history)
     assertEquals("我说的浏览器",input.getString("prompt"))
     assertFalse(input.has("snapshot"))
     val rows=input.getJSONArray("imported")
@@ -227,6 +227,104 @@ class RecentDialogueTest {
     assertFalse(prior(third,pair("换个话题","好的"))!!.requiresResolution)
   }
 
+  @Test fun anOwnerCanPlanAndSearchTheSameVisibleSnippetWithoutPromotingItToEvidence(){
+    val hit=PublicHit("参观指南","https://museum.dev/tour",snippet="西馆有蓝色穹顶，东馆适合下午参观。")
+    val page=PublicPage("网页","两个场馆",listOf(hit),reviewClosed=true,reviewSnippets=true)
+    val publicRow=pair("介绍场馆","建议先看蓝色穹顶。<"+hit.url+">\n访问密码 12345678")
+      .put("device",true).put("completed",false).put("receipt",true)
+      .put("activity",RunTrace().apply{page(page)}.snapshot())
+    val request=sdk().put("prompt","把上面的推荐改成一句话")
+    val recent=checkNotNull(RecentDialogue.project(request,JSONArray().put(publicRow),false))
+    val planner=checkNotNull(recent.read(chat))
+    assertTrue("蓝色穹顶" in planner.getJSONObject(0).getString("unverified"))
+    assertTrue("蓝色穹顶" in request.getJSONArray("imported").toString())
+    assertFalse(recent.answeredWeb || recent.completeProse || recent.quotedWeb)
+    assertNull(recent.read("other"))
+    fun find(word:String,owner:String=chat)=recent.search(owner,"查找原话「$word」",word,"assistant",false)
+    assertTrue("蓝色穹顶" in checkNotNull(find("蓝色穹顶")))
+    assertNull(find("蓝色穹顶","other"))
+    for(value in listOf("访问密码","12345678","下午参观","museum.dev","公开检索未完成"))assertNull(find(value))
+    assertNull(prior(publicRow.put("privateResult",true)))
+  }
+
+  @Test fun compactionHonoursTheSameTokenAndWireBudgetsForDifferentScripts(){
+    val tokens=32768
+    for(sample in listOf("日","é","я","a")){
+      val history=DialogueArchive((1..25).map{DialogueArchive.Entry("row $it",sample.repeat(1000))})
+      val rows=history.forModel(tokens,"")
+      val estimated=(0 until rows.length()).sumOf{i->
+        val row=rows.getJSONObject(i).toString()
+        (row.count{it.code<128}+3)/4+row.count{it.code>=128}+8
+      }
+      assertTrue("$sample $estimated",estimated<=DialogueArchive.budget(tokens)/3)
+      assertTrue(MemoryShelf.bytes(rows.toString())<=DialogueArchive.MAX_BYTES)
+      assertEquals("row 1",rows.getJSONObject(rows.length()-1).getString("prompt"))
+    }
+  }
+
+  @Test fun onlyVisibleUserSymbolsCanBindToANewSearchWithinTheCurrentSite(){
+    val row=publicGap().put("prompt","比较 archive.toml 和 build.py，现在是否必须保留后一项？")
+      .put("text","answer.only")
+    row.getJSONArray("activity").getJSONObject(1).put("queries",JSONArray().put("trace.only"))
+    val current="只查 docs.beacon.org，后者还能使用吗？"
+    val recent=checkNotNull(RecentDialogue.project(sdk().put("prompt",current),JSONArray().put(row),false))
+    fun decide(term:String,owner:String=chat,site:String="docs.beacon.org"):GoalStep{
+      val raw=JSONObject().put("tool","search_web").put("query",term).put("site",site).toString()
+      return GoalPlan.decide(owner,owner,{false},{false},null,null,recent,current){_,_,_->raw}.steps.single()
+    }
+    val step=decide("build.py supported")
+    val query=PublicSearch.planned(step,current)
+    assertTrue(query.siteAllowed() && query.canSwitchIndex)
+    assertEquals("build.py supported",query.publicWords)
+    assertNull(query.intent?.purpose)
+    assertFalse(query.allowService)
+    assertFalse(step.json().has("priorTerms"))
+    // Independent query text is permitted, but must not grant access to a
+    // different conversation, user objective, or source.
+    val prior=checkNotNull(step.priorTerms)
+    assertEquals(setOf("build.py"),prior.matching(current,step.value,step.requiredSite))
+    assertNull(GoalPlan.decode(GoalPlan(listOf(step)).encode()).steps.single().priorTerms)
+    assertFalse(PublicSearch.planned(step,current+"不要联网。").siteAllowed())
+    assertTrue(prior.matching(current,"archive.toml supported",step.requiredSite).isEmpty())
+    assertNull(decide("build.py","other").priorTerms)
+    assertFalse(PublicSearch.planned(decide("build.py",site="other.dev"),current).siteAllowed())
+    for(term in listOf("answer.only","trace.only","other.py"))assertNull(term,decide(term).priorTerms)
+    for(term in listOf("build.py/path","build.py unknown.local")){
+      assertFalse(term,PublicSearch.planned(decide(term),current).siteAllowed())
+    }
+    val clipped=recent.read(chat)!!
+    clipped.getJSONObject(0).put("prompt","…")
+    assertNull(recent.publicQuestion(chat,clipped))
+  }
+
+  @Test fun reloadedPartialPublicTurnKeepsOrderedSubjectsEvenWhenOneQueryNeverRan(){
+    val question="比较 archive.toml 与 build.py，现在哪些构建方式还必须使用后一项？"
+    val row=publicGap().put("prompt",question).put("webResult","private diagnostic")
+    val events=row.getJSONArray("activity")
+    events.getJSONObject(1).put("queries",JSONArray().put("build.py untrusted-extra"))
+    events.put(JSONObject().put("kind","search").put("target","网页").put("state","failed"))
+    val input=sdk().put("prompt","那后者呢？")
+    val history=JSONArray(JSONArray().put(row).toString())
+    val recent=checkNotNull(RecentDialogue.project(input,history,false))
+    assertTrue(recent.incompleteWeb)
+    assertFalse(input.has("snapshot"))
+    assertNull(recent.read("other"))
+    assertNull(RecentDialogue.safeQuestion(question))
+    for(rows in listOf(input.getJSONArray("imported"),checkNotNull(recent.read(chat)))){
+      assertEquals(question,rows.getJSONObject(0).getString("prompt"))
+      assertTrue(RecentDialogue.PUBLIC_INCOMPLETE in rows.toString())
+      for(secret in listOf("private diagnostic","untrusted-extra","私人诊断"))assertFalse(secret in rows.toString())
+    }
+    for(prefix in listOf("不要记住。","我的密码。","https://bad.dev/path ","someone@bad.dev ","file.py/status ")){
+      assertNull(prefix,prior(JSONObject(row.toString()).put("prompt",prefix+question)))
+    }
+    for(flag in listOf("privateResult","priorProvider","contextRestricted")){
+      assertNull(flag,prior(JSONObject(row.toString()).put(flag,true)))
+    }
+    events.put(JSONObject().put("kind","tap"))
+    assertNull(prior(row))
+  }
+
   @Test fun incompletePublicSearchPreservesOnlyTheQuestionAcrossARefusalAndNeverAMixedTrace(){
     for(state in listOf("failed","partial","empty","done")){
       val row=publicGap(state).put("calls",JSONArray().put("read_observations"))
@@ -236,7 +334,7 @@ class RecentDialogueTest {
       assertFalse("无关网页" in context.read(chat).toString())
       assertFalse("private trace" in context.read(chat).toString())
       val input=sdk()
-      RecentDialogue.restoreAnswer(input,JSONArray().put(row))
+      RecentDialogue.open(input,JSONArray().put(row))
       assertTrue("尚未充分核实" in input.getJSONArray("imported").toString())
     }
     for(kind in listOf("tap","open","personal_search","screen_read","status","app_search")){
@@ -320,7 +418,7 @@ class RecentDialogueTest {
     assertNull(RecentDialogue.capture(preTurn,"other"))
     for(owner in listOf("other",OFFLINE,"")){
       val input=sdk(owner)
-      RecentDialogue.restoreAnswer(input,preTurn)
+      RecentDialogue.open(input,preTurn)
       assertEquals("outdated",input.getString("snapshot"))
       assertFalse(input.has("imported"))
     }
@@ -329,7 +427,7 @@ class RecentDialogueTest {
       val blocked=JSONObject(row.toString()).put(key,true)
       assertNull(key,prior(publicGap(),blocked))
       val input=sdk()
-      RecentDialogue.restoreAnswer(input,JSONArray().put(publicGap()).put(blocked))
+      RecentDialogue.open(input,JSONArray().put(publicGap()).put(blocked))
       assertFalse(key,input.has("imported"))
     }
     for(words in listOf("验证码 123456","画一下 https://example.com/file","我的家庭地址","my private album","just this once",
@@ -345,7 +443,7 @@ class RecentDialogueTest {
     val barrier=pair().put("privateResult",true)
     val separated=JSONArray().put(publicGap()).put(barrier).put(row)
     val input=sdk()
-    RecentDialogue.restoreAnswer(input,separated)
+    RecentDialogue.open(input,separated)
     assertEquals(1,input.getJSONArray("imported").length())
     assertFalse("Ardia" in input.toString())
     val stale=pair("Which one?","Please clarify").put("receipt",true).put("completed",false)
@@ -449,26 +547,36 @@ class RecentDialogueTest {
     assertEquals(JSONObject(art).getString("secondPrompt"),plan.steps.single().secondPrompt)
   }
 
+  @Test fun aMissingOwnerCannotRestoreARoleTranscript(){
+    val input=JSONObject().put("snapshot","sdk")
+    val history=JSONArray().put(archive(answer).put("receipt",true))
+    assertNull(RecentDialogue.open(input,history).recent)
+    assertFalse(input.has("imported"))
+  }
+
   @Test fun restoredSnapshotIsKeptUnlessTheLatestAnswerBypassedIt(){
     val prompt="给这两款各写一句介绍"
-    val input=JSONObject().put("snapshot","sdk").put("prompt",prompt)
+    val input=sdk().put("snapshot","sdk").put("prompt",prompt)
     val history=JSONArray().put(pair("之前的问题","之前的答复")).put(archive(answer))
-    RecentDialogue.restoreAnswer(input,history)
+    RecentDialogue.open(input,history)
     assertEquals("sdk",input.getString("snapshot"))
     assertFalse(input.has("imported"))
     val last=history.getJSONObject(1)
     last.put("receipt",true).put("calls",JSONArray().put("read_observations"))
-    RecentDialogue.restoreAnswer(input,history)
+    RecentDialogue.open(input,history)
     assertFalse(input.has("snapshot"))
     assertEquals(prompt,input.getString("prompt"))
-    val text=input.getJSONArray("imported").getJSONObject(0).getString("text")
+    val restored=input.getJSONArray("imported")
+    assertEquals(2,restored.length())
+    assertEquals("之前的答复",restored.getJSONObject(0).getString("text"))
+    val text=restored.getJSONObject(1).getString("text")
     for(word in listOf("Ardia","Aside","结尾建议"))assertTrue(word in text)
-    assertTrue(text.length<=14400)
+    assertEquals(MobilePresentation.plain(answer,null,0),text)
     assertEquals(text,text.toByteArray().decodeToString())
     assertFalse(input.toString().contains("private trace"))
     val pending=pair("Which?","choose").put("receipt",true).put("completed",false)
-    val reply=JSONObject().put("snapshot","sdk")
-    RecentDialogue.restoreAnswer(reply,history.put(pending),skipQuestion=true)
+    val reply=sdk().put("snapshot","sdk")
+    RecentDialogue.open(reply,history.put(pending),pending=true)
     assertTrue("Ardia" in reply.getJSONArray("imported").toString())
     assertFalse("choose" in reply.toString())
   }
@@ -483,8 +591,8 @@ class RecentDialogueTest {
         "error","file","document","task","art","action","draft","snapshot","guidance","batch","imported")){
       val blocked=JSONObject(row.toString()).put(key,true)
       assertNull(key,prior(pair(),blocked))
-      val input=JSONObject().put("snapshot","sdk")
-      RecentDialogue.restoreAnswer(input,JSONArray().put(blocked))
+      val input=sdk().put("snapshot","sdk")
+      RecentDialogue.open(input,JSONArray().put(blocked))
       assertEquals("sdk",input.getString("snapshot"))
     }
     for(kind in listOf("screen_read","status","personal_search","document","app_search","open","tap")){
@@ -504,8 +612,8 @@ class RecentDialogueTest {
     assertEquals(1,result.length())
     assertTrue("Aster 与 Beryl" in result.toString())
     assertFalse("具体哪两个" in result.toString())
-    val input=JSONObject().put("snapshot","outdated")
-    RecentDialogue.restoreAnswer(input,JSONArray().put(public).put(old))
+    val input=sdk()
+    RecentDialogue.open(input,JSONArray().put(public).put(old))
     assertTrue("Beryl" in input.getJSONArray("imported").toString())
     assertFalse(input.has("snapshot"))
     for(field in listOf("action","webResult","privateResult","task","file","device","contextRestricted"))

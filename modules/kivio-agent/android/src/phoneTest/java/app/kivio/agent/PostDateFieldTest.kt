@@ -16,6 +16,37 @@ class PostDateFieldTest {
   private fun card(vararg fields:String)=ObservedPage(app.packageId,4,emptyList(),fields.toList(),
     rows=listOf(fields.toList()))
 
+  @Test fun compactDaysRequireAnIndependentPublicationField(){
+    val body="Mira 今天发布了秋季集市的活动指南。"
+    for(age in listOf("1天","2 天","30天")){
+      assertEquals(PostEvidence.Source(age,author),PostEvidence.sources(card(author,age,body),goal)[body])
+      assertNull(PostEvidence.relativeAgeBounds(age))
+    }
+    for(p in listOf(card(author,"31天",body),card(author,body,"1天"),card(author,"1天后",body),
+        card(author,"Mira 邀请用户连续体验1天。"),card("Calendar","1天",body)))
+      assertTrue(p.text.toString(),PostEvidence.sources(p,goal).isEmpty())
+  }
+
+  @Test fun visibleNameCanOwnOneCardButAnEllipsisIsNeverAUsername(){
+    val name="Lunar Studio"
+    val request="在 X 上查看 Lunar Studio 最近的公开帖子"
+    val text="新工作室明天下午开放，参观需要提前预约。"
+    val first=card(name,"@luna…","1天",text)
+    for(p in listOf(first,card(name,"@luna… 1天",text),card(name,"@luna... · 2h",text))){
+      val source=PostEvidence.sources(p,request).getValue(text)
+      assertEquals(name,source.author)
+      assertEquals(if(p===first || "1天" in p.text[1])"1天" else "2h",source.posted)
+    }
+    assertTrue(PostEvidence.confirmed(request,first,card(name,"@other…","1天",text)).isEmpty())
+    for(p in listOf(card("@luna…","2h",text),card("Other","@luna…","1天",text),
+        card(name,"@luna…","活动为期1天",text),card(name,"@luna…","1天",text,"@other"),
+        card(name,"@luna…","1天",text,"推广"),first.copy(rows=emptyList()),first.copy(hasDraft=true),
+        first.copy(rows=first.rows+listOf(listOf(name,"@different","2h",text))))) {
+      assertTrue(p.text.toString(),PostEvidence.sources(p,request).isEmpty())
+    }
+    assertTrue(PostEvidence.sources(first,"$request @luna").isEmpty())
+  }
+
   @Test fun anAgeLabelDoesNotCertifyAnExactPostingMinute(){
     for(label in listOf("1h","1 小时","1小时前","1 hour ago"))
       assertEquals(3600L..7199L,PostEvidence.relativeAgeBounds(label))

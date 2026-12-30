@@ -77,9 +77,11 @@ internal object PlanWire {
       if(status==401 || status==403 || kind=="auth")return "auth"
       if(status==429 || kind=="limit")return "limit"
       if(status==413 || kind=="context")return "context"
+      if(kind=="idle_timeout")return kind
       if(status==408 || kind=="timeout")return "timeout"
       if(kind=="network" || kind=="connection")return "network"
       if(kind=="service")return "service"
+      if(kind=="truncated" || kind=="protocol")return kind
       if((response.optString("errorKind") in setOf("tools_unsupported","unsupported_tools") ||
           response.opt("toolsUnsupported")==true && response.optString("errorKind") in setOf("","invalid")) &&
         status in setOf(0,400,404,415,422,501))return "tools_unsupported"
@@ -96,6 +98,20 @@ internal object PlanWire {
     fun answer(response:JSONObject):String {
       if(response.has("error") || !response.isNull("errorKind"))throw PlanFailure(failure(response))
       return (response.opt("content") as? String)?.takeIf{it.isNotBlank()}?:throw PlanFailure("empty")
+    }
+
+    // Count the wire shape only. Never log raw model output or attempt to
+    // extract an executable object from surrounding prose.
+    fun modelObject(raw:String):JSONObject? {
+      val obj=try{envelope(raw) as? JSONObject}
+        catch(_:org.json.JSONException){null}
+        catch(_:IllegalArgumentException){null}
+      if(obj==null)when(raw.firstOrNull{!it.isWhitespace()}){
+        '<','\u0060'->AgentTiming.WIRE_MARKUP
+        '{','['->AgentTiming.WIRE_JSON
+        else->AgentTiming.WIRE_TEXT
+      }.mark()
+      return obj
     }
 
     // Parse one envelope only. JSONObject(String) alone accepts a second

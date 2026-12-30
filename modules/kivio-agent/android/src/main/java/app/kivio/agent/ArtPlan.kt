@@ -15,7 +15,7 @@ internal object ArtPlan {
 """ + DELIVERY + """
 imageStudio 是参考图目录，空数组表示可文生图。用户要图片文件时由手机把提议交给所选图片模型。
 用户纠正刚才未提交的出图请求时，结合先前原话和本轮更正补全对象与要求。仍需出图才提新方案，并重新确认。旧确认无效，取消或查询状态不得重新提交。不要声称生成的示意图是查到的原图。
-imageStudio 可用时，用户明确要求生成或修改图片才单独提议 {"tool":"generate_image","objective":"完整绘图或修改要求","value":"1024x1024","count":1}。先结合当前对话确认指代，写全主体和要求，不用“这两个”等代词代替已知名称。始终只提议一个步骤，统一确认。单张或多个主体同框用 count=1。同一描述的两个版本用 count=2，仅写 objective。两个主体各自成图或两张要求不同的图用 {"tool":"generate_image","count":2,"objective":"第一张完整描述","secondPrompt":"第二张完整描述"}。两段按用户顺序分别写全各自的主体、风格和共同要求，每段可独立提交，最多4000字，不引用另一张。尺寸可用横版1536x1024、竖版1024x1536、方形1024x1024，缺省一张。修改已有图片时 target 取 imageStudio 的临时编号，group=1 是最近一组，index 是组内序号。selected=true 表示用户在本条消息选了唯一参考图，改图只用它，保留其他细节。没有合适原图时提示在输入框旁添加参考图。新画无需原图。只写提示词、描述已有图片、找原图或讨论方法不能启动生图。只提议，不代为确认费用、不声明已完成。"""
+imageStudio 可用时，用户明确要求生成或修改图片才单独提议 {"tool":"generate_image","objective":"完整绘图或修改要求","value":"1024x1024","count":1}。先结合当前对话确认指代，写全主体和要求，不用“这两个”等代词代替已知名称。始终只提议一个步骤，统一确认。单张或多个主体同框用 count=1。同一描述的两个版本用 count=2，仅写 objective。两个主体各自成图或两张要求不同的图用 {"tool":"generate_image","count":2,"objective":"第一张完整描述","secondPrompt":"第二张完整描述"}。两段按用户顺序分别写全各自的主体、风格和共同要求，每段可独立提交，最多4000字，不引用另一张。尺寸可用横版1536x1024、竖版1024x1536、方形1024x1024，缺省一张。修改已有图片时 target 取 imageStudio 的临时编号，group=1 是最近一组，index 是组内序号。parent 是这张图在目录中所用参考图的临时编号。partial=true 表示该组只保存了第一张，第二张尚未完成。selected=true 表示用户在本条消息选了唯一参考图，改图只用它，保留其他细节。没有合适原图时提示在输入框旁添加参考图。新画无需原图。只写提示词、描述已有图片、找原图或讨论方法不能启动生图。只提议，不代为确认费用、不声明已完成。"""
   val sizes=setOf("1024x1024","1536x1024","1024x1536")
   private val fields=setOf("tool","objective","secondPrompt","value","count","target","skill","format","continues")
   // The planner may repeat the matching delivery kind on a single
@@ -117,18 +117,21 @@ imageStudio 可用时，用户明确要求生成或修改图片才单独提议 {
     }
   }
 
-  /** Only bounded ordinal hints leave the conversation. No image bytes, file
+  /** Only bounded, turn-local image references leave the conversation. No image bytes, file
    * handles, user captions or provider ids are sent to the planning model. */
   class References(turns:JSONArray,val selected:JSONObject?=null){
     private val byToken=linkedMapOf<String,JSONObject>()
     val menu=JSONArray()
     init{
-      fun add(picture:JSONObject,group:Int,index:Int){
+      fun add(picture:JSONObject,group:Int,index:Int,partial:Boolean=false){
         val key="p"+(byToken.size+1)
         byToken[key]=picture
         menu.put(JSONObject().put("id",key).put("group",group).put("index",index)
           .put("width",picture.optInt("width")).put("height",picture.optInt("height"))
-          .apply{if(selected!=null)put("selected",true)})
+          .apply{
+            if(selected!=null)put("selected",true)
+            if(partial)put("partial",true)
+          })
       }
       var group=0
       if(selected!=null)add(selected,1,1)
@@ -138,11 +141,23 @@ imageStudio 可用时，用户明确要求生成或修改图片才单独提议 {
         val pictures=generated(row)
         if(pictures.isEmpty())continue
         group++
+        val partial=row.getJSONObject("art").opt("status")=="partial"
         for((at,picture) in pictures.withIndex()){
           if(byToken.size>=8)break
-          add(picture,group,at+1)
+          add(picture,group,at+1,partial)
         }
         if(group>=4 || byToken.size>=8)break
+      }
+      // Resolve lineage only inside the visible menu. Hidden, duplicate or
+      // non-ancestral IDs must not create a reference to a different picture.
+      val visible=byToken.values.toList()
+      for((index,picture) in visible.withIndex()){
+        val source=picture.opt("parent") as? String?:continue
+        if(source.isBlank())continue
+        val at=visible.indices.singleOrNull{visible[it].opt("id")==source}?:continue
+        val parent=menu.getJSONObject(at)
+        val item=menu.getJSONObject(index)
+        if(parent.getInt("group")>item.getInt("group"))item.put("parent",parent.getString("id"))
       }
     }
     // A literal ordinal is meaningful only within the latest generated
@@ -151,6 +166,7 @@ imageStudio 可用时，用户明确要求生成或修改图片才单独提议 {
     private val otherOrdinal=Regex("""(?i)第\s*[一二三四\d]+\s*张|\b(?:first|second|1st|2nd)\s+(?:image|picture)\b""")
     fun review(step:GoalStep,profile:JSONObject,bindSelection:Boolean=true,prompt:String=""):JSONObject?{
       if(!valid(step))return null
+      val target=if(step.target.isEmpty())null else byToken[step.target]?:return null
       val literal=if(selected==null && step.imageCount==1 && prompt.length in 1..480)
         editOrdinal.find(prompt.trim()) else null
       val ref=when{
@@ -162,8 +178,7 @@ imageStudio 可用时，用户明确要求生成或修改图片才单独提议 {
           }?:return null
           byToken[item.getString("id")]?:return null
         }
-        step.target.isEmpty()->selected?.takeIf{bindSelection}
-        else->byToken[step.target]?:return null
+        else->target?:selected?.takeIf{bindSelection}
       }
       val size=step.value.ifEmpty{
         val w=ref?.optInt("width")?:0
@@ -240,9 +255,11 @@ imageStudio 可用时，用户明确要求生成或修改图片才单独提议 {
     art.remove("ticket")
     if(retained(art)!=null){
       art.put("status","partial")
-      turn.put("completed",false).put("text",if(english)
+      val saved=if(english)
         "The first image was saved. The second image is incomplete. Submitted requests may still be billed. No retry was sent."
-        else "已保留第一张图片，第二张未完成。已提交的请求可能仍会计费，未自动重试。")
+        else "已保留第一张图片，第二张未完成。已提交的请求可能仍会计费，未自动重试。"
+      val hint=if(reason!="reference")"" else if(english)" Choose the reference image again." else "参考图不可用，请重新选择。"
+      turn.put("completed",false).put("text",saved+hint)
       return
     }
     if(art.has("textOwner") && reason in setOf("declined","superseded","refused"))art.put("closedAs",reason)

@@ -10,8 +10,8 @@ internal object ChatMode {
     val name=term?:PublicName.subject(goal)?:return ""
     if(PublicName.inquiry(goal,name)==null)return ""
     return if(english)
-      "\nFor identification alone, give the best match and a distinguishing clue in one sentence. Label guesses. If key clues do not fit, say what is uncertain. Stop there. Respect requests for detail."
-    else "\n只问对象是谁时，一句话给出最可能的全名和一个辨识线索就结束，不邀请补充。推测要说明，主要线索对不上就直说无法确认。用户明确要求更多时再展开。"
+      "\nWhen introducing a subject, give the likely name and one reliable distinguishing feature. Qualify only genuine ambiguity. Stop there. Respect requests for detail."
+    else "\n普通介绍说清最可能的名字和一个有把握的特点就结束，不邀请补充。确有歧义时只限定不确定的部分。用户要求更多时再展开。"
   }
 
   const val STYLE="用用户的语言先回答结论。简单问题直接说，多项内容分组，每个要点单独一行，用短段落或 Markdown 列表，避免整段加粗。解释操作、讨论、引用和草拟不等于请你执行。没有指定其他平台时，本机使用方法按 Android 通用步骤说明，不猜已安装的应用或当前画面。已能回答就结束，无需附加追问。"
@@ -24,6 +24,18 @@ internal object ChatMode {
       request.optString("clientTurn").isBlank() && request.optString("ticket").isBlank() && !request.has("artReference"))
     return true
   }
+
+  // A complete, explicit denial can only subtract capabilities for this
+  // request. Never infer a task, grant a tool or set the persistent chat
+  // isolation flag from message text. Do not scan history or attachments.
+  private val noTools=Regex("""(?:^|[。！；，.,!;\n])\s*(?:请?(?:本轮|这次)?(?:不|不要|无需|禁止|别)(?:调用|使用|用)(?:任何|外部)?工具|(?:no|without|(?:do not|don['’]t) (?:use|call)(?: any)?) tools)\s*(?=[。！；，.,!;\n]|$)""",RegexOption.IGNORE_CASE)
+  private val quoted=Regex("""“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|«[^»]*»|"[^"]*"|(?<![A-Za-z0-9])'[^']*'""")
+  fun unquoted(prompt:String)=quoted.replace(prompt," ")
+  private val literal=Regex("""《[^》]*》|`[^`]*`""")
+  fun literals(prompt:String)=(quoted.findAll(prompt)+literal.findAll(prompt))
+    .map{it.value.substring(1,it.value.length-1).trim()}.filter{it.isNotEmpty()}
+  fun denyTools(prompt:String)=noTools.containsMatchIn(prompt) &&
+    noTools.containsMatchIn(unquoted(literal.replace(prompt," ")))
 
   fun allowPlan(only:Boolean,revision:Boolean,document:String,deviceOnly:Boolean)=
     !only && !revision && document.isBlank() && !deviceOnly
@@ -65,6 +77,22 @@ internal object ChatMode {
     require(request.opt("public_evidence")==true && request.opt("text_only")==true &&
       request.optJSONObject("context")?.opt("observations")==true && !request.has("dialogue") &&
       (request.optJSONArray("recalled")?.length()?:0)==0)
+    return textReply(request,current,reconnect,send)
+  }
+
+  // Unverified hints can help resolve a reference, but are never observations.
+  // The SDK treats them as transient user data with all tools disabled.
+  fun discuss(request:JSONObject,current:()->Boolean,reconnect:(()->Boolean)?,
+              send:(JSONObject)->JSONObject):JSONObject {
+    val context=request.getJSONObject("context")
+    require(request.opt("chat_only")==true && request.opt("text_only")==true &&
+      !request.optBoolean("public_evidence") && !context.optBoolean("observations") &&
+      context.optString("status").isBlank() && !request.has("dialogue") && !request.has("recalled"))
+    return textReply(request,current,reconnect,send)
+  }
+
+  private fun textReply(request:JSONObject,current:()->Boolean,reconnect:(()->Boolean)?,
+                        send:(JSONObject)->JSONObject):JSONObject {
     val saved=if(reconnect!=null)request.toString() else null
     val started=System.nanoTime()
     val first=send(request)

@@ -38,6 +38,24 @@ test('web services come from authorized native bindings and an absent binding se
   assert.doesNotMatch(JSON.stringify(list), /https:|relay|server-supplied/)
 })
 
+test('Exa first is a keyless preference in both regions and never creates an account binding', () => {
+  for (const regionalSearch of [false, true]) {
+    const chosen = {
+      ...view, regionalSearch, prefs: { webSearch: 'exa' },
+      webServices: [...view.webServices, { profile: '2', engine: 'EXA' }],
+    }
+    const list = webSearchChoices(chosen, zh)
+    assert.deepEqual(list.defaults.map(item => item.value), ['auto', 'cn', 'global', 'exa'])
+    assert.equal(list.current.value, 'exa')
+    assert.equal(list.services.length, 1)
+    assert.equal(list.services[0].value, 'profile:1')
+    assert.equal(webSearchTitle(chosen, zh), 'Exa 优先 · 按需改用 Parallel 或必应国内版')
+    assert.equal(webSearchTitle({ ...chosen, profiles: [], webServices: [] }, en),
+      'Exa first · Fall back to Parallel or Bing China as needed')
+    assert.equal(webSearchChoices({ ...chosen, prefs: { webSearch: 'profile:2' } }, zh).current.value, 'auto')
+  }
+})
+
 function step(event: ToolEvent) {
   const activity = phoneActivity({ prompt: 'Fixture', activity: [event] })
   return traceGroups(activity.rows, zh).groups[0].items[0]
@@ -48,6 +66,7 @@ test('keyless search activity follows the actual engine order, including a Paral
   const first = step({ ...event, engines: [{ name: 'PARALLEL' }] })
   assert.match(first.title, /Parallel/)
   assert.doesNotMatch(first.title, /Exa|必应/)
+  assert.match(step({ ...event, engines: [{ name: 'EXA' }, { name: 'PARALLEL' }] }).title, /Exa.*Parallel/)
   const retry = step({ ...event, engines: [
     { name: 'BING', issue: 'TIMEOUT' }, { name: 'PARALLEL', issue: 'SEARCH_LIMIT' }, { name: 'EXA' },
   ] })

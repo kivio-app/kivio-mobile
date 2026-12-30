@@ -31,6 +31,7 @@ done <<'JARS'
 3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796 org/json/json/20250517/json-20250517.jar
 8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3 junit/junit/4.13.2/junit-4.13.2.jar
 b1050081b14bb7a3a7e55a4d3ef01b5dcfabc453b4573a4fc019767191d5f4e0 com/squareup/okhttp3/okhttp/4.12.0/okhttp-4.12.0.jar
+969896cca029c2bb436cbdf7dc325de0f27e5629e246f3920c9b6c2f6be63af4 com/squareup/okhttp3/okhttp-tls/4.12.0/okhttp-tls-4.12.0.jar
 67543f0736fc422ae927ed0e504b98bc5e269fda0d3500579337cb713da28412 com/squareup/okio/okio-jvm/3.6.0/okio-jvm-3.6.0.jar
 JARS
 jars=$(printf ':%s' "$testdir"/*.jar)
@@ -38,10 +39,11 @@ classpath="${jars#:}:$lib/kotlin-stdlib-2.3.0.jar:$android"
 src="$module/android/src/main/java/app/kivio/transport"
 java -Xmx768m -cp "$lib/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect \
   -classpath "$classpath" -d "$testdir/compiled" \
-  "$src"/{ProofKey,PrivateFiles,Wire,Accounts,Stream,PushCrypto,PushRelay,UnifiedPush}.kt \
+  "$src"/{ProofKey,PrivateFiles,Wire,Accounts,Stream,PushCrypto,PushRelay,UnifiedPush,LanAddress,LanPeer,ResumePool}.kt \
   "$module"/android/src/test/java/app/kivio/transport/*Test.kt "$module/tests/Interop.kt" "$module/tests/LinkInterop.kt"
 export TEST_CLASSPATH="$testdir/compiled:$classpath"
-java -cp "$TEST_CLASSPATH" org.junit.runner.JUnitCore app.kivio.transport.TransportTest app.kivio.transport.PushLeaseTest
+java -cp "$TEST_CLASSPATH" org.junit.runner.JUnitCore \
+  app.kivio.transport.{TransportTest,PushLeaseTest,LanAddressTest,LanPeerTest,ResumePoolTest}
 if [[ "$(uname -s)" == Darwin ]]; then
   swiftc -swift-version 5 -parse-as-library "$module"/ios/*.swift "$module/tests/StreamTest.swift" -o "$testdir/stream-test"
   "$testdir/stream-test"

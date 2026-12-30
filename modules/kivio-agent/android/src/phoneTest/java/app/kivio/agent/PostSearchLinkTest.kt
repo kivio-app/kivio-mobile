@@ -28,6 +28,103 @@ class PostSearchLinkTest {
   }
   private fun search(term:String)=JSONObject().put("type","search").put("value",term).toString()
 
+  @Test fun aBlockedPublicReadCanUseTheRemainingRouteRegardlessOfTheDescription(){
+    val down=Control(9,"Posts","RecyclerView","list",false,"0 60 240 520","down")
+    val page=blank.copy(nodes=listOf(down))
+    for(main in listOf(true,false))for(note in listOf(
+        "当前搜索框没有可用的输入控件","已查看一条，当前缺少可用控件，无法继续核实第二条。",
+        "One item found. I cannot reach the rest of the list.")){
+      val trail=PageProgress()
+      val blocked=JSONObject().put("type","ask").put("reason","user").put("value",note).toString()
+      val first=decide(trail,blocked,page,main)
+      assertEquals(note,PageProgress.Recovery.ALTERNATIVE,trail.resolveAsk(first,false))
+      assertFalse(trail.reconsider(decide(trail,blocked,page,main)))
+      val scroll=decide(trail,"""{"type":"scroll","id":9}""",page,main){state->
+        assertTrue("scroll" in state.getJSONArray("pastPages").toString())
+        assertFalse(note in state.getJSONArray("pastPages").toString())
+      }
+      assertEquals("scroll",scroll.type)
+      assertFalse(trail.appSearch.checking)
+    }
+  }
+
+  @Test fun aChoiceOrPrivateBoundaryDoesNotBecomeANavigationRetry(){
+    val page=blank.copy(nodes=listOf(Control(9,"Posts","RecyclerView","list",false,"0 60 240 520","down")))
+    for((reason,note) in listOf("user" to "这两个来源中你要看哪个？","auth" to "Sign in",
+        "restricted" to "No access","confirm" to "Continue?","user" to "需要登录并选择账号")){
+      val trail=PageProgress()
+      val raw=JSONObject().put("type","ask").put("reason",reason).put("value",note).toString()
+      assertEquals(PageProgress.Recovery.ASK,trail.resolveAsk(decide(trail,raw,page),false))
+    }
+  }
+
+  @Test fun aChangedConstraintIsNotARepeatOfTheEarlierSearch(){
+    val trail=PageProgress()
+    val link=trail.appSearch
+    val term="Aside filter:replies"
+    link.prepare(blank,goal){true}
+    assertNotNull(link.take(blank,goal,term))
+    link.started()
+    val page=result(term)
+    repeat(2){trail.searches.observeLink(link,page,goal)}
+    link.prepare(page,goal){true}
+    assertFalse(trail.canSearch(page,goal,"ＡＳＩＤＥ   filter:replies"))
+    val opposite="Aside -filter:replies"
+    assertTrue(trail.canSearch(page,goal,opposite))
+    assertEquals(opposite,decide(trail,search(opposite),page).value)
+    assertEquals(PublicQuery.attemptKey("North-Ridge"),PublicQuery.attemptKey("North Ridge"))
+  }
+
+  @Test fun rejectedSearchRetainsTheReasonAndOtherVisibleRoutesWithoutLeakingTheInput(){
+    val trail=PageProgress()
+    val down=Control(3,"Posts","RecyclerView","timeline",false,"0 90 240 500","down")
+    val page=blank.copy(nodes=listOf(down))
+    trail.appSearch.prepare(page,goal){true}
+    val secret="Aside secret@example.org"
+    fun refused(on:ObservedPage)=runCatching{decide(trail,search(secret),on)}.exceptionOrNull()
+    assertTrue(trail.repair(refused(page)))
+    val renumbered=page.copy(nodes=listOf(down.copy(id=8)))
+    assertTrue(trail.repair(refused(renumbered)))
+    val step=decide(trail,"""{"type":"scroll","id":8}""",renumbered){state->
+      val history=state.getJSONArray("pastPages")
+      assertFalse("example.org" in history.toString())
+      val record=history.getJSONObject(history.length()-1)
+      assertEquals("appSearch",record.getString("route"))
+      assertEquals("OUT_OF_SCOPE",record.getString("reason"))
+      assertTrue("scroll" in record.getString("step"))
+      assertFalse("appSearch" in record.getString("step"))
+      assertTrue(state.getJSONObject("searchProgress").getBoolean("appSearch"))
+    }
+    assertEquals("scroll",step.type)
+    assertFalse(trail.tried(secret))
+    trail.progressed(step)
+    assertEquals("Aside",decide(trail,search("Aside"),page).value)
+  }
+
+  @Test fun aNewCauseOnTheSameScreenCanRecoverButAnIdenticalFailureStillStops(){
+    val trail=PageProgress()
+    val link=trail.appSearch
+    val term="Aside release"
+    link.prepare(blank,goal){true}
+    assertNotNull(link.take(blank,goal,term))
+    link.started()
+    val page=result(term)
+    repeat(2){trail.searches.observeLink(link,page,goal)}
+    link.prepare(page,goal){true}
+    fun retry(term:String)=trail.repair(runCatching{decide(trail,search(term),page)}.exceptionOrNull())
+    repeat(2){assertTrue(retry(term))}
+    assertFalse(retry(term))
+    assertTrue(retry("secret@example.org"))
+    assertEquals("Aside history",decide(trail,search("Aside history"),page){state->
+      val history=state.getJSONArray("pastPages")
+      assertEquals("CURRENT",history.getJSONObject(1).getString("reason"))
+      assertTrue("different approach" in history.getJSONObject(1).getString("step"))
+      assertEquals("OUT_OF_SCOPE",history.getJSONObject(2).getString("reason"))
+      assertEquals(AgentContext.MAX_REPLANS-3,state.getInt("replansLeft"))
+    }.value)
+    assertEquals(PublicQuery.Refusal.UNAVAILABLE,trail.searchRefusal(page.copy(window=99),goal,"Aside"))
+  }
+
   @Test fun onlyTheModelMayChooseWhetherToReuseAnAuthorizedPlanOrChangeTerms(){
     val trail=PageProgress()
     val link=trail.appSearch
@@ -91,6 +188,8 @@ class PostSearchLinkTest {
     val repeated=JSONObject().put("type","type").put("id",field.id).put("value",query).toString()
     val denied=runCatching{decide(resumed,repeated,blank.copy(nodes=listOf(field)))}.exceptionOrNull()
     assertEquals(PageProgress.Issue.QUERY,(denied as PageProgress.Rejected).issue)
+    assertEquals(PageProgress.SearchRoute.QUERY,denied.query?.route)
+    assertEquals(PublicQuery.Refusal.REPEATED,denied.query?.reason)
     assertEquals("Aside",decide(resumed,search("Aside")){state->
       assertEquals(query,state.getJSONObject("searchProgress").getJSONArray("unconfirmedLinks").getString(0))
       assertFalse(state.has("pastPages"))
@@ -225,6 +324,89 @@ class PostSearchLinkTest {
     }
   }
 
+  @Test fun lateStaticResultHeadersRetireTheSameSearchReceiptAsAnImmediateResult(){
+    val first=Control(3,"Top","Tab","",true,"0 82 140 156","tap")
+    val second=first.copy(id=4,label="Latest",selected=false,bounds="140 82 280 156")
+    val title=ScreenLine(query,20,12,330,70)
+    val content=blank.copy(nodes=listOf(first,second),positions=listOf(title),viewport=listOf(0,0,360,780))
+    val input=content.copy(positions=listOf(title.copy(text="Another search")))
+    val field=Control(6,"Search X","EditText","search_src_text",false,"0 0 280 74","search",query)
+    for(late in listOf(true,false)){
+      val trail=PageProgress()
+      val link=trail.appSearch
+      link.prepare(blank,goal){true}
+      assertNotNull(link.take(blank,goal,query))
+      link.started()
+      if(late){
+        link.missed()
+        val seen=mutableListOf<String>()
+        for(page in listOf(input,content.copy(hasDraft=true),content.copy(window=92),
+          content.copy(nodes=listOf(field)),content.copy(searchFeedback=SearchFeedback.LOADING),
+          content.copy(positions=listOf(title.copy(top=190,bottom=230))))){
+          trail.searches.observe(content,goal,false,page,link){seen.add(it)}
+        }
+        assertTrue(seen.isEmpty())
+        assertEquals(listOf(query),link.unconfirmed(goal))
+        // A changing feed and an inert text title do not invalidate the same verified search.
+        repeat(2){trail.searches.observe(content,goal,false,content.copy(text=listOf("6 likes")),link){seen.add(it)}}
+        assertEquals(listOf(query),seen)
+      }else{
+        repeat(2){trail.searches.observeLink(link,content,goal)}
+      }
+      assertEquals(listOf(query),trail.searches.observedTerms)
+      assertEquals(0,trail.searches.submittedCount)
+      assertTrue(link.unconfirmed(goal).isEmpty())
+      assertNull(link.status(goal,false))
+      assertTrue(link.attempted(query))
+      assertNull(PostResultPage.reopen(content,goal))
+      assertTrue(trail.searches.report(false).contains("尚未核实到符合要求的帖文"))
+    }
+  }
+
+  @Test fun aRejectedNextChoiceCannotEraseAResultOrCauseAReplay(){
+    val trace=RunTrace()
+    val trail=PageProgress()
+    val link=trail.appSearch
+    link.prepare(blank,goal){true}
+    assertNotNull(link.take(blank,goal,query))
+    link.started()
+    link.missed()
+    val results=result(query)
+    val rejected=runCatching{decide(trail,"""{"type":"tap","id":400}""",results)}.exceptionOrNull()
+    assertTrue(rejected is PageProgress.Rejected)
+    for(changed in listOf(results.copy(hasDraft=true),results.copy(window=91),
+      results.copy(headings=setOf("Direct messages")),results.copy(app="other.app"))){
+      trail.observeResults(results,changed,goal,false,trace)
+    }
+    assertEquals(0,trace.live().length())
+    trail.observeResults(results,results,goal,false,trace)
+    assertTrue(trail.repair(rejected))
+    trail.observeResults(results,results,goal,false,trace)
+    assertEquals(1,trace.live().length())
+    assertEquals("empty",trace.live().getJSONObject(0).getString("state"))
+    assertEquals(listOf(query),trail.searches.observedTerms)
+    assertTrue(link.unconfirmed(goal).isEmpty())
+    assertTrue(link.attempted(query))
+    assertFalse(link.checking)
+  }
+
+  @Test fun lateReceiptIsScopedAndSurvivesPauseWithoutReplayingTheRequest(){
+    val link=PostSearchLink()
+    link.prepare(blank,goal){true}
+    assertNotNull(link.take(blank,goal,query))
+    link.started()
+    val resumed=link.receipts()
+    val search=PostAttempts()
+    val page=result(query)
+    search.observe(page,goal+"，换一个任务",false,page,resumed)
+    assertTrue(search.observedTerms.isEmpty())
+    search.observe(page,goal,false,page,resumed)
+    assertEquals(listOf(query),search.observedTerms)
+    assertTrue(resumed.unconfirmed(goal).isEmpty())
+    assertTrue(resumed.receipts().unconfirmed(goal).isEmpty())
+    assertTrue(link.checking)
+  }
+
   @Test fun aNonClickableTitleMustBeAboveTwoAlignedResultTabs(){
     val top=Control(3,"热门","Tab","top",true,"0 72 120 124","tap")
     val latest=Control(4,"最新","Tab","latest",false,"120 72 240 124","tap")
@@ -238,20 +420,27 @@ class PostSearchLinkTest {
     assertFalse(PostResultPage.matches(page.copy(searchFeedback=SearchFeedback.LOADING),query))
   }
 
-  @Test fun unavailableEditorIsARecoverableGapOnBothDisplaysAndNeverSuppliesAQuery(){
+  @Test fun aMissingEditorCanUseOtherOfferedControlsButNeverSuppliesAQuery(){
     for(main in listOf(true,false)){
+      val page=blank.copy(nodes=listOf(Control(9,"Posts","RecyclerView","list",false,"0 60 240 520","down")))
+      // Without any alternative, wording alone cannot turn a user handoff
+      // into a tool request. An explicit evidence gap still permits a reread.
+      val empty=PageProgress()
+      assertEquals(PageProgress.Recovery.ASK,empty.resolveAsk(decide(empty,ask,blank,main),false))
+      val missing=PageProgress()
+      assertTrue(missing.reconsider(decide(missing,ask.replace("user","not_found"),blank,main)))
       val trail=PageProgress()
-      val first=decide(trail,ask,foreground=main)
+      val first=decide(trail,ask,page,main)
       assertEquals(PostNavigation.GAP,first.reason)
       assertTrue(trail.reconsider(first))
       assertTrue(trail.searches.observedTerms.isEmpty())
       assertFalse(trail.appSearch.checking)
-      assertFalse(trail.reconsider(decide(trail,ask,foreground=main)))
+      assertFalse(trail.reconsider(decide(trail,ask,page,main)))
       for(reason in listOf("auth","restricted","confirm"))assertNotEquals(PostNavigation.GAP,
-        decide(PageProgress(),ask.replace("user",reason),foreground=main).reason)
+        decide(PageProgress(),ask.replace("user",reason),page,main).reason)
       val choice=ask.replace("请接管并搜索 Aside。","需要登录并选择账号。")
-      assertNotEquals(PostNavigation.GAP,decide(PageProgress(),choice,foreground=main).reason)
-      assertNotEquals(PostNavigation.GAP,decide(PageProgress(),ask,blank.copy(text=listOf("Log in")),main).reason)
+      assertNotEquals(PostNavigation.GAP,decide(PageProgress(),choice,page,main).reason)
+      assertNotEquals(PostNavigation.GAP,decide(PageProgress(),ask,page.copy(text=listOf("Log in")),main).reason)
     }
   }
 

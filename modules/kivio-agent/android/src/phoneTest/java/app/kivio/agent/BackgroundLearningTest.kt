@@ -18,6 +18,57 @@ class BackgroundLearningTest {
     done.awaitWork()
   }
 
+  @Test fun aBusyTurnDefersPublicationButRevocationAndExplicitEditsStillWin(){
+    for(scenario in listOf("idle","revoked","edited")){
+      val published=AtomicInteger()
+      var busy=true
+      var current=true
+      assertTrue(queue.submitWhenIdle(queue.stamp,{current},{busy},{1},{it},{_,_->published.incrementAndGet()}))
+      drain()
+      assertEquals(0,published.get())
+      synchronized(host){
+        if(scenario=="revoked")queue.invalidate()
+        if(scenario=="edited")current=false
+        busy=false
+        queue.resume()
+        queue.resume()
+      }
+      drain()
+      assertEquals(scenario,if(scenario=="idle")1 else 0,published.get())
+    }
+  }
+
+  @Test fun resumingWithAFullWorkerQueueKeepsDeferredResultsInOrder(){
+    val published=mutableListOf<Int>()
+    val started=CountDownLatch(1)
+    val release=CountDownLatch(1)
+    val processed=CountDownLatch(2)
+    var busy=true
+    repeat(2){n->
+      assertTrue(queue.submitWhenIdle(queue.stamp,{true},{busy},{n},{it},{_,value->published.add(value)}))
+    }
+    try{
+      // This job starts only once both publications have been deferred.
+      assertTrue(queue.submit(queue.stamp,{true},{Unit},{
+        started.countDown()
+        release.awaitWork()
+      },{_,_->}))
+      started.awaitWork()
+      repeat(2){
+        assertTrue(queue.submit(queue.stamp,{true},{Unit},{Unit},{_,_->processed.countDown()}))
+      }
+      synchronized(host){
+        busy=false
+        queue.resume()
+        queue.resume()
+        assertTrue(published.isEmpty())
+      }
+    }finally{release.countDown()}
+    processed.awaitWork()
+    drain()
+    assertEquals(listOf(0,1),published)
+  }
+
   @Test fun delayedWorkHoldsNeitherTheHostMonitorNorTheReplyThread(){
     val started=CountDownLatch(1)
     val release=CountDownLatch(1)
@@ -67,6 +118,39 @@ class BackgroundLearningTest {
     assertEquals(1,book.getJSONArray("custom").length())
     assertNotNull(MobileSkills.reusable(book,methods))
     assertFalse(raw.contains("recordId"))
+  }
+
+  @Test fun withdrawingAnInFlightFailurePreservesThePreviouslyVerifiedMethod(){
+    val scope="""["profile","","project"]"""
+    val plan=GoalPlan(listOf(GoalStep("phone","Exhibit","inspect","查看开放时间")))
+    val method=MobileSkills.recipe(plan)
+    fun session(book:JSONObject)=checkNotNull(AppReading.prepare(book,plan,"lookup.hours","demo.exhibit",1L){"a".repeat(64)})
+    var book=checkNotNull(MobileSkills.learningBook(null,scope))
+    repeat(2){index->
+      val route=session(book)
+      route.step("scroll_down")
+      book=checkNotNull(MobileSkills.learn(book,method))
+      assertTrue(route.record(book,"completed-$index",true))
+    }
+    val route=session(book)
+    checkNotNull(route.offer(book,emptyMap())).selected("scroll_down",4)
+    route.step("scroll_down")
+    assertTrue(route.followed)
+    val prepared=CountDownLatch(1)
+    val release=CountDownLatch(1)
+    try{
+      assertTrue(queue.submit(queue.stamp,{true},{book.toString()},{raw->
+        val copy=JSONObject(raw)
+        if(route.record(copy,"incomplete",false))prepared.countDown()
+        release.awaitWork()
+        copy
+      },{_,next->book=next}))
+      prepared.awaitWork()
+      queue.invalidate()
+    }finally{release.countDown()}
+    drain()
+    assertTrue(AppReading.ready(book))
+    assertNotNull(session(book).hint(book))
   }
 
   @Test fun changedOwnerOrConsentAndInvalidTicketsCannotWrite(){

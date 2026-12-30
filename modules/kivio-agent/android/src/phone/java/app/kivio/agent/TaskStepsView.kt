@@ -1,14 +1,38 @@
 package app.kivio.agent
 
 import android.animation.ValueAnimator
+import android.os.Build
+import android.os.Bundle
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import app.kivio.agent.TaskArtwork.Mark
+
+/** One centred 24-unit mark. Only the icon rotates, never the clickable row. */
+internal object TaskDisclosure {
+  const val SIZE = 15
+  const val INSET = 10
+  const val TARGET = 48
+  fun draw(line: (Int, Int, Int, Int) -> Unit) {
+    line(6, 9, 12, 15)
+    line(12, 15, 18, 9)
+  }
+  fun angle(open: Boolean) = if (open) 180f else 0f
+  fun action(open: Boolean) = if (open) AccessibilityNodeInfo.ACTION_COLLAPSE else AccessibilityNodeInfo.ACTION_EXPAND
+  fun state(open: Boolean, t: (String, String) -> String) =
+    if (open) t("已展开", "Expanded") else t("已收起", "Collapsed")
+  fun label(open: Boolean, activity: Boolean, t: (String, String) -> String) =
+    if (activity) {
+      if (open) t("收起操作记录", "Hide activity") else t("展开操作记录", "Show activity")
+    } else {
+      if (open) t("收起步骤", "Hide steps") else t("展开步骤", "Show steps")
+    }
+}
 
 /** Keep one header and one live surface as the task advances. Expanding the
  * steps reveals the evidence in place, never detaches the display. */
@@ -35,6 +59,10 @@ internal class TaskStepsView(
   private val list = ui.column()
   private var expanded = opened
   private val actions = ui.column()
+  private val logToggle = ui.row()
+  private val logCount = ui.label("", 13, ui.secondary)
+  private val logArrow = art.mark(Mark.DOWN, ui.faint)
+  private val entries = ui.column()
   private var events: Boolean
     get() = position.logOpen
     set(value) { position.logOpen = value }
@@ -48,13 +76,30 @@ internal class TaskStepsView(
   private var motion: ValueAnimator? = null
   private data class Step(val title: String, val state: String, val app: String)
 
+  private fun LinearLayout.disclosure(open: () -> Boolean, toggle: () -> Unit) {
+    minimumHeight = maxOf(minimumHeight, ui.px(TaskDisclosure.TARGET))
+    isFocusable = true
+    setKivioClickListener { toggle() }
+    accessibilityDelegate = object : View.AccessibilityDelegate() {
+      override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(host, info)
+        info.className = android.widget.Button::class.java.name
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction(TaskDisclosure.action(open()), null))
+        if (Build.VERSION.SDK_INT >= 30) info.stateDescription = TaskDisclosure.state(open(), ui::t)
+      }
+      override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean =
+        if (action == TaskDisclosure.action(open())) host.performClick()
+        else super.performAccessibilityAction(host, action, args)
+    }
+  }
+
   init {
     with(ui) {
       val bar = parent.put(row().apply { minimumHeight = px(if(compact) 48 else 56) })
       bar.put(trigger, -2, 0, 1f)
       trigger.minimumHeight = px(if(compact) 48 else 52)
       trigger.put(face, 37, 37)
-      trigger.setKivioClickListener { expand(!expanded) }
+      trigger.disclosure({expanded}) { expand(!expanded) }
       val words = trigger.put(column(), -2, 0, 1f, start = 10)
       words.put(title)
       words.put(caption, top = 1)
@@ -64,11 +109,14 @@ internal class TaskStepsView(
       }
       val tag = trigger.put(row().apply {
         background = fill(soft, Corners.PILL)
-        setPadding(px(10), px(6), px(8), px(6))
+        val inset = px(TaskDisclosure.INSET)
+        setPadding(inset, px(6), inset, px(6))
       }, -2, -2, start = 6)
+      // The gap belongs to the count and disappears with it for a single step.
+      index.setPaddingRelative(0, 0, px(2), 0)
       tag.put(index, -2, -2)
-      tag.put(arrow, 15, 15, start = 2)
-      arrow.rotation = if (expanded) 180f else 0f
+      tag.put(arrow, TaskDisclosure.SIZE, TaskDisclosure.SIZE)
+      arrow.rotation = TaskDisclosure.angle(expanded)
       bar.put(zoom,44,44).visibility=View.GONE
       bar.put(FrameLayout(ui.context).apply {
         addView(art.mark(Mark.CLOSE, secondary),FrameLayout.LayoutParams(px(20),px(20),Gravity.CENTER))
@@ -81,6 +129,18 @@ internal class TaskStepsView(
       body.setPadding(px(3), px(if(compact) 3 else 8), px(3), px(if(compact) 1 else 5))
       body.put(list)
       body.put(actions)
+      actions.put(logToggle, start = 4)
+      logToggle.disclosure({events}) {
+        sheet.pin()
+        events = !events
+        drawLog()
+      }
+      logToggle.put(logCount, -2, -2)
+      logToggle.put(logArrow, TaskDisclosure.SIZE, TaskDisclosure.SIZE, start = 5)
+      entries.background = fill(soft, Corners.FIELD)
+      entries.setPadding(px(13), px(8), px(13), px(9))
+      actions.put(entries)
+      actions.visibility = View.GONE
     }
   }
 
@@ -138,7 +198,7 @@ internal class TaskStepsView(
       (if (cursor < 0) steps.size else cursor + 1).toString() + " / " + steps.size
     index.setTextColor(if (paused) warning else blue)
     trigger.contentDescription = listOf(primary, secondary, index.text,
-      if (expanded) t("收起步骤", "Hide steps") else t("展开步骤", "Show steps")).filter{it.isNotEmpty()}.joinToString(" · ")
+      TaskDisclosure.label(expanded, false, ::t)).filter{it.isNotEmpty()}.joinToString(" · ")
     val privacy = owner.protectedPage || owner.needsAccess || owner.choosingContact
     val history = if (privacy) emptyList() else owner.actions
     if (steps != model || paused != held) {
@@ -200,24 +260,16 @@ internal class TaskStepsView(
   }
 
   private fun drawLog(): Unit = with(ui) {
-    actions.removeAllViews()
+    entries.removeAllViews()
+    actions.visibility = if (log.isEmpty()) View.GONE else View.VISIBLE
     if (log.isEmpty()) return@with
-    val toggle = actions.put(row().apply {
-      setKivioClickListener {
-        sheet.pin()
-        events = !events
-        drawLog()
-      }
-    }, if(compact) 35 else 41, start = 4)
-    toggle.put(label(t("操作记录", "Activity") + "  ·  " + log.size, 13, secondary), -2, -2)
-    toggle.put(art.mark(if (events) Mark.UP else Mark.DOWN, faint), 15, 15, start = 5)
+    logCount.text = t("操作记录", "Activity") + "  ·  " + log.size
+    logToggle.contentDescription = logCount.text.toString() + " · " + TaskDisclosure.label(events, true, ::t)
+    logArrow.rotation = TaskDisclosure.angle(events)
+    entries.visibility = if (events) View.VISIBLE else View.GONE
     if (events) {
-      val inner = actions.put(column().apply {
-        background = fill(soft, Corners.FIELD)
-        setPadding(px(13), px(8), px(13), px(9))
-      })
-      log.forEach { inner.put(label(it, 13).apply{setPadding(0,px(4),0,px(4))}) }
-      task?.summary?.let { inner.put(label(it, 12, secondary), top = 5) }
+      log.forEach { entries.put(label(it, 13).apply{setPadding(0,px(4),0,px(4))}) }
+      task?.summary?.let { entries.put(label(it, 12, secondary), top = 5) }
     }
   }
 
@@ -251,10 +303,8 @@ internal class TaskStepsView(
       drawList()
       drawLog()
     }
-    trigger.contentDescription = listOf(title.text,caption.text,index.text,
-      if(open) ui.t("收起步骤","Hide steps") else ui.t("展开步骤","Show steps")).joinToString(" · ")
     val width = (sheet.parent as View).width
-    val angle = if (open) 180f else 0f
+    val angle = TaskDisclosure.angle(open)
     val startHeight = if (sheet.visibility == View.VISIBLE) sheet.height else 0
     fun settle() {
       sheet.visibility = if (open) View.VISIBLE else View.GONE

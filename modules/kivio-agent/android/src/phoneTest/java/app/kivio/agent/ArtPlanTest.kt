@@ -186,6 +186,48 @@ class ArtPlanTest {
     assertNull(review())
   }
 
+  @Test fun repeatedEditsLinkOnlyVisibleUnambiguousEarlierPicturesByTemporaryToken(){
+    val original=pair("source")
+    val edit=pair("edit")
+    val last=pair("last")
+    fun images(turn:JSONObject)=turn.getJSONObject("art").getJSONArray("images")
+    images(edit).getJSONObject(0).put("parent","source2")
+    images(edit).getJSONObject(1).put("parent","source2")
+    images(last).getJSONObject(0).put("parent","edit2")
+    images(last).getJSONObject(1).put("parent","last1")
+    val history=JSONArray().put(original).put(edit).put(last)
+    fun refs()=ArtPlan.References(JSONArray(history.toString()))
+    val index=refs()
+    val parent=index.menu.getJSONObject(0).getString("parent")
+    assertEquals("p4",parent)
+    assertFalse(index.menu.getJSONObject(1).has("parent"))
+    val root=index.menu.getJSONObject(3).getString("parent")
+    assertEquals("p6",root)
+    assertEquals(root,index.menu.getJSONObject(2).getString("parent"))
+    for((token,id) in listOf("p1" to "last1",parent to "edit2",root to "source2")){
+      val draft=index.review(GoalStep(ArtPlan.TOOL,target=token,objective="Change the lighting"),profile())!!
+      assertEquals(id,draft.getJSONObject("reference").getString("id"))
+    }
+    for(field in listOf("source","edit","last","file:","caption"))assertFalse(field in index.menu.toString())
+    val pinned=ArtPlan.References(history,images(last).getJSONObject(0)).menu
+    assertEquals(1,pinned.length())
+    assertFalse(pinned.getJSONObject(0).has("parent"))
+    original.put("priorProvider",true)
+    assertFalse(refs().menu.getJSONObject(3).has("parent"))
+    original.remove("priorProvider")
+    images(original).getJSONObject(0).put("id","source2")
+    assertFalse(refs().menu.getJSONObject(3).has("parent"))
+    images(original).getJSONObject(0).put("id","source1")
+    history.put(pair("more")).put(pair("new"))
+    assertFalse(refs().menu.getJSONObject(7).has("parent"))
+  }
+
+  @Test fun anUnavailableModelTargetCannotBeSilentlyReplacedByAnOrdinal(){
+    val refs=ArtPlan.References(JSONArray().put(pair("visible")))
+    val step=GoalStep(ArtPlan.TOOL,"p8",objective="crop to a portrait")
+    assertNull(refs.review(step,profile(),prompt="Crop the second picture to a portrait"))
+  }
+
   @Test fun menuContainsOnlyRecentOrdinalHintsAndExactSecondImageIsUsed(){
     val history=JSONArray()
     repeat(7){history.put(pair("private-"+it+"-"))}

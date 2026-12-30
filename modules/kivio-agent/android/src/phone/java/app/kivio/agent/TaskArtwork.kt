@@ -6,7 +6,7 @@ import android.widget.*
 
 /** Theme-aware icons and backdrop for the live secondary display. */
 internal class TaskArtwork(private val ui:SheetViews) {
-  enum class Mark { DONE, PAUSE, RUN, CLOSE, FULL, SMALL, UP, DOWN }
+  enum class Mark { DONE, PAUSE, RUN, CLOSE, FULL, SMALL, DOWN }
   private fun blend(a:Int,b:Int,t:Float):Int {
     fun mix(x:Int,y:Int)=(x*(1-t)+y*t).toInt()
     return Color.rgb(mix(Color.red(a),Color.red(b)),mix(Color.green(a),Color.green(b)),mix(Color.blue(a),Color.blue(b)))
@@ -29,8 +29,7 @@ internal class TaskArtwork(private val ui:SheetViews) {
       when(type){
         Mark.DONE->{line(5,12,10,17);line(10,17,19,7)}
         Mark.CLOSE->{line(6,6,18,18);line(6,18,18,6)}
-        Mark.UP->{line(6,15,12,9);line(12,9,18,15)}
-        Mark.DOWN->{line(6,9,12,15);line(12,15,18,9)}
+        Mark.DOWN->TaskDisclosure.draw(::line)
         Mark.RUN->{c.drawArc(4f,4f,20f,20f,-95f,288f,false,paint);line(12,8,12,12);line(12,12,16,14)}
         Mark.PAUSE->{line(9,6,9,18);line(15,6,15,18)}
         Mark.FULL->{line(4,10,4,4);line(4,4,10,4);line(14,20,20,20);line(20,20,20,14)

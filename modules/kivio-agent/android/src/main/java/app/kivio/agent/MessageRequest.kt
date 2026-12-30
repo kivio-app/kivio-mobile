@@ -102,7 +102,8 @@ internal class TurnQuestion(
   private val model:String, private val at:Long, val goal:String,
   private val question:String, val message:MessageRequest?=null,
   private val configured:String=model, private val additions:List<String> = emptyList(),
-  val limit:TaskHelp.Limit?=null, val spoken:String=""
+  val limit:TaskHelp.Limit?=null, val spoken:String="", val appSlot:Boolean=false,
+  val pendingApp:AppContinuation?=null
 ){
   // The configured selector may have failed before the chat model asked.
   // Keep the original configuration check, but continue with the actual asker.
@@ -147,11 +148,11 @@ internal class TurnQuestion(
   // Keep the user's own answers only. Don't carry a prior permission,
   // selection, app transcript or proposed tool call into a new question.
   fun further(next:JSONObject,forProvider:String,now:Long,reply:String,ask:String,
-              restriction:TaskHelp.Limit?=limit,voice:String=""):TurnQuestion?{
+               restriction:TaskHelp.Limit?=limit,voice:String="",nextAppSlot:Boolean=false,nextApp:AppContinuation?=null):TurnQuestion?{
     if(message!=null || context(forProvider)==null || additions.size>=3 ||
       words.length+reply.length+1>1200)return null
     val heard=listOf(spoken,voice).filter{it.isNotBlank()}.joinToString("\n")
-    return TurnQuestion(next,owner,actor,model,now,goal,ask,null,configured,additions+reply,restriction,heard)
+    return TurnQuestion(next,owner,actor,model,now,goal,ask,null,configured,additions+reply,restriction,heard,nextAppSlot,nextApp)
   }
   fun context(forProvider:String):JSONObject? {
     if(forProvider!=model || words.length>1200)return null

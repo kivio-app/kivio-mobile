@@ -7,6 +7,8 @@ import java.security.MessageDigest
 /** A short, task-local record of observations and their outcomes. Never put
  * screenshots, credentials or executable tokens in a future model turn. */
 internal class PageProgress(private val readOwner:Any?=null,private var retries:Retries=Retries()) {
+  var lookup=LookupProgress()
+    private set
   /** One allowance per run, including failed observations, no-effect
    * navigation and rejected proposals. A normal action never spends it. */
   class Retries {
@@ -42,7 +44,8 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     EDITOR("field unavailable, do not overwrite it. Check current navigation or read the results"),
     QUERY("query already tried or outside the public topic. Reassess the results and choose a different topical query or route")
   }
-  class Rejected(val issue:Issue):IllegalArgumentException(issue.name)
+  data class QueryRejection(val route:SearchRoute,val reason:PublicQuery.Refusal)
+  class Rejected(val issue:Issue,val query:QueryRejection?=null):IllegalArgumentException(issue.name)
 
   private val history=ArrayDeque<JSONObject>()
   private var pending:JSONObject?=null
@@ -53,8 +56,11 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
   private var offeredSimpleScroll=false
   @Synchronized fun simpleScroll()=navigationCorrection && horizontalRoute && offeredSimpleScroll
   private val rejectedThisTurn=mutableSetOf<Issue>()
-  private val repaired=mutableSetOf<Pair<Issue,Int?>>()
-  private val alternativeOffered=mutableSetOf<Pair<Issue,Int?>>()
+  // A failure on another route is new information, even on the same page.
+  // No raw proposals in the key. All corrections share the task's budget.
+  private data class Correction(val issue:Issue,val page:Int?,val query:QueryRejection?)
+  private val repaired=mutableSetOf<Correction>()
+  private val alternativeOffered=mutableSetOf<Correction>()
   private var reconsidered=false
   private val replansLeft get()=retries.left
   // Compare the available routes and evidence, ignoring ephemeral node IDs.
@@ -80,7 +86,44 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
   // The model proposes a handoff. Only the host knows whether a new
   // observation is authorized, an alternative exists or a reply was used.
   enum class Recovery { IMAGE, ALTERNATIVE, ANSWERED, UNVERIFIED, ASK }
+  // Both display modes spend the same per-run replan allowance. A new
+  // model proposal must be based on a tool result or different evidence.
+  fun lookupGap(d:Decision):LookupProgress.GapReason?=when{
+    d.type!="ask"->null
+    d.reason==LookupTurn.CLARIFY->LookupProgress.GapReason.CLARIFICATION
+    d.reason in setOf(NOT_FOUND,CONTROL_GAP,EXHAUSTED)->LookupProgress.GapReason.NOT_FOUND
+    else->null
+  }
+  @Synchronized fun resolveLookup(turn:LookupTurn,page:ObservedPage,goal:String,reason:LookupProgress.GapReason,
+                                  canLook:Boolean):Recovery {
+    val next=lookup.recover(turn,page,goal,reason,canLook,canReview)
+    if(next==LookupProgress.Recovery.EXHAUSTED || !retry())return if(reason==LookupProgress.GapReason.CLARIFICATION)
+      Recovery.ASK else Recovery.UNVERIFIED
+    return if(next==LookupProgress.Recovery.LOOK)Recovery.IMAGE else Recovery.ALTERNATIVE
+  }
+
+  /** One decision for both displays. Only the display adapter can attest
+   * ownership and image availability. Neither a new tool nor another
+   * display may replay an action from this recovery. */
+  data class ReadRecovery(val route:Recovery,val hint:String="")
+  fun recoverRead(turn:LookupTurn?,binding:SearchSubject?,goal:String,before:ObservedPage,now:ObservedPage,
+                  reason:LookupProgress.GapReason,proof:TaskEvidence,events:RunTrace,owned:Boolean,
+                  canLook:()->Boolean):ReadRecovery?{
+    if(!owned || turn==null || proof.remaining.isEmpty() || proof.playback?.attempted==true ||
+        !turn.current(binding,goal,before,now) || ScreenPrivacy.shouldHideImage(now))return null
+    val route=resolveLookup(turn,now,goal,reason,canLook())
+    if(route==Recovery.ASK)return null
+    if(route==Recovery.UNVERIFIED){
+      AgentTiming.APP_SEARCH_NO_PROGRESS.mark()
+      return ReadRecovery(route)
+    }
+    AgentTiming.LOOKUP_REVIEW.mark()
+    events.retry("unverified")
+    return ReadRecovery(route,proof.playback?.let{MediaPlayback.HINT}?:proof.targetGap().orEmpty())
+  }
+
   @Synchronized fun resolveAsk(d:Decision,canLook:Boolean):Recovery=when{
+    d.reason==LookupTurn.CLARIFY->Recovery.ASK
     canReview && !reconsidered && d.reason==NOT_FOUND && reconsider(d)->Recovery.ALTERNATIVE
     recoverWithImage(d,canLook)->Recovery.IMAGE
     reconsider(d)->Recovery.ALTERNATIVE
@@ -154,6 +197,15 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
   }
   private var lastImage:ByteArray?=null
   private var emptyRead:ByteArray?=null
+  // Only a negative observation may survive a failed move. Keep one
+  // fingerprint, never any page text, positive answer or proposed action.
+  private var insufficient:ByteArray?=null
+  @Synchronized fun justDeclined(key:ByteArray):Boolean {
+    val same=insufficient?.contentEquals(key)==true
+    if(!same)insufficient=null
+    return same
+  }
+  @Synchronized fun declinedRead(key:ByteArray){insufficient=key.copyOf()}
   // Only suppress a second no-control decision. There is no stored answer,
   // coordinate, action or user question to replay. Capture identity alone
   // is insufficient: a fresh native tree can still provide a new route.
@@ -181,7 +233,7 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
   private var publicEdit=false
   // Availability is a set, never an action ranking. A newly offered route
   // matters even if the previously available ones are still on screen.
-  private enum class SearchRoute(val option:String){
+  enum class SearchRoute(val option:String){
     RETURN("back"),EVIDENCE("evidence"),APP("appSearch"),SUBMIT("submit search"),READ("openPost"),
     MORE("scroll"),REOPEN("editSearch"),ENTRY("searchEntry"),QUERY("typeQuery"),SORT("sort")
   }
@@ -334,6 +386,8 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
       next.retries=retries
       next.searches=searches.receipts()
       next.appSearch=appSearch.receipts()
+      lookup.invalidateTurn()
+      next.lookup=lookup
       next.triedQueries.addAll(triedQueries)
     }
   }
@@ -394,6 +448,7 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     canReview=false
     imageAvailable=false
     lastImage=null
+    insufficient=null
     emptyRead=null
     publicEdit=false
     reviewed=null
@@ -453,7 +508,9 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     }
     return true
   }
-  @Synchronized fun progressed(before:ObservedPage,step:Decision,after:ObservedPage,confirmedRead:Boolean=false){
+  @Synchronized fun progressed(before:ObservedPage,step:Decision,after:ObservedPage,confirmedRead:Boolean=false,
+                                confirmedLookup:Boolean=confirmedRead){
+    lookup.moved(before,step,after,confirmedLookup)
     val next=confirmedRead && navigation.observed(before,step,after)
     progress(step,next)
     points.moved(before,step,after)
@@ -486,8 +543,10 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
   // A confirmed edit without a submit control isn't a dispatched query.
   // Allow the exact text via a different, verified route once. Never reuse
   // a submitted term, an uncertain attempt or a previously launched link.
-  @Synchronized fun canSearch(page:ObservedPage,goal:String,value:String)=
-    appSearch.permits(page,goal,value) && !searches.tried(value) && (!tried(value) || appSearch.unsent(value))
+  @Synchronized fun searchRefusal(page:ObservedPage,goal:String,value:String):PublicQuery.Refusal?=
+    appSearch.refusal(page,goal,value) ?: if(searches.tried(value) || tried(value) && !appSearch.unsent(value))
+      PublicQuery.Refusal.REPEATED else null
+  @Synchronized fun canSearch(page:ObservedPage,goal:String,value:String)=searchRefusal(page,goal,value)==null
   @JvmOverloads @Synchronized fun searchMiss(uncertain:Boolean=false):Boolean{
     if(!retry())return false
     val status=if(uncertain)"search attempt unconfirmed" else "search submitted once"
@@ -522,9 +581,11 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
   // Request a new observation, not a replay of an old action. Rejection
   // hints are a closed vocabulary, never the raw response or bad input.
   @Synchronized fun repair(error:Throwable?):Boolean{
-    val issue=(error as? Rejected)?.issue?:return false
+    val rejection=error as? Rejected?:return false
+    val issue=rejection.issue
     if(!rejectedThisTurn.add(issue))return false
-    val key=issue to observation
+    val query=rejection.query
+    val key=Correction(issue,observation,query)
     val navigationIssue=readOnly && issue in setOf(Issue.FORMAT,Issue.KIND,Issue.TARGET)
     // Once the regular correction failed, change the response format
     // once for this read. Only the next observation can provide choices.
@@ -532,6 +593,13 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     val hint=when{
       simplify->"Choose a current scroll option by its exact key or use another available route."
       horizontalRoute && offeredSimpleScroll && navigationIssue->return false
+      query!=null->{
+        val other=hint(alternatives-query.route)
+        val repeated=!repaired.add(key)
+        if(repeated && (alternatives.isEmpty() || !alternativeOffered.add(key)))return false
+        val change=if(repeated)"Same route and refusal on this page. Try a different approach" else null
+        listOfNotNull(query.reason.hint,change,other).joinToString(". ")
+      }
       repaired.add(key)->issue.hint
       else->{
         val next=hint(alternatives)?:return false
@@ -542,6 +610,7 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     if(!retry())return false
     if(simplify)offeredSimpleScroll=true
     failed("proposal not executed: "+hint)
+    if(query!=null)pending?.put("route",query.route.option)?.put("reason",query.reason.name)
     navigationCorrection=navigationIssue
     return true
   }
@@ -561,6 +630,21 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
   @Synchronized fun answeredAgain(step:Decision)=step.type=="ask" && step.reason==REVISIT &&
     reconsidered && clarification?.let{sameQuestion(it,step.value)}==true
   // Never infer authorization from the question or the user's free text.
+  // A description of stalled navigation isn't itself a decision for the
+  // user. Ask the same model to review its remaining public read options.
+  // If it already clarified a missing reason, respect that clarification.
+  @Synchronized fun postQuestion(raw:Any?,value:String):String{
+    when(raw){
+      "user"->AgentTiming.ASK_INPUT
+      "auth","restricted"->AgentTiming.ASK_ACCESS
+      NOT_FOUND->AgentTiming.ASK_MISSING
+      else->AgentTiming.ASK_OTHER
+    }.mark()
+    val review=raw=="user" && alternatives.isNotEmpty() && !(reconsidered && reviewed==null) &&
+      !PostNavigation.requiresUser(value) && !userInput.containsMatchIn(value)
+    return if(review)PostNavigation.GAP else PostNavigation.question(raw)
+  }
+
   @Synchronized fun reconsider(ask:Decision):Boolean{
     if(ask.reason in setOf(CONTROL_GAP,NOT_FOUND) && needsUser(ask.value))return false
     // With no accessibility nodes, a fresh authorized image is still a
@@ -580,9 +664,9 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     // A fresh model response can still confuse a direct lookup with a tap.
     // Correct that specific mismatch once, only while the route is live.
     // Never synthesize an action or reuse text from a handoff as its query.
-    val correctSearch=current!=null && reviewed==current && !reconsideredThisTurn && !searchCorrection &&
+    val correctSearch=ask.requestedInput && current!=null && reviewed==current && !reconsideredThisTurn && !searchCorrection &&
       (SearchRoute.APP in alternatives || SearchRoute.QUERY in alternatives) &&
-      feedback!=SearchFeedback.LOADING && PostNavigation.missingControl(ask.value)
+      feedback!=SearchFeedback.LOADING
     val offerReturn=current!=null && reviewed==current && !onlyReturn &&
       !correctSearch && returnAvailable && !returnSuggested && !reconsideredThisTurn && feedback!=SearchFeedback.LOADING
     if(reconsidered && !offerReturn && !correctSearch){
@@ -638,6 +722,25 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     lastImage=hash.copyOf()
   }
 
+  /** A scroll can collapse a toolbar, replace a single large row or leave
+   * too few shared anchors to prove motion. Retire the *old* observation
+   * and direction, then let the planner see the new page. This grants no
+   * editor, dispatch, movement receipt or evidence of completion. */
+  @Synchronized fun reobserveScroll(before:ObservedPage,step:Decision,now:ObservedPage):Boolean{
+    if(step.type!="scroll" || before.window<0 || before.app!=now.app || before.window!=now.window ||
+       now.hasEditor || !PostNavigation.readable(now) || replansLeft==0)return false
+    val key=VisibleNavigation.readScroll(before,step)?:return false
+    // Existing result headers may disappear on scroll. Never adopt a
+    // different or newly populated input while recovering a read.
+    val fields=before.nodes.filter{it.kind=="search" && it.context.isNotEmpty()}
+    if(now.nodes.any{field->field.kind=="search" && field.context.isNotEmpty() &&
+        fields.singleOrNull()?.let{it.key==field.key && it.context==field.context}!=true})return false
+    if(!exhaustedScrolls.add(key) || !retry())return false
+    points.discard()
+    reversal.clear()
+    replaceProposal("scroll","Scroll dispatched. Movement unconfirmed. Inspect the current view and use a different route if the content is unchanged.")
+    return true
+  }
   /** Only offer a new route when a passive navigation action had no
    * observable effect. Never replay an edit on a timeout. */
   @Synchronized fun unchanged(before:ObservedPage,step:Decision,now:ObservedPage,submitted:VisibleQuery?=null):Boolean{
@@ -813,7 +916,10 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     val results=cards.any{it.control!=null} && PostExcerpt.results(page,goal)
     val open=cards.mapNotNull{it.control}.filter{it in taps && (results || it.section==PostExcerpt.RESULT_CARD)}
     val link=!foreground && feedback!=SearchFeedback.LOADING && appSearch.available(page,goal)
-    if(link)progress.put("appSearch",true)
+    if(link){
+      progress.put("appSearch",true)
+      appSearch.publicAuthor(page,goal)?.let{progress.put("publicAuthor",it)}
+    }
     // A prior tool call is a lead, never an automatically generated query.
     if(needsEvidence && (field!=null || link) && submissions.isEmpty() && feedback!=SearchFeedback.LOADING &&
         !progress.has("enteredOnly") && PostExcerpt.scoped(page,goal)){
@@ -872,7 +978,7 @@ internal class PageProgress(private val readOwner:Any?=null,private var retries:
     private val entryRequest=Regex("""(?i)(?:请(?:你|您)?|麻烦)?提供(?:一个|对应的?|可(?:点击|操作)(?:该|此|这个)?(?:卡片|页面|条目|项目|选项)?的?)*?(?:入口|按钮|控件|搜索框|输入框)(?:位置|编号|信息)?(?:[。！？?!.]|$)|\b(?:please )?(?:provide|locate|show me) (?:the |a |an )?(?:clickable |corresponding |matching )?(?:entry point|control|button|search field)(?:[?!.]|$)""")
     private val directions=Regex("""(?i)(?:入口|控件|按钮|搜索框|输入框|搜索栏)(?:的?位置)?(?:在|位于|是)?(?:哪里|哪儿|哪[个一]?(?:位置|里)|什么位置)|\bwhere (?:is|are|can I find) (?:the |a |an )?(?:[\w-]+ ){0,3}(?:entry|controls?|buttons?|search (?:field|bar|box))\b""")
     private val location=Regex("""(?:在|位于)(?:哪里|哪儿|哪个位置|什么位置)""")
-    private fun protectedRequest(text:String)=protectedInput.containsMatchIn(text) ||
+    fun protectedRequest(text:String)=protectedInput.containsMatchIn(text) ||
       PublicWeb.looksRestricted(text) || ScreenPrivacy.sensitiveCaption.containsMatchIn(text)
     fun needsUser(text:String):Boolean{
       if(protectedRequest(text))return true

@@ -96,7 +96,7 @@ internal class ScheduledRead(private val context:Context,val claim:ScheduleClaim
       val facts=GoalEvidence()
       val requests=plan.steps.filter{it.tool=="search"}
       if(requests.isNotEmpty()){
-        val pages=planner.search(requests,prompt)
+        val pages=planner.search(requests,prompt).pages
         for(page in pages)facts.add(page)
         if(!facts.hasFacts || pages.any{!it.verified})return ScheduleOutcome("failed",reason="sources")
       }

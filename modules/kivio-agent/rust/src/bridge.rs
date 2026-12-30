@@ -1,4 +1,5 @@
 use super::{json, run, Input, Turn};
+mod web;
 use jni::{
     objects::{JObject, JString},
     sys::{jlong, jstring},
@@ -162,6 +163,9 @@ pub extern "system" fn Java_app_kivio_agent_NativeAgent_plan(
         let stop = decision_token(id).ok_or("后台任务已变更")?;
         let call: super::mobile::AndroidPlan =
             serde_json::from_str(raw).map_err(|_| "无效的手机任务")?;
+        if call.selector && !call.observation.conversation.is_empty() {
+            return Err("request");
+        }
         // Keep just over half of a 45 s foreground handoff for the main
         // model. A primary-only call retains the normal SDK deadline.
         let reply = if call.selector {

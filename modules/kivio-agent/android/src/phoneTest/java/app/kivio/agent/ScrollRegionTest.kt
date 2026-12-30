@@ -11,6 +11,22 @@ class ScrollRegionTest {
   private val strip=Control(2,"","RecyclerView","series",false,"0 140 500 260","right",inCollection=true)
   private val back=strip.copy(id=3,kind="left")
   private val next=Decision("scroll",2)
+  @Test fun visibleRangesUseOnlyTheLabelsInEachVerticalViewport(){
+    val second=outer.copy(id=4,bounds="510 0 1050 800")
+    val labels=listOf(ScreenLine("C",511,200,575,240),ScreenLine("B",40,220,120,250),
+      ScreenLine("A",20,24,55,40),ScreenLine("offscreen",12,400,31,416),ScreenLine("D",622,700,765,757))
+    val controls=listOf(outer,second)
+    val page=ObservedPage(app.packageId,8,controls,listOf("A","B","C","D"),positions=labels)
+    val areas=ScrollRegion.describe(page,controls)
+    assertEquals("""["A","B"]""",areas.getJSONObject(0).getJSONArray("visibleRange").toString())
+    assertEquals("""["C","D"]""",areas.getJSONObject(1).getJSONArray("visibleRange").toString())
+    for(redacted in listOf(page.copy(blocked=true),page.copy(positions=emptyList()),
+        page.copy(text=page.text+"1234567890123456"))){
+      val hints=ScrollRegion.describe(redacted,controls)
+      assertFalse(hints.toString().contains("visibleRange"))
+    }
+  }
+
   @Test fun focusIsLocalToOneOfferedStripAndMapsTheCurrentFrameOnly(){
     val page=canvas(0)
     val focus=ScrollFocus()

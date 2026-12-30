@@ -16,6 +16,18 @@ internal class ScrollGeometry(private val left:Int,private val top:Int,private v
     if(l<r && t<b)cells.add(Cell(l,t,r,b,row?.takeIf{it>=0},column?.takeIf{it>=0}))
   }
 
+  /** isScrollable alone gives no axis. A stack of children sharing a
+   * column is evidence even for a custom container without collectionInfo. */
+  fun vertical(axes:Axes,role:String):Boolean {
+    if(axes.horizontal || role=="HorizontalScrollView" || role=="ViewPager")return false
+    if(axes.vertical || role=="ScrollView" || role=="NestedScrollView")return true
+    if(cells.size<2)return false
+    val stack=cells.sortedBy{it.top}
+    return stack.zipWithNext().all{(a,b)->
+      a.bottom<=b.top && minOf(a.right,b.right)>maxOf(a.left,b.left)
+    }
+  }
+
   /** A multi-row grid is not a carousel just because the viewport shows
    * one row. A single visible page requires native collection evidence.
    * Reject conflicting column order rather than reverse the requested move. */

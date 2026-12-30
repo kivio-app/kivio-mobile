@@ -54,7 +54,7 @@ class WebPlanEfficiencyTest {
     assertEquals("Park opens at 10 today.",answer.hits.single().body)
   }
 
-  @Test fun restoringTheMenuMakesTheEarlierDocumentReadableAfterACrowdedRefinement(){
+  @Test fun aCrowdedRefinementKeepsTheEarlierDocumentReadableInTheSameTurn(){
     val doc=old.copy(body="Park overview".padEnd(11_999,'a')+".",
       remainingText="Unneeded chapter".padEnd(2500,'x')+"Summer hours from 11 to 17.")
     val leads=(2..9).map{id->old.copy(url=old.url+"?page=$id",snippet="开放".repeat(450))}
@@ -69,23 +69,16 @@ class WebPlanEfficiencyTest {
         }
         3->{
           assertEquals(2,rows.getJSONObject(0).getInt("id"))
-          assertNull(previous)
-          "{}"
+          assertFalse(packet.optBoolean("selectionOnly"))
+          assertTrue("The search displaced a readable document",previous?.optBoolean("canReadMore")==true)
+          assertTrue(ModelResearch.ruleFor(packet).contains("\"read_source\""))
+          """{"tool":"read_source","source_id":1,"find":"Summer hours"}"""
         }
         4->{
-          assertTrue(packet.getBoolean("selectionOnly"))
-          assertNotNull(previous)
-          "{}"
-        }
-        5->{
-          assertTrue(packet.has("feedback") && !packet.optBoolean("selectionOnly"))
-          assertTrue("The restored menu lost its document",previous?.optBoolean("canReadMore")==true)
-          assertTrue(ModelResearch.ruleFor(packet).contains("\"read_source\""))
-          """{"readMore":{"id":1,"find":"Summer hours"}}"""
-        }
-        6->{
           assertTrue(checkNotNull(previous).getString("body").contains("11 to 17"))
-          assertEquals(AgentContext.MAX_REPLANS-3,packet.getInt("remaining"))
+          assertEquals(1,reads.size)
+          assertEquals(1,searches.size)
+          assertEquals(AgentContext.MAX_REPLANS-reads.size-searches.size,packet.getInt("remaining"))
           """{"use":[1]}"""
         }
         else->error("Repeated confirmation")
@@ -103,21 +96,23 @@ class WebPlanEfficiencyTest {
       1->"""{"query":"opening hours this summer"}"""
       2->{
         assertTrue(packet.getJSONArray("attempts").getJSONObject(1).getBoolean("sameUrlsOnly"))
-        "{}"
+        """{"tool":"search_web","query":"opening hours this summer"}"""
       }
       3->{
-        assertTrue(packet.has("feedback"))
-        """{"query":"公园 夏季 开放时间"}"""
+        assertTrue(packet.getString("feedback").isNotBlank())
+        assertEquals("rejected",packet.getJSONArray("attempts").getJSONObject(2).getString("tool"))
+        assertEquals(AgentContext.MAX_REPLANS-1,packet.getInt("remaining"))
+        """{"tool":"search_web","query":"公园 夏季 开放时间"}"""
       }
       4->{
-        assertFalse(packet.getJSONArray("attempts").getJSONObject(2).has("sameUrlsOnly"))
-        """{"read":[2]}"""
+        assertFalse(packet.getJSONArray("attempts").getJSONObject(3).has("sameUrlsOnly"))
+        """{"tool":"read_source","source_id":2}"""
       }
       5->"""{"use":[2]}"""
       else->error("Repeated empty decision")
     }}
     assertTrue(answer.verified && answer.selectedByModel)
-    assertEquals(2,searches.size)
+    assertEquals(listOf("opening hours this summer","公园 夏季 开放时间"),searches)
     assertEquals(listOf(fresh.url),reads)
   }
 
@@ -136,22 +131,26 @@ class WebPlanEfficiencyTest {
   }
 
   @Test fun aSecondEmptySearchAllowsOneShorterQueryButNoLoopOrRetryAfterDenial(){
-    for(denied in listOf(false,true)){
+    for(mode in listOf("stop","shorter","denied")){
+      val denied=mode=="denied"
       searches.clear()
       var count=0
       val empty=if(denied)results().copy(unavailable=PublicLookup.Failure.CHALLENGE.description) else results()
-      val answer=run(emptyList(),listOf(empty)){turn,packet->
+      val answer=run(emptyList(),listOf(empty,results())){turn,packet->
         count++
-        assertTrue(turn<=3)
-        if(turn==1)"""{"query":"park summer opening hours and closing times"}"""
+        assertTrue(turn<=2)
+        if(turn==1)"""{"tool":"search_web","query":"park summer opening hours and closing times"}"""
         else{
-          assertEquals(!denied,packet.getBoolean("canQuery"))
-          if(turn==3)assertTrue(packet.getString("feedback").contains("简短"))
-          "{}"
+          assertFalse(denied)
+          assertTrue(packet.getBoolean("canQuery"))
+          assertEquals("NO_RESULTS",packet.getJSONArray("attempts").getJSONObject(1).getString("issue"))
+          if(mode=="shorter")"""{"tool":"search_web","query":"park summer hours"}""" else "{}"
         }
       }
-      assertEquals(if(denied)2 else 3,count)
-      assertEquals(1,searches.size)
+      assertEquals(if(denied)1 else 2,count)
+      assertEquals(if(mode=="shorter")2 else 1,searches.size)
+      if(mode=="shorter")assertEquals("park summer hours",searches.last())
+      if(denied)assertEquals(PublicLookup.Failure.CHALLENGE,PublicLookup.Failure.from(answer))
       assertTrue(reads.isEmpty())
       assertFalse(answer.answerSupported || answer.verified)
     }

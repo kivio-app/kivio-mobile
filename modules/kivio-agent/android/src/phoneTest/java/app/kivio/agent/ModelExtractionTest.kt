@@ -157,8 +157,14 @@ class ModelExtractionTest {
         assertTrue(web.route.stoppedIndexes.isEmpty())
         assertEquals(setOf("docs.mira.dev"),web.route.stoppedDocuments.keys)
         assertFalse(web.readResults(q,discovered.hits).verified)
-        assertEquals(url,web.discover(listOf(q)).single().hits.single().url)
+        val cached=web.discover(listOf(q)).single()
+        assertEquals(url,cached.hits.single().url)
+        assertFalse(web.readResults(q,cached.hits).verified)
+        assertEquals(listOf("web_search_exa","web_fetch_exa"),calls.map{it.getString("name")})
+        val next=PublicSearch.planned(GoalStep("search","网页","Mira release notes"),"查询 Mira 最近的更新")
+        assertEquals(url,web.discover(listOf(next)).single().hits.single().url)
         assertEquals(listOf("web_search_exa","web_fetch_exa","web_search_exa"),calls.map{it.getString("name")})
+        assertEquals(setOf("docs.mira.dev"),web.route.stoppedDocuments.keys)
       }
     }
     for((link,body) in listOf(bingUrl to "Sign in to read more",url to "403 Forbidden\n\nURL: $bingUrl")){

@@ -16,31 +16,91 @@ internal class AppReading private constructor(
   private val version:Long,private val recipe:String
 ) {
   private val moves=mutableListOf<String>()
-  private var offered=false
+  // Match navigation anchors locally. Persist only per-scope tags, never
+  // raw labels, query values, row contents or coordinates.
+  private val anchors=mutableListOf<String>()
+  private var proposal=0L
+  private var expected:String?=null
+  @Volatile var followed=false
+    private set
   private var consumed=false
 
   // Called only after a verified transition. A repeated swipe depends on
   // the current viewport, so remember the direction, never a repeat count.
-  @Synchronized fun step(move:String) {
+  fun step(move:String)=step(move,null)
+  @Synchronized fun step(move:String,anchor:String?) {
     if(consumed || moves.size>=MAX_MOVES)return
     val action=move.removePrefix("scroll_")
-    if(action in actions && moves.lastOrNull()!=action)moves.add(action)
+    val key=if(action=="tap" && !anchor.isNullOrBlank())tags.of("entry",anchor) else ""
+    if(expected==action+key)followed=true
+    expected=null
+    if(action !in actions || moves.lastOrNull()==action && anchors.lastOrNull()==key)return
+    moves.add(action)
+    anchors.add(key)
   }
 
-  @Synchronized fun hint(book:JSONObject,now:Long=System.currentTimeMillis()):JSONObject? {
+  @Synchronized fun hint(book:JSONObject,now:Long=System.currentTimeMillis(),
+                         available:Map<Int,String> = emptyMap()):JSONObject? {
     if(consumed || !enabled(book) || book.optString("scope")!=scope || book.optInt("revision")!=revision)return null
     val row=rows(book,now).singleOrNull{it.data.optString("topic")==topic}?:return null
-    if(!row.ready || !matches(row) || recipe!="inspect" && recipe!=row.key)return null
-    val method=row.data.getJSONArray("moves")
-    if(method.length()==0 && row.format.isBlank())return null
-    offered=true
-    return JSONObject().put("moves",JSONArray(method.toString())).apply {
+    if(!row.ready || !follows(row) || "|:" in recipe && recipe.substringAfter("|:")!=row.format)return null
+    val remaining=moves.size<row.moves.size
+    if(!remaining && row.format.isBlank())return null
+    return JSONObject().put("moves",if(remaining)JSONArray(row.moves) else JSONArray()).apply {
       if(row.format.isNotBlank())put("format",row.format)
+      val learned=row.entries?:return@apply
+      if(!remaining || available.isEmpty())return@apply
+      val local=available.entries.groupBy({tags.of("entry",it.value)},{it.key})
+      val hints=JSONArray()
+      for(i in moves.size until row.moves.size){
+        val key=learned.optString(i)
+        if(row.moves[i]!="tap" || !tag.matches(key))continue
+        val id=local[key]?.singleOrNull()?:continue
+        hints.put(JSONObject().put("move",i+1).put("id",id))
+      }
+      if(hints.length()>0)put("visibleSteps",hints)
     }
   }
 
-  private fun matches(row:Row)=row.data.optString("app")==app && row.data.optLong("v")==version &&
-    row.data.optString("kind")==kind
+  // Preparing a hint does not mean the planner saw it or followed it.
+  // Match a validated selection to this packet and a later verified move.
+  class Offer(val content:JSONObject,val move:Int=1,val selected:(String,Int)->Unit) {
+    // An entry for a later screen is not a recommendation for this one.
+    fun currentTap():Int? {
+      val visible=content.optJSONArray("visibleSteps")?:return null
+      return (0 until visible.length()).mapNotNull{i->
+        visible.optJSONObject(i)?.takeIf{it.optInt("move")==move}?.optInt("id")
+      }.singleOrNull()
+    }
+  }
+  @Synchronized fun offer(book:JSONObject,available:Map<Int,String>,now:Long=System.currentTimeMillis()):Offer? {
+    val ticket=++proposal
+    expected=null
+    val content=hint(book,now,available)?:return null
+    val index=moves.size
+    val action=content.getJSONArray("moves").optString(index)
+    return Offer(content,index+1){kind,id->
+      synchronized(this){
+        if(!consumed && proposal==ticket && moves.size==index && kind.removePrefix("scroll_")==action){
+          if(action!="tap")expected=action
+          else {
+            // The planner can filter hidden controls after preparing the hint.
+            val visible=content.optJSONArray("visibleSteps")
+            if(visible!=null && (0 until visible.length()).any{
+                visible.getJSONObject(it).let{step->step.optInt("move")==index+1 && step.optInt("id")==id}
+              })expected=available[id]?.let{"tap"+tags.of("entry",it)}
+          }
+        }
+      }
+    }
+  }
+
+  // A tap in a different section can have exactly the same action name.
+  // Compare the verified prefix, including any local navigation identities.
+  private fun follows(row:Row):Boolean {
+    if(row.data.optString("app")!=app || row.data.optLong("v")!=version || row.data.optString("kind")!=kind)return false
+    return moves.indices.all{i->row.moves.getOrNull(i)==moves[i] && row.entries?.optString(i).orEmpty()==anchors[i]}
+  }
 
   @Synchronized fun record(learned:JSONObject,receipt:String,completed:Boolean,now:Long=System.currentTimeMillis()):Boolean {
     if(consumed)return false
@@ -50,15 +110,29 @@ internal class AppReading private constructor(
     val rows=rows(learned,now)
     val previous=rows.singleOrNull{it.data.optString("topic")==topic}
     if(!completed){
-      if(!offered || previous==null || !matches(previous))return false
+      if(!followed || previous==null || !follows(previous))return false
       previous.owner.optJSONObject(FIELD)?.remove(topic)
       return true
     }
-    val owner=learned.optJSONArray("patterns")?.optJSONObject(0)?:return false
-    if(owner.optString("key")!=recipe || receipt.isBlank() || receipt.length>160 || !eligible(learned,owner))return false
+    val observed=learned.optJSONArray("patterns")?.optJSONObject(0)?:return false
+    val key=observed.optString("key")
+    val owner=when{
+      key==recipe->observed
+      key!=MobileSkills.withSearchRecovery(recipe.split('|')).joinToString("|")->return false
+      // A selected guide plus an independent web refinement can put the
+      // new combination under review. Keep the phone evidence with the
+      // original verified guide, without approving the new combination.
+      observed.optBoolean("review")->patterns(learned).singleOrNull{
+        it.optString("key")==recipe && it.optBoolean("made")
+      }?:return false
+      else->observed
+    }
+    if(receipt.isBlank() || receipt.length>160 || !eligible(learned,owner))return false
     val id=tags.of("turn",receipt)
     if(rows.any{id in it.receipts})return false
-    val consistent=previous?.takeIf{matches(it) && it.key==recipe && it.moves==moves}
+    // Independent searches can change strategy or disappear. Only their
+    // own workflow needs separate evidence, not the unchanged phone leg.
+    val consistent=previous?.takeIf{it.moves.size==moves.size && follows(it) && it.format==key.substringAfter("|:","")}
     // Changing the route or source invalidates the old association. It
     // takes two independent successes again before suggesting either one.
     for(row in rows.filter{it.data.optString("topic")==topic}+
@@ -68,6 +142,10 @@ internal class AppReading private constructor(
     val receipts=listOfNotNull(id,consistent?.receipts?.firstOrNull())
     val data=JSONObject().put("topic",topic).put("kind",kind).put("app",app).put("v",version).put("at",now)
       .put("receipts",JSONArray(receipts)).put("moves",JSONArray(moves))
+    if(anchors.any{it.isNotEmpty()}){
+      data.put("lastEntries",JSONArray(anchors))
+      if(consistent!=null)data.put("anchors",JSONArray(anchors))
+    }
     val records=owner.optJSONObject(FIELD)?:JSONObject().also{owner.put(FIELD,it)}
     records.put(topic,data)
     return true
@@ -76,7 +154,16 @@ internal class AppReading private constructor(
   private class Row(val owner:JSONObject,val data:JSONObject,val receipts:List<String>,val moves:List<String>){
     val key=owner.optString("key")
     val format=key.substringAfter("|:","")
-    val ready get()=receipts.size==2 && owner.optInt("count")>=2
+    val entries=data.optJSONArray("lastEntries")
+    // Older books could count the same gestures at different entrances.
+    // Keep their last observation for relearning, but don't suggest it yet.
+    val ready:Boolean get() {
+      if(receipts.size!=2 || owner.optInt("count")<=0)return false
+      val shared=data.optJSONArray("anchors")
+      if(entries==null || shared==null)return entries==null && shared==null
+      return entries.length()==moves.size && shared.length()==moves.size &&
+        moves.indices.all{entries.optString(it)==shared.optString(it)}
+    }
   }
 
   // One Keystore operation per lookup, even with hundreds of launcher
@@ -91,10 +178,10 @@ internal class AppReading private constructor(
   }
 
   companion object {
-    const val RULE="\n单应用只读 phone/inspect 在顶层给 topic。仅描述可复用的查询方法。公开读数按时刻或日期分列时用字符串 \"topic\":\"series.hourly_readings\"，其他按实际目的用 kind.subject（kind 选 series/lookup/compare/detail/latest/summary，subject 是 2–40 个英文小写字母或下划线）。日期、地名和数值是临时参数，均不写入 topic。涉及私人资料、用户拒绝记忆或确认不了是否公开时才给 topic=false。previousSources 只作候选，不代替授权，优先当前要求并重新核对。"
+    const val RULE="\n一项只读 phone/inspect 可与独立的 search 并行，在顶层给这项查阅的 topic。仅描述可复用的查询方法。公开读数按时刻或日期分列时用字符串 \"topic\":\"series.hourly_readings\"，其他按实际目的用 kind.subject（kind 选 series/lookup/compare/detail/latest/summary，subject 是 2–40 个英文小写字母或下划线）。日期、地名和数值是临时参数，均不写入 topic。涉及私人资料、用户拒绝记忆或确认不了是否公开时才给 topic=false。previousSources 只作候选，不代替授权，优先当前要求并重新核对。"
     internal const val FIELD="appReadings"
     private const val LIMIT=8
-    private const val MAX_MOVES=6
+    private const val MAX_MOVES=12
     private const val LIFETIME=14L*86400000
     private val kinds=setOf("series","lookup","compare","detail","latest","summary")
     private const val EXACT="exact"
@@ -124,6 +211,20 @@ internal class AppReading private constructor(
       Tags(sign("app-reading-v1\n"+scope).also{require(tag.matches(it))})
     }.getOrNull()
 
+    // A parallel web task never supplies a phone target, a subject or an
+    // approval. There must be exactly one independent read-only app leg.
+    fun branch(steps:List<GoalStep>):GoalStep? =
+      steps.singleOrNull{it.tool!="search"}?.takeIf{
+        it.tool=="phone" && it.value=="inspect" && it.lookup==null
+      }
+
+    private fun readKey(key:String):Boolean {
+      val codes=key.split('|')
+      return SkillRecipes.valid(codes) && codes.count{it=="inspect"}==1 &&
+        codes.all{it in setOf("inspect","search","search.refine") || it.startsWith(":")} &&
+        ("search.refine" !in codes || "search" in codes)
+    }
+
     fun prepare(book:JSONObject,plan:GoalPlan,topic:String,app:String,version:Long,sign:(String)->String)=
       prepare(book,plan,topic,app,version,"",sign)
 
@@ -131,8 +232,8 @@ internal class AppReading private constructor(
                 sign:(String)->String):AppReading? {
       if(!enabled(book) || version<=0L || app.length>255 || !pkg.matches(app) || plan.tail!=null || plan.readTopicDeclined ||
         plan.imageAfterRead || plan.imageAfterSearch || plan.continues || plan.fromMemory || plan.messagePicker)return null
-      val step=plan.steps.singleOrNull()?:return null
-      if(step.tool!="phone" || step.value!="inspect" || step.target.isBlank() || step.lookup!=null ||
+      val step=branch(plan.steps)?:return null
+      if(step.target.isBlank() || plan.subject?.playback==true ||
         step.objective.isBlank() || step.contactDetail.isNotBlank() || step.coverage !in setOf("","single") ||
         !MemoryPolicy.mayLearn(step.objective,request))return null
       // A missing topic permits only a local equality check on a public
@@ -143,7 +244,7 @@ internal class AppReading private constructor(
         if(request.length !in 2..320 || !safeRepeat(request) || !safeRepeat(step.objective))return null
       }else if(kind !in kinds || !subject.matches(topic.substringAfter('.',"")) || "__" in topic)return null
       val recipe=MobileSkills.recipe(plan)
-      if(recipe.firstOrNull()!="inspect" || plan.format.isNotEmpty() && !SkillRecipes.format(plan.format))return null
+      if(!readKey(recipe.joinToString("|")) || plan.format.isNotEmpty() && !SkillRecipes.format(plan.format))return null
       val tags=tags(book,sign)?:return null
       val match=if(exact)tags.of("request",request) else tags.of("topic",topic)
       return AppReading(book.getString("scope"),book.optInt("revision"),tags,kind,match,
@@ -189,8 +290,7 @@ internal class AppReading private constructor(
 
     private fun eligible(book:JSONObject,owner:JSONObject):Boolean {
       val key=owner.optString("key")
-      if(owner.optBoolean("review") || key!="inspect" && !(key.startsWith("inspect|:") &&
-        SkillRecipes.format(key.removePrefix("inspect|:"))))return false
+      if(owner.optBoolean("review") || !readKey(key))return false
       return !owner.optBoolean("made") || MobileSkills.reusable(book,key.split('|'))!=null
     }
 
