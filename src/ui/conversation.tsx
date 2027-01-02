@@ -263,7 +263,7 @@ import {
   OlderHistorySkeleton,
   StreamEntryMotion,
   ThinkingOrb,
-  TopSyncBar,
+  ConversationSyncPill,
   useMotionActive,
 } from './chatLoading'
 import { TurnWorkLog } from './turnWorkLog'
@@ -3331,7 +3331,8 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
   const owner = bot ? chat?.title : thread && source(h, thread)
   const agent = formatAgentName(thread?.agent || chat?.agent)
   const runtimeLabel = shortModelLabel(chat?.model, bot ? formatAgentName(bot.agent) || agent : agent)
-  const showSyncBar = useDelayedFlag(loading && !!chat, 900)
+  const showSyncPill = useDelayedFlag(loading && !!chat, 160)
+  const showPausedPill = Boolean(!loading && !!error && !!chat)
   const showOfflineMeta = useDelayedFlag(h.status === 'offline' || h.status === 'connecting', 2000)
   const needsHostAction =
     h.status === 'login' || h.status === 'approval' || h.status === 'mismatch' || h.status === 'upgrade'
@@ -4346,14 +4347,18 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
           </Pressable>
         </View>
       )}
-      {!!error && (
+      {!!error && !chat && (
         <View style={{ paddingHorizontal: 16 + extraPad, paddingVertical: 6 }}>
           <Button label={error + ' · ' + t('重试', 'Retry')} variant="secondary" onPress={read} />
         </View>
       )}
       <View style={chatStyles.flex1} onLayout={handleContainerLayout}>
         <View style={chatStyles.flex1} onTouchStart={dock.leaveEditor}>
-          <TopSyncBar visible={showSyncBar} />
+          <ConversationSyncPill
+            visible={showSyncPill || showPausedPill}
+            paused={showPausedPill}
+            onRetry={showPausedPill ? read : undefined}
+          />
           <MissedAnchorBanner missed={missed} anchor={anchor} onRetry={timeline.retry} />
           <LiveTurnActivityContext.Provider value={turn.activity}>
             <ReplyFileHandlerContext.Provider value={setPreviewFile}>

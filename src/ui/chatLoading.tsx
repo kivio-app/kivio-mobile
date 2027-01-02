@@ -350,6 +350,157 @@ export const TopSyncBar = memo(function TopSyncBar({
   return <TopSyncBarInner visible={visible} inline={inline} onHidden={handleHidden} />
 })
 
+function ConversationSyncPillInner({
+  visible,
+  paused,
+  onRetry,
+  onHidden,
+}: {
+  visible: boolean
+  paused: boolean
+  onRetry?: () => void
+  onHidden: () => void
+}) {
+  const { c, dark, reduceMotion } = useKit()
+  const presence = usePresence(visible, reduceMotion, {
+    enterDuration: 200,
+    exitDuration: 150,
+    animateOnMount: true,
+  })
+
+  useEffect(() => {
+    if (!visible && !presence.mounted) onHidden()
+  }, [visible, presence.mounted, onHidden])
+
+  if (!presence.mounted) return null
+
+  const translateY = presence.progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-7, 0],
+  })
+  const scale = presence.progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.96, 1],
+  })
+
+  return (
+    <View
+      pointerEvents="box-none"
+      style={{
+        position: 'absolute',
+        top: 10,
+        left: 0,
+        right: 0,
+        zIndex: 18,
+        alignItems: 'center',
+      }}
+    >
+      <Animated.View
+        accessibilityRole="text"
+        accessibilityLiveRegion="polite"
+        style={[
+          styles.row,
+          {
+            height: 28,
+            paddingLeft: 9,
+            paddingRight: paused && onRetry ? 4 : 11,
+            gap: 7,
+            borderRadius: corners.pill,
+            borderCurve: 'continuous',
+            backgroundColor: dark ? 'rgba(28, 28, 32, 0.9)' : 'rgba(255, 255, 255, 0.92)',
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: paused ? c.danger : c.border,
+            shadowColor: '#000',
+            shadowOpacity: dark ? 0.36 : 0.11,
+            shadowRadius: 10,
+            shadowOffset: { width: 0, height: 3 },
+            elevation: 4,
+            opacity: presence.progress,
+            transform: reduceMotion ? undefined : [{ translateY }, { scale }],
+          },
+        ]}
+      >
+        {paused ? (
+          <View
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 4,
+              backgroundColor: c.danger,
+            }}
+          />
+        ) : (
+          <ThinkingOrb size={12} color={c.muted} />
+        )}
+        <Txt
+          kind="meta"
+          numberOfLines={1}
+          style={{
+            fontSize: 11.5,
+            lineHeight: 14,
+            fontWeight: '500',
+            color: c.text,
+          }}
+        >
+          {paused ? 'Sync paused' : 'Syncing…'}
+        </Txt>
+        {paused && onRetry && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Retry"
+            onPress={onRetry}
+            hitSlop={6}
+            style={({ pressed }) => ({
+              height: 20,
+              paddingHorizontal: 8,
+              borderRadius: corners.pill,
+              justifyContent: 'center',
+              alignItems: 'center',
+              backgroundColor: pressed ? c.hover : c.surface,
+            })}
+          >
+            <Txt
+              kind="meta"
+              numberOfLines={1}
+              style={{ fontSize: 11, lineHeight: 13, fontWeight: '600', color: c.text }}
+            >
+              Retry
+            </Txt>
+          </Pressable>
+        )}
+      </Animated.View>
+    </View>
+  )
+}
+
+/**
+ * Top-centered floating capsule pill (Style A: Minimal Arc) shown while a
+ * cached conversation refreshes in the background. Never shifts layout or
+ * blocks scrolling/reading cached messages underneath.
+ */
+export const ConversationSyncPill = memo(function ConversationSyncPill({
+  visible,
+  paused = false,
+  onRetry,
+}: {
+  visible: boolean
+  paused?: boolean
+  onRetry?: () => void
+}) {
+  const [mounted, setMounted] = useState(visible)
+  if (visible && !mounted) setMounted(true)
+  const handleHidden = useCallback(() => setMounted(false), [])
+  if (!mounted) return null
+  return (
+    <ConversationSyncPillInner
+      visible={visible}
+      paused={paused}
+      onRetry={onRetry}
+      onHidden={handleHidden}
+    />
+  )
+})
+
 function useSkeletonPulse(enabled: boolean): Animated.AnimatedInterpolation<number> | number {
   const active = useMotionActive(enabled)
   const [pulse] = useState(() => new Animated.Value(0))

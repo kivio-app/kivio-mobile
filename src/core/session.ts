@@ -1907,7 +1907,8 @@ export class Session {
         old = await preview.result
       const isVisible = () => load.viewing && this.viewing === cid && this.focus === cid
       const viewingNow = isVisible()
-      const unreadThread = viewingNow && this.state.threads.some((t) => t.id === cid && t.unread)
+      const threadRow = this.state.threads.find((t) => t.id === cid)
+      const unreadThread = viewingNow && Boolean(threadRow?.unread)
       const hasUnread = viewingNow && (
         unreadThread ||
         this.state.notices.some(
@@ -1918,7 +1919,12 @@ export class Session {
       // Older hosts support markViewed on a window read but do not implement
       // the separate chat_mark_conversation_viewed RPC for cached windows.
       const refreshUnread = unreadThread && this.state.capabilities.reportView !== true
-      if (old && !anchor && !force && !refreshUnread) {
+      // Skip a doomed incremental replay probe when the directory already knows
+      // this cached window has a new unread turn or started running remotely.
+      const skipStaleProbe = Boolean(
+        old && (unreadThread || (threadRow?.status === 'running' && !old.chat.runId)),
+      )
+      if (old && !anchor && !force && !refreshUnread && !skipStaleProbe) {
         const result = syncValue(await rpc('chat_sync_state', syncRequest(cid, old)), cid)
         // Paging may have committed a prefix during this sync. Only this
         // open can replace the source, and incoming events are buffered.
@@ -1932,9 +1938,24 @@ export class Session {
       // read once, never show a partially applied recovery or loop forever.
       for (let attempt = 0; !w && attempt < 2; attempt++) {
         const mark = isVisible()
-        const candidate = await this.readWindow(rpc, cid, anchor, mark)
-        if (mark) markedOnServer = true
-        const result = syncValue(await rpc('chat_sync_state', syncRequest(cid, candidate)), cid)
+        let candidate: Window
+        let result: ReturnType<typeof syncValue>
+        if (attempt === 0) {
+          // Run the initial window fetch and live protocol sync in parallel to
+          // cut a full WAN round-trip. If a concurrent write lands between them,
+          // recover() rejects the revision mismatch and attempt 1 retries sequentially.
+          const [windowResult, syncRaw] = await Promise.all([
+            this.readWindow(rpc, cid, anchor, mark),
+            rpc('chat_sync_state', syncRequest(cid)),
+          ])
+          if (mark) markedOnServer = true
+          candidate = windowResult
+          result = syncValue(syncRaw, cid)
+        } else {
+          candidate = await this.readWindow(rpc, cid, anchor, mark)
+          if (mark) markedOnServer = true
+          result = syncValue(await rpc('chat_sync_state', syncRequest(cid, candidate)), cid)
+        }
         if (recover(candidate, result)) {
           w = candidate
           if (this.live(g)) this.enrich(requests(result))
