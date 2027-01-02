@@ -25,7 +25,7 @@ import {
 } from 'lucide-react-native'
 import { mobile, type Host, type Task } from '../core'
 import { stage } from '../stage'
-import { TopSyncBar } from './chatLoading'
+import { BottomSyncPill } from './chatLoading'
 import { FocusablePressable as Pressable } from './gestures'
 import { ReservePaneSwipe } from './paneGesture'
 import {
@@ -391,7 +391,6 @@ export function Tasks({ history = false, fromPhone = false }: { history?: boolea
           </View>
         }
       />
-      <TopSyncBar inline visible={conn.anySyncBar} />
       {!history && (
         <Segments
           items={[t('定时任务', 'Schedules'), t('自动化', 'Automations')]}
@@ -409,6 +408,7 @@ export function Tasks({ history = false, fromPhone = false }: { history?: boolea
         ListEmptyComponent={listEmpty}
         renderItem={renderTaskItem}
       />
+      <BottomSyncPill visible={conn.anySyncBar} aboveDock={!history} />
     </>
   )
 }
@@ -588,7 +588,7 @@ function Plan({ host: h, task: x }: { host: Host; task: Task }) {
         onBack={back}
         right={<HostAction host={h} />}
       />
-      <TopSyncBar inline visible={conn.anySyncBar} />
+      <BottomSyncPill visible={conn.anySyncBar} />
       <FlatList
         data={list.data || []}
         keyboardShouldPersistTaps="handled"
@@ -864,7 +864,7 @@ function Run({ host: h, task: x, runId }: { host: Host; task: Task; runId: strin
         onBack={back}
         right={<HostAction host={h} />}
       />
-      <TopSyncBar inline visible={conn.anySyncBar} />
+      <BottomSyncPill visible={conn.anySyncBar} />
       <ScrollView
         contentContainerStyle={{ paddingHorizontal: 20 + extraPad, paddingVertical: 16, gap: 16 }}
         refreshControl={

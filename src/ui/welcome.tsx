@@ -11,7 +11,7 @@ import { PhoneAgentButton } from './phoneAgent'
 import { DevicesArt } from './devicesArt'
 import { useConnectionRefresh, useDiscovering } from './firstConnection'
 import { linkNotice, linkSetup } from './linkStatus'
-import { ShimmerLabel, ThinkingOrb, TopSyncBar, useMotionActive } from './chatLoading'
+import { ShimmerLabel, ThinkingOrb, useMotionActive } from './chatLoading'
 import { ConnectionStatus, machine, stamp, useAction, useDirectory, useFlow } from './flow'
 import { Button, EASE_OUT, Row, Sheet, SurfaceCard, Txt, styles, useKit } from './kit'
 
@@ -322,7 +322,6 @@ function AwaitingAccess() {
         </Txt>
       </View>
       <SurfaceCard>
-        <TopSyncBar inline visible={anyConnecting} />
         {hosts.map((host, index) => (
           <Row
             key={host.key}

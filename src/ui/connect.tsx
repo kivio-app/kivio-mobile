@@ -68,7 +68,7 @@ import { stage } from '../stage'
 import { mobile, type Host } from '../core'
 import { afterRemovingRoute, defaultPlace } from './phonePlaces'
 import { platform } from './catalog'
-import { ShimmerLabel, ThinkingOrb, TopSyncBar, useMotionActive } from './chatLoading'
+import { BottomSyncPill, ShimmerLabel, ThinkingOrb, useMotionActive } from './chatLoading'
 import { formatElapsed, useSecondClock } from './motionClock'
 import { GitHubMark, GoogleMark } from './glyphs'
 import { ApprovalSteps, CopyCodeButton } from './welcome'
@@ -1881,7 +1881,7 @@ export function DeviceDetails({ host: h }: { host: Host }) {
     <>
       {resources.panel}
       <Header title={t('电脑详情', 'Computer details')} onBack={back} />
-      <TopSyncBar inline visible={h.status === 'connecting'} />
+      <BottomSyncPill visible={h.status === 'connecting'} label="Connecting…" />
       <ScrollView contentContainerStyle={[layout.settings, { paddingTop: 16, paddingBottom: 56 }]}>
         <View style={layout.group}>
           <SurfaceCard style={{ padding: 16, gap: 12 }}>

@@ -470,19 +470,6 @@ function sameComposerProps(prev: ComposerProps, next: ComposerProps) {
   )
 }
 
-function useDelayedFlag(active: boolean, delayMs: number): boolean {
-  const [shown, setShown] = useState(false)
-  useEffect(() => {
-    if (!active) {
-      setShown(false)
-      return
-    }
-    const timer = setTimeout(() => setShown(true), delayMs)
-    return () => clearTimeout(timer)
-  }, [active, delayMs])
-  return active && shown
-}
-
 export const Composer = memo(function Composer({
   host: h,
   id,
@@ -895,7 +882,6 @@ export const Composer = memo(function Composer({
     running && !stopping && mobile.steer && canInjectFollowUp(chat?.agentId, { uploads, skillId: skill?.id }),
   )
   const guideDefault = canGuide && settings.followUp === 'guide'
-  const showOfflineNotice = useDelayedFlag(offline, 2200)
   const canQueueWhileRunning =
     Boolean(onQueueFollowUp) &&
     h.writable &&
@@ -1833,13 +1819,6 @@ export const Composer = memo(function Composer({
             <X size={16} color={c.secondary} />
           </Pressable>
         </View>
-      )}
-      {showOfflineNotice && plain && !paused && (
-        <Txt kind="meta" style={{ paddingHorizontal: 8 }}>
-          {queued && eligible
-            ? t('已离线 · 短暂断线自动补发，重启后需确认', 'Offline · Retries briefly. Review after restart.')
-            : t('当前离线 · 草稿已保存在本机', 'Offline · Draft saved on device')}
-        </Txt>
       )}
       {!offline && !h.writable && (
         <Txt kind="meta" numberOfLines={1} ellipsizeMode="tail" style={{ paddingHorizontal: 8 }}>

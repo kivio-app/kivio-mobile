@@ -47,7 +47,7 @@ import { formatAgentName } from '../core/decode'
 import { observeEscape } from '../system'
 import { HtmlCardWebView } from './richMedia'
 import { useOptimisticHosts, useStabilizedConnections } from './useLocalStability'
-import { TopSyncBar } from './chatLoading'
+import { BottomSyncPill } from './chatLoading'
 import { useKeyboardOpen } from './keyboardView'
 import { useScreenFocused } from './motionClock'
 import { AnchorPopup } from './phoneMotion'
@@ -680,10 +680,6 @@ export function Bots({
           </View>
         }
       />
-      <TopSyncBar
-        inline
-        visible={scopedHosts.some((h) => conn.displayFor(h).showSyncBar)}
-      />
       <DirectoryList
         reselectTab="Bots"
         filter={JSON.stringify([hostFilter, query])}
@@ -693,6 +689,10 @@ export function Bots({
         ListHeaderComponent={listHeader}
         ListEmptyComponent={listEmpty}
         renderItem={renderBotItem}
+      />
+      <BottomSyncPill
+        visible={scopedHosts.some((h) => conn.displayFor(h).showSyncBar)}
+        aboveDock
       />
     </>
   )
@@ -1072,7 +1072,7 @@ export function BotDetails({ host: h, id }: { host: Host; id: string }) {
         onBack={flow.back}
         right={<HostAction host={h} />}
       />
-      <TopSyncBar inline visible={conn.anySyncBar} />
+      <BottomSyncPill visible={conn.anySyncBar} />
       <FlatList
         data={threads}
         contentContainerStyle={{ paddingBottom: 28 + insets.bottom, paddingHorizontal: extraPad }}
@@ -1554,7 +1554,7 @@ export function BotItemView({ host: h, botId, id }: { host: Host; botId: string;
         subtitle={join(h.label, name, conn.quietFreshness(h, t))}
         right={<HostAction host={h} />}
       />
-      <TopSyncBar inline visible={conn.anySyncBar} />
+      <BottomSyncPill visible={conn.anySyncBar} />
       <ScrollView
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={[

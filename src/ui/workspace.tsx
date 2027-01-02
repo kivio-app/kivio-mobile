@@ -37,7 +37,7 @@ import {
   type DismissWaiter,
 } from './attachmentFlow'
 import { encodeLocalPickedAssets, pickAttachmentFiles } from './composer'
-import { TopSyncBar } from './chatLoading'
+import { BottomSyncPill } from './chatLoading'
 import { RuntimePickerSheet } from './conversationWorkState'
 import { ComputerChatHeader, ComputerEditorRow, useComputerDock, useComputerRuntime } from './computerChat'
 import { ComposerHint } from './composerHint'
@@ -725,7 +725,6 @@ export function Workspace({ choose = false, filter, draftTicket }: { choose?: bo
           </View>
         }
       />
-      <TopSyncBar inline visible={conn.anySyncBar} />
       <Segments
         items={[...(!choose ? [t('最近', 'Recent')] : []), t('集', 'Sets'), t('项目', 'Projects')]}
         index={(index === 0 ? 0 : 3 - index) - Number(choose)}
@@ -778,6 +777,7 @@ export function Workspace({ choose = false, filter, draftTicket }: { choose?: bo
         ListFooterComponent={listFooter}
         ListEmptyComponent={listEmpty}
       />
+      <BottomSyncPill visible={conn.anySyncBar} aboveDock={!choose} />
       {creation && (
         <CreateProject
           target={creation}

@@ -25,7 +25,7 @@ import { matchesTerms, searchTerms } from './filters'
 import { FocusablePressable as Pressable } from './gestures'
 import { mobile, type Bot, type Host } from '../core'
 import { deviceIdentityKey, matchesDeviceFilter } from '../core/devices'
-import { TopSyncBar } from './chatLoading'
+import { BottomSyncPill } from './chatLoading'
 import { pluralEn } from './motion'
 import {
   Avatar,
@@ -1217,7 +1217,6 @@ export function Home() {
           )
         }
       />
-      <TopSyncBar inline visible={!setup && conn.anySyncBar} />
       <View style={{ flex: 1 }}>
         <ChangedActivityPill visible={changedVisible} onPress={handleJumpTop} />
         {setup ? (
@@ -1252,6 +1251,7 @@ export function Home() {
           />
         )}
       </View>
+      <BottomSyncPill visible={!setup && conn.anySyncBar} aboveDock />
 
       {hostSheet && (
         <Sheet title={t('电脑与视图', 'Computers & views')} close={() => setHostSheet(false)}>

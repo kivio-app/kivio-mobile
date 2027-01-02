@@ -117,7 +117,6 @@ import {
   HostAction,
   Loading,
   RunStatus,
-  freshness,
   join,
   problem,
   source,
@@ -3332,16 +3331,34 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
   const agent = formatAgentName(thread?.agent || chat?.agent)
   const runtimeLabel = shortModelLabel(chat?.model, bot ? formatAgentName(bot.agent) || agent : agent)
   const showSyncPill = useDelayedFlag(loading && !!chat, 160)
-  const showPausedPill = Boolean(!loading && !!error && !!chat)
-  const showOfflineMeta = useDelayedFlag(h.status === 'offline' || h.status === 'connecting', 2000)
+  const showConnectingPill = useDelayedFlag(h.status === 'connecting' && !!chat, 160)
+  const showOfflinePill = useDelayedFlag(h.status === 'offline' && !!chat, 800)
+  const showPausedPill = Boolean(!loading && !!error)
   const needsHostAction =
     h.status === 'login' || h.status === 'approval' || h.status === 'mismatch' || h.status === 'upgrade'
-  const stale =
-    h.status === 'online'
-      ? undefined
-      : needsHostAction || showOfflineMeta
-        ? freshness(h, t)
-        : undefined
+  const pill = useMemo(() => {
+    if (showOfflinePill) {
+      return {
+        label: 'Offline',
+        tone: 'warning' as const,
+        actionLabel: 'Reconnect',
+        onAction: () => {
+          void mobile.refresh()
+          void read()
+        },
+      }
+    }
+    if (showConnectingPill) {
+      return { label: 'Connecting…', tone: 'sync' as const }
+    }
+    if (showPausedPill) {
+      return { label: 'Sync paused', tone: 'danger' as const, actionLabel: 'Retry', onAction: read }
+    }
+    if (showSyncPill) {
+      return { label: 'Syncing…', tone: 'sync' as const }
+    }
+    return null
+  }, [read, showConnectingPill, showOfflinePill, showPausedPill, showSyncPill])
   const tools = useCallback(
     (initial: 'files' | 'diff' | 'terminal' | 'output' | 'preview') => {
       show(false)
@@ -4271,7 +4288,6 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     <>
       <ComputerChatHeader
         title={title}
-        status={stale}
         onBack={flow.back}
         onTitle={openDetails}
         model={chat?.model || runtimeLabel || agent || t('默认模型','Default model')}
@@ -4347,17 +4363,14 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
           </Pressable>
         </View>
       )}
-      {!!error && !chat && (
-        <View style={{ paddingHorizontal: 16 + extraPad, paddingVertical: 6 }}>
-          <Button label={error + ' · ' + t('重试', 'Retry')} variant="secondary" onPress={read} />
-        </View>
-      )}
       <View style={chatStyles.flex1} onLayout={handleContainerLayout}>
         <View style={chatStyles.flex1} onTouchStart={dock.leaveEditor}>
           <ConversationSyncPill
-            visible={showSyncPill || showPausedPill}
-            paused={showPausedPill}
-            onRetry={showPausedPill ? read : undefined}
+            visible={Boolean(pill)}
+            label={pill?.label}
+            tone={pill?.tone}
+            actionLabel={pill?.actionLabel}
+            onAction={pill?.onAction}
           />
           <MissedAnchorBanner missed={missed} anchor={anchor} onRetry={timeline.retry} />
           <LiveTurnActivityContext.Provider value={turn.activity}>

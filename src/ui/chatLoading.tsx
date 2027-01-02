@@ -1,7 +1,8 @@
 import { corners } from './corners'
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Animated, Easing, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
-import Svg, { Circle, Defs, LinearGradient, Rect, Stop } from 'react-native-svg'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Animated, Easing, ScrollView, StyleSheet, View } from 'react-native'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import Svg, { Circle } from 'react-native-svg'
 import { ChevronRight, Sparkles } from 'lucide-react-native'
 import { FocusablePressable as Pressable } from './gestures'
 import {
@@ -13,6 +14,7 @@ import {
   styles,
   useDelayed,
   useKit,
+  useLayoutMetrics,
   usePresence,
   useRotation,
   useScalePress,
@@ -221,144 +223,25 @@ export const ShimmerLabel = memo(function ShimmerLabel({
   )
 })
 
-function TopSyncBarInner({
+export type SyncPillTone = 'sync' | 'warning' | 'danger'
+
+function SyncStatusPillInner({
   visible,
-  inline,
+  label,
+  tone,
+  actionLabel,
+  onAction,
+  placement,
+  bottomOffset = 16,
   onHidden,
 }: {
   visible: boolean
-  inline: boolean
-  onHidden: () => void
-}) {
-  const { c, reduceMotion } = useKit()
-  const { width } = useWindowDimensions()
-  const uid = useId()
-  const presence = usePresence(visible, reduceMotion)
-  const active = useMotionActive(presence.mounted && visible)
-  const [slide] = useState(() => new Animated.Value(0))
-  const barWidth = Math.max(112, Math.min(180, Math.round(width * 0.38)))
-  const translateX = useMemo(
-    () =>
-      slide.interpolate({
-        inputRange: [0, 1],
-        outputRange: [-barWidth, Math.max(width, 320)],
-      }),
-    [slide, barWidth, width],
-  )
-
-  useEffect(() => {
-    if (!visible && !presence.mounted) {
-      onHidden()
-    }
-  }, [visible, presence.mounted, onHidden])
-
-  useEffect(() => {
-    if (!active) {
-      slide.setValue(0)
-      return
-    }
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(slide, {
-          toValue: 1,
-          duration: 1180,
-          easing: Easing.inOut(Easing.cubic),
-          useNativeDriver: true,
-          isInteraction: false,
-        }),
-        Animated.timing(slide, {
-          toValue: 0,
-          duration: 0,
-          useNativeDriver: true,
-          isInteraction: false,
-        }),
-        Animated.delay(160),
-      ]),
-    )
-    loop.start()
-    return () => loop.stop()
-  }, [active, slide])
-
-  if (!presence.mounted) return null
-
-  const bar = (
-    <Animated.View
-      pointerEvents="none"
-      style={{
-        position: 'absolute',
-        top: 0,
-        left: 0,
-        right: 0,
-        zIndex: 12,
-        height: 2,
-        overflow: 'hidden',
-        opacity: presence.progress,
-      }}
-    >
-      <Animated.View
-        style={{
-          height: 2,
-          width: barWidth,
-          transform: [{ translateX }],
-        }}
-      >
-        <Svg width={barWidth} height={2} viewBox={`0 0 ${barWidth} 2`} accessible={false}>
-          <Defs>
-            <LinearGradient id={`sync-${uid}`} x1="0%" y1="0%" x2="100%" y2="0%">
-              <Stop offset="0%" stopColor={c.accent} stopOpacity="0" />
-              <Stop offset="50%" stopColor={c.accent} stopOpacity="0.9" />
-              <Stop offset="100%" stopColor={c.accent} stopOpacity="0" />
-            </LinearGradient>
-          </Defs>
-          <Rect x="0" y="0" width={barWidth} height={2} fill={`url(#sync-${uid})`} />
-        </Svg>
-      </Animated.View>
-    </Animated.View>
-  )
-
-  if (!inline) return bar
-
-  // Zero-height anchor lets callers place <TopSyncBar inline /> between <Header />
-  // and a ScrollView without shifting layout by even 1px.
-  return (
-    <View
-      pointerEvents="none"
-      style={{ height: 0, width: '100%', zIndex: 12, overflow: 'visible' }}
-    >
-      {bar}
-    </View>
-  )
-}
-
-/**
- * Zero-height feathered hairline sweep overlaid along the top edge of a view
- * while refreshing or reconnecting. Never occupies layout height (even in
- * `inline` mode) so content below never jumps when syncing starts or finishes.
- * Short-circuits with zero listeners/animations when hidden.
- */
-export const TopSyncBar = memo(function TopSyncBar({
-  visible,
-  inline = false,
-}: {
-  visible: boolean
-  inline?: boolean
-}) {
-  const [mounted, setMounted] = useState(visible)
-  if (visible && !mounted) setMounted(true)
-  const handleHidden = useCallback(() => setMounted(false), [])
-  if (!mounted) return null
-  return <TopSyncBarInner visible={visible} inline={inline} onHidden={handleHidden} />
-})
-
-function ConversationSyncPillInner({
-  visible,
-  paused,
-  onRetry,
-  onHidden,
-}: {
-  visible: boolean
-  paused: boolean
-  onRetry?: () => void
+  label: string
+  tone: SyncPillTone
+  actionLabel?: string
+  onAction?: () => void
+  placement: 'top' | 'bottom'
+  bottomOffset?: number
   onHidden: () => void
 }) {
   const { c, dark, reduceMotion } = useKit()
@@ -376,22 +259,25 @@ function ConversationSyncPillInner({
 
   const translateY = presence.progress.interpolate({
     inputRange: [0, 1],
-    outputRange: [-7, 0],
+    outputRange: [placement === 'top' ? -8 : 10, 0],
   })
   const scale = presence.progress.interpolate({
     inputRange: [0, 1],
-    outputRange: [0.96, 1],
+    outputRange: [0.95, 1],
   })
+  const hasAction = Boolean(actionLabel && onAction)
+  const borderColor =
+    tone === 'danger' ? c.danger : tone === 'warning' ? c.warning : c.border
 
   return (
     <View
       pointerEvents="box-none"
       style={{
         position: 'absolute',
-        top: 10,
+        ...(placement === 'top' ? { top: 10 } : { bottom: bottomOffset }),
         left: 0,
         right: 0,
-        zIndex: 18,
+        zIndex: 20,
         alignItems: 'center',
       }}
     >
@@ -401,70 +287,70 @@ function ConversationSyncPillInner({
         style={[
           styles.row,
           {
-            height: 28,
-            paddingLeft: 9,
-            paddingRight: paused && onRetry ? 4 : 11,
-            gap: 7,
+            height: 32,
+            paddingLeft: 11,
+            paddingRight: hasAction ? 4 : 13,
+            gap: 8,
             borderRadius: corners.pill,
             borderCurve: 'continuous',
-            backgroundColor: dark ? 'rgba(28, 28, 32, 0.9)' : 'rgba(255, 255, 255, 0.92)',
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: paused ? c.danger : c.border,
+            backgroundColor: dark ? c.surface : c.elevated,
+            borderWidth: 1,
+            borderColor,
             shadowColor: '#000',
-            shadowOpacity: dark ? 0.36 : 0.11,
-            shadowRadius: 10,
-            shadowOffset: { width: 0, height: 3 },
-            elevation: 4,
+            shadowOpacity: dark ? 0.42 : 0.1,
+            shadowRadius: 12,
+            shadowOffset: { width: 0, height: 4 },
+            elevation: 6,
             opacity: presence.progress,
             transform: reduceMotion ? undefined : [{ translateY }, { scale }],
           },
         ]}
       >
-        {paused ? (
+        {tone === 'sync' ? (
+          <ThinkingOrb size={13} color={c.muted} />
+        ) : (
           <View
             style={{
               width: 7,
               height: 7,
               borderRadius: 4,
-              backgroundColor: c.danger,
+              backgroundColor: tone === 'danger' ? c.danger : c.warning,
             }}
           />
-        ) : (
-          <ThinkingOrb size={12} color={c.muted} />
         )}
         <Txt
           kind="meta"
           numberOfLines={1}
           style={{
-            fontSize: 11.5,
-            lineHeight: 14,
-            fontWeight: '500',
+            fontSize: 12,
+            lineHeight: 15,
+            fontWeight: '600',
             color: c.text,
           }}
         >
-          {paused ? 'Sync paused' : 'Syncing…'}
+          {label}
         </Txt>
-        {paused && onRetry && (
+        {hasAction && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Retry"
-            onPress={onRetry}
+            accessibilityLabel={actionLabel}
+            onPress={onAction}
             hitSlop={6}
             style={({ pressed }) => ({
-              height: 20,
-              paddingHorizontal: 8,
+              height: 22,
+              paddingHorizontal: 9,
               borderRadius: corners.pill,
               justifyContent: 'center',
               alignItems: 'center',
-              backgroundColor: pressed ? c.hover : c.surface,
+              backgroundColor: pressed ? c.hover : dark ? c.hover : c.surface,
             })}
           >
             <Txt
               kind="meta"
               numberOfLines={1}
-              style={{ fontSize: 11, lineHeight: 13, fontWeight: '600', color: c.text }}
+              style={{ fontSize: 11.5, lineHeight: 14, fontWeight: '600', color: c.text }}
             >
-              Retry
+              {actionLabel}
             </Txt>
           </Pressable>
         )}
@@ -474,28 +360,82 @@ function ConversationSyncPillInner({
 }
 
 /**
- * Top-centered floating capsule pill (Style A: Minimal Arc) shown while a
- * cached conversation refreshes in the background. Never shifts layout or
- * blocks scrolling/reading cached messages underneath.
+ * Top-centered solid floating capsule pill for conversation sync and connection states.
+ * Never shifts layout or blocks scrolling/reading cached messages underneath.
  */
 export const ConversationSyncPill = memo(function ConversationSyncPill({
   visible,
+  label,
+  tone,
   paused = false,
+  actionLabel,
+  onAction,
   onRetry,
 }: {
   visible: boolean
+  label?: string
+  tone?: SyncPillTone
   paused?: boolean
+  actionLabel?: string
+  onAction?: () => void
   onRetry?: () => void
 }) {
   const [mounted, setMounted] = useState(visible)
   if (visible && !mounted) setMounted(true)
   const handleHidden = useCallback(() => setMounted(false), [])
   if (!mounted) return null
+  const resolvedTone: SyncPillTone = tone ?? (paused ? 'danger' : 'sync')
+  const resolvedLabel = label ?? (paused ? 'Sync paused' : 'Syncing…')
+  const resolvedAction = onAction ?? onRetry
+  const resolvedActionLabel = actionLabel ?? (resolvedAction ? 'Retry' : undefined)
   return (
-    <ConversationSyncPillInner
+    <SyncStatusPillInner
       visible={visible}
-      paused={paused}
-      onRetry={onRetry}
+      label={resolvedLabel}
+      tone={resolvedTone}
+      actionLabel={resolvedActionLabel}
+      onAction={resolvedAction}
+      placement="top"
+      onHidden={handleHidden}
+    />
+  )
+})
+
+/**
+ * Bottom-centered solid floating capsule pill for list/detail screen sync & reconnect states.
+ * Sits cleanly above the floating tab dock (when `aboveDock` is true) or safe-area bottom inset.
+ */
+export const BottomSyncPill = memo(function BottomSyncPill({
+  visible,
+  label = 'Syncing…',
+  tone = 'sync',
+  aboveDock = false,
+  actionLabel,
+  onAction,
+}: {
+  visible: boolean
+  label?: string
+  tone?: SyncPillTone
+  aboveDock?: boolean
+  actionLabel?: string
+  onAction?: () => void
+}) {
+  const insets = useSafeAreaInsets()
+  const { rail } = useLayoutMetrics()
+  const [mounted, setMounted] = useState(visible)
+  if (visible && !mounted) setMounted(true)
+  const handleHidden = useCallback(() => setMounted(false), [])
+  if (!mounted) return null
+  const bottomOffset = (aboveDock && !rail ? 86 : 16) + insets.bottom
+  return (
+    <SyncStatusPillInner
+      visible={visible}
+      label={label}
+      tone={tone}
+      actionLabel={actionLabel}
+      onAction={onAction}
+      placement="bottom"
+      bottomOffset={bottomOffset}
       onHidden={handleHidden}
     />
   )
