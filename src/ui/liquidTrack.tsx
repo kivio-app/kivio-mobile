@@ -1,296 +1,110 @@
-import { corners } from './corners'
-import React, { useId, useLayoutEffect, useRef, useState } from 'react'
-import { processColor, type ViewProps, StyleSheet, View } from 'react-native'
-import { requireNativeViewManager } from 'expo-modules-core'
-import { phone } from '../../modules/kivio-agent'
-import Svg, {
-  Ellipse,
-  Circle,
-  ClipPath,
-  Defs,
-  G,
-  LinearGradient,
-  Path,
-  RadialGradient,
-  Rect,
-  Stop,
-} from 'react-native-svg'
-import { mix } from './desktopPalette'
-import { EffortMotion, center, glints, crest, liquidPath, pad, type WaterTarget } from './liquidMotion'
+import React, { memo, useEffect, useId, useLayoutEffect, useState } from 'react'
+import { Animated, StyleSheet, View } from 'react-native'
+import { Infinity as InfinityIcon } from 'lucide-react-native'
+import Svg, { Defs, Ellipse, LinearGradient, RadialGradient, Rect, Stop } from 'react-native-svg'
+import { effortPaint, mix } from './desktopPalette'
+import { EffortLens } from './effortLens'
+import { EffortMaterial } from './effortMaterial'
 import { useKit } from './kit'
-import { effortThumb } from './phoneSelection'
+import { useAppActive, useScreenFocused } from './motionClock'
+import { effortThumb as inset } from './phoneSelection'
 
-const hues: Record<string, readonly [string, string, string]> = {
-  L: ['#71eacd', '#13b798', '#008ca0'],
-  M: ['#83d9ff', '#398aff', '#3453e9'],
-  H: ['#6dc6ff', '#8665ff', '#9b37e2'],
-  XH: ['#ad83ff', '#ca56e7', '#e52b96'],
-  MAX: ['#ffd369', '#ff972b', '#fe5171'],
-  ULT: ['#fa77bc', '#ec367c', '#9850ef'],
-  '∞': ['#9473e8', '#ba76eb', '#ab4bad'],
-}
-const NativeTrack = phone
-  ? requireNativeViewManager<
-      ViewProps & {
-        waterPalette: string
-        waterPosition: number
-        waterHeld: boolean
-        waterBurst: number
-        waterReduced: boolean
-      }
-    >('KivioAgent', 'PhoneLiquid')
-  : null
-type TrackProps = WaterTarget & { width: number; code: string; count: number }
-function useTrackColors(code: string) {
-  const { c, dark } = useKit()
-  const palette = Object.prototype.hasOwnProperty.call(hues, code)
-    ? hues[code]
-    : ['#91beed', '#7592ce', '#697ace']
-  const [first, mid, lastHue] = palette.map((color) => (dark ? mix(color, c.bg, 0.14) : color))
-  return { first, mid, lastHue, inactive: mix(c.elevated, c.text, dark ? 0.14 : 0.095), c, dark }
-}
-export const LiquidTrack = React.memo(function LiquidTrack(props: TrackProps) {
-  const { first, mid, lastHue, inactive, c, dark } = useTrackColors(props.code)
-  if (!NativeTrack) return <PortableTrack {...props} />
-  const colors = JSON.stringify([
-    ...[first, mid, lastHue, inactive, c.muted, c.text].map((v) => processColor(v)),
-    props.code === 'D',
-    props.count,
-    dark,
-  ])
+const lens = 27
+const radius = 11.15
+const height = radius * 2
+
+// Static fallback while the desktop canvas is starting or GPU support is unavailable.
+const Pigment = memo(function Pigment({ width: span, level }: { width: number; level: string }) {
+  const id = useId().replace(/[^a-zA-Z0-9]/g, '')
+  const paint = effortPaint(level)
   return (
-    <View pointerEvents="none" style={StyleSheet.absoluteFill} importantForAccessibility="no-hide-descendants">
-      <NativeTrack
-        waterPalette={colors}
-        waterPosition={props.ratio}
-        waterHeld={props.held}
-        waterBurst={props.burst}
-        waterReduced={props.reduced}
-        style={{
-          position: 'absolute',
-          left: -pad,
-          right: -pad,
-          top: '50%',
-          height: 2 * center,
-          marginTop: -center,
-        }}
-      />
-    </View>
-  )
-})
-const PortableTrack = React.memo(function PortableTrack(
-  props: WaterTarget & { width: number; code: string; count: number },
-) {
-  const { width: w, code, count } = props
-  const { first, mid, lastHue, inactive, c, dark } = useTrackColors(code)
-  const id = 'liquid' + useId().replace(/[^a-z0-9]/gi, '')
-  const [motion] = useState(() => new EffortMotion(props))
-  const [frame, draw] = useState(() => motion.frame(props, 0))
-  const latest = useRef(props)
-  const raf = useRef<number | undefined>(undefined)
-  const last = useRef(-100)
-  useLayoutEffect(() => {
-    latest.current = props
-    if (raf.current !== undefined) return
-    const tick = (now: number) => {
-      const f = motion.frame(latest.current, now)
-      // Limit decorative idle shimmer, but keep direct manipulation at refresh rate.
-      if (
-        !f.moving ||
-        latest.current.held ||
-        f.splash < 1 ||
-        Math.abs(f.ratio - latest.current.ratio) > 0.0001 ||
-        now - last.current >= 40
-      ) {
-        last.current = now
-        draw(f)
-      }
-      raf.current = f.moving ? requestAnimationFrame(tick) : undefined
-    }
-    raf.current = requestAnimationFrame(tick)
-  }, [props, motion])
-  useLayoutEffect(
-    () => () => {
-      if (raf.current !== undefined) cancelAnimationFrame(raf.current)
-      raf.current = undefined
-    },
-    [],
-  )
-  if (w < 1) return null
-  const travel = Math.max(0, w - effortThumb * 2)
-  const at = effortThumb + travel * frame.ratio
-  const paint = (type: string) => 'url(#' + id + type + ')'
-  const wake = liquidPath(w, at, frame, 0),
-    back = liquidPath(w, at, frame, 1)
-  const fx = glints(w, frame)
-  const blast = frame.splash
-  const pulse = 1 - Math.pow(1 - blast, 3)
-  const automatic = code === 'D'
-  const end = automatic ? w : Math.min(w, at + 16)
-  const glisten = at - 18 - ((frame.phase * 0.65) % 1) * (at + 25)
-  return (
-    <View
-      pointerEvents="none"
-      style={StyleSheet.absoluteFill}
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-    >
-      <View
-        style={{
-          position: 'absolute',
-          top: '50%',
-          marginTop: -13,
-          left: 2,
-          right: 2,
-          height: 26,
-          borderRadius: corners.pill,
-          backgroundColor: inactive,
-          boxShadow: '0 2px 7px rgba(14,24,48,0.085)',
-        }}
-      />
-      <Svg
-        width={w + 2 * pad}
-        height={2 * center}
-        style={{ position: 'absolute', top: '50%', marginTop: -center, left: -pad }}
-      >
+      <Svg width={span} height={height}>
         <Defs>
-          <LinearGradient id={id + 'liquid'} x1="0%" y1="0%" x2="100%" y2="0%">
-            <Stop offset="0" stopColor={first} />
-            <Stop offset=".61" stopColor={mid} />
-            <Stop offset="1" stopColor={lastHue} />
+          <LinearGradient id={id + 'band'} x1="0%" x2="93%" y1="30%" y2="70%">
+            <Stop offset="0" stopColor={paint.depth} />
+            <Stop offset="0.55" stopColor={paint.base} />
+            <Stop offset="1" stopColor={paint.tint} />
           </LinearGradient>
-          <LinearGradient id={id + 'shine'} x1="0%" y1="0%" x2="0%" y2="100%">
-            <Stop offset="0" stopColor="#19173f" stopOpacity={dark ? 0.19 : 0.07} />
-            <Stop offset=".16" stopColor="#fff" stopOpacity={0.18} />
-            <Stop offset=".55" stopColor="#fff" stopOpacity={0.01} />
-            <Stop offset=".86" stopColor="#1e0d44" stopOpacity={0.085} />
-            <Stop offset="1" stopColor="#fff" stopOpacity={0.25} />
-          </LinearGradient>
-          <RadialGradient id={id + 'light'} cx="50%" cy="50%" rx="50%" ry="50%">
-            <Stop offset="0" stopColor="#ffffff" stopOpacity={0.46} />
-            <Stop offset="1" stopColor="#ffffff" stopOpacity={0} />
+          <RadialGradient id={id + 'cloud'} cx="50%" cy="50%" rx="50%" ry="50%">
+            <Stop offset="0" stopColor={paint.glow} stopOpacity={0.92} />
+            <Stop offset="0.38" stopColor={paint.tint} stopOpacity={0.72} />
+            <Stop offset="1" stopColor={paint.tint} stopOpacity={0} />
           </RadialGradient>
-          <ClipPath id={id + 'water'}>
-            <Rect x={0} y={-15} width={end} height={30} rx={15} />
-          </ClipPath>
         </Defs>
-        <G x={pad} y={center}>
-          <Rect x={0} y={-15} width={w} height={30} rx={15} fill={inactive} />
-          <G clipPath={paint('water')} opacity={automatic ? (dark ? 0.48 : 0.29) : 1}>
-            <Rect x={0} y={-15} width={end} height={30} rx={15} fill={paint('liquid')} opacity={0.48} />
-            <Path d={back + 'L' + w + ' 16H0Z'} fill={paint('liquid')} opacity={0.67} />
-            <Path d={wake + 'L' + w + ' 16H0Z'} fill={paint('liquid')} />
-            <Path d={wake} stroke="#fff" strokeWidth={0.9} opacity={0.55 * frame.air} fill="none" />
-            <Path d={back} stroke="#fff" strokeWidth={0.6} opacity={0.4 * frame.air} fill="none" />
-            <Circle cx={glisten} cy={2} r={30} fill={paint('light')} />
-            {blast < 1 && (
-              <Ellipse
-                cx={end * (1 - pulse)}
-                cy={0}
-                rx={42}
-                ry={22}
-                fill={paint('light')}
-                opacity={0.96 * (1 - blast)}
-              />
-            )}
-            <Path d={fx.drops} fill="#fff" opacity={0.58} />
-            <Path d={fx.lights} fill="#fff" opacity={0.96} />
-          </G>
-          <Rect
-            x={0}
-            y={-15}
-            width={w}
-            height={30}
-            rx={15}
-            fill={paint('shine')}
-            stroke={c.text}
-            strokeOpacity={dark ? 0.13 : 0.06}
-            strokeWidth={0.75}
-          />
-          {Array.from({ length: count }, (_, i) => {
-            const x = count === 1 ? w - effortThumb : effortThumb + (travel * i) / Math.max(1, count - 1)
-            return (
-              <Circle
-                key={i}
-                cx={x}
-                cy={0}
-                r={2.22}
-                fill={x <= at ? '#fff' : c.muted}
-                opacity={x <= at ? 0.95 : 0.52}
-              />
-            )
-          })}
-          {blast < 1 && (
-            <>
-              <Circle
-                cx={w - 16}
-                cy={0}
-                r={15 + pulse * 17}
-                stroke={mid}
-                strokeOpacity={0.65 * (1 - pulse)}
-                fill="none"
-                strokeWidth={2.5 - 2 * pulse}
-              />
-              {crest(w, blast).map(({ i, x, y, r, neck, body, light }) => {
-                const hue = i % 2 === 0 ? mid : lastHue
-                return (
-                  <G key={i}>
-                    {!!body && <Path d={body} fill={hue} opacity={neck * 0.86} />}
-                    {!!light && (
-                      <Path
-                        d={light}
-                        fill="none"
-                        stroke="#fff"
-                        strokeWidth={neck * 1.15}
-                        opacity={neck * 0.63}
-                      />
-                    )}
-                    <Circle cx={x} cy={y} r={r} fill={hue} opacity={0.94} />
-                    <Circle cx={x - r * 0.28} cy={y - r * 0.28} r={r * 0.42} fill="#fff" opacity={0.89} />
-                  </G>
-                )
-              })}
-              <Path d={fx.tinted} fill={lastHue} />
-              <Path d={fx.bright} fill="#fff" opacity={0.87} />
-              <Path d={fx.sparkles} fill={mid} stroke={first} strokeWidth={0.6} />
-            </>
-          )}
-        </G>
+        <Rect width={span} height={height} fill={'url(#' + id + 'band)'} />
+        <Ellipse cx="25%" cy="98%" rx="32%" ry="88%" fill={'url(#' + id + 'cloud)'} />
+        <Ellipse cx="59%" cy="5%" rx="30%" ry="90%" fill={'url(#' + id + 'cloud)'} />
+        <Ellipse cx="85%" cy="90%" rx="22%" ry="80%" fill={'url(#' + id + 'cloud)'} />
       </Svg>
-      <View
-        style={[
-          styles.knob,
-          {
-            left: at - 17,
-            transform: [
-              { scaleX: frame.scale + 0.08 * Math.abs(frame.force) },
-              { scaleY: frame.scale - 0.055 * Math.abs(frame.force) },
-            ],
-            boxShadow: '0 1px 3px rgba(8,21,48,.11), 0 3px 10px rgba(8,21,48,.13)',
-          },
-        ]}
-      >
-        <View style={[styles.seed, { backgroundColor: mid, boxShadow: '0 0 5px ' + mid + '60' }]}>
-          <View style={styles.reflection} />
-        </View>
+  )
+})
+
+export const EffortTrack = memo(function EffortTrack({ width, stops, end, ratio, level, held, mode }: {
+  width: number; stops: readonly { ratio: number }[]; end: number; ratio: number; level: string
+  held: boolean; mode: boolean
+}) {
+  const { c, dark, reduceMotion } = useKit()
+  const visible = useScreenFocused()
+  const active = useAppActive()
+  const [painted, setPainted] = useState(false)
+  const automatic = level === 'default'
+  const render = visible && active && width > 2 * inset && !automatic
+  const material = render && painted
+  useLayoutEffect(() => { if (!render) setPainted(false) }, [render])
+  const [progress] = useState(() => new Animated.Value(ratio))
+  const [pressure] = useState(() => new Animated.Value(0))
+  useLayoutEffect(() => {
+    if (material || held || reduceMotion) return progress.setValue(ratio)
+    const spring = Animated.spring(progress, {
+      toValue: ratio, stiffness: 900, damping: 36, mass: 1, useNativeDriver: true, isInteraction: false,
+    })
+    spring.start()
+    return () => spring.stop()
+  }, [progress, held, ratio, reduceMotion, material])
+  useEffect(() => {
+    if (material || reduceMotion) return pressure.setValue(0)
+    const press = Animated.timing(pressure, { toValue: Number(held), duration: 125, useNativeDriver: true, isInteraction: false })
+    press.start()
+    return () => press.stop()
+  }, [held, pressure, reduceMotion, material])
+  if (width <= inset * 2) return null
+  const travel = width - inset * 2
+  const length = travel * end + 24
+  const x = progress.interpolate({ inputRange: [0, 1], outputRange: [0, travel], extrapolate: 'clamp' })
+  const fill = progress.interpolate({ inputRange: [0, end], outputRange: [-length, 0], extrapolate: 'clamp' })
+  const ink = effortPaint('persistent')
+  return (
+    <View pointerEvents="none" importantForAccessibility="no-hide-descendants" style={{ width, height: 30, justifyContent: 'center' }}>
+      <View style={[styles.bed, { width: length, backgroundColor: mix(mix(c.bg, c.text, dark ? 0.14 : 0.1), '#9976ef', 0.058) }]}>
+        {!material && <Animated.View style={[styles.clip, automatic ? { opacity: 0.32 } : { transform: [{ translateX: fill }] }]}>
+          <Pigment width={length} level={level} />
+        </Animated.View>}
       </View>
+      {render && <EffortMaterial level={level} ratio={ratio} held={held} end={end} dark={dark}
+        reduced={reduceMotion} onReady={setPainted} />}
+      {stops.map((stop, i) => stop.ratio <= end && (automatic || Math.abs(stop.ratio - ratio) >= 0.045) && (
+        <View key={i} style={[styles.dot, { left: inset + travel * stop.ratio - 1.4,
+          backgroundColor: !automatic && stop.ratio < ratio ? '#ffffff' : mix(c.bg, c.muted, 0.68) }]} />
+      ))}
+      {mode && level !== 'persistent' && <View style={[styles.mode, {
+        backgroundColor: mix(c.bg, ink.base, 0.09), borderColor: ink.base + '30',
+      }]}>
+        <InfinityIcon size={18} color={dark ? ink.night : ink.ink} strokeWidth={2.2} />
+      </View>}
+      {!automatic && !material && <Animated.View style={{ position: 'absolute', left: inset - lens / 2,
+        transform: [{ translateX: x }, { scale: pressure.interpolate({ inputRange: [0, 1], outputRange: [1, 1.08] }) }] }}>
+        <EffortLens level={level} size={lens} />
+      </Animated.View>}
     </View>
   )
 })
+
 const styles = StyleSheet.create({
-  knob: {
-    position: 'absolute',
-    top: '50%',
-    marginTop: -17,
-    width: 34,
-    height: 34,
-    borderRadius: corners.pill,
-    backgroundColor: '#fff',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#141d3518',
-  },
-  seed: { height: 9, width: 9, borderRadius: corners.pill },
-  reflection: { height: 3, width: 3, borderRadius: corners.pill, backgroundColor: '#ffffff9a', top: 1, left: 1.5 },
+  bed: { height, marginLeft: inset - 12, borderRadius: radius, overflow: 'hidden',
+    boxShadow: 'inset 0 1px 2px rgba(14,24,48,0.06)' },
+  clip: { ...StyleSheet.absoluteFill, borderRadius: radius, overflow: 'hidden' },
+  dot: { position: 'absolute', width: 2.8, height: 2.8, borderRadius: 1.4 },
+  mode: { position: 'absolute', right: inset - lens / 2, width: lens, height: lens, borderRadius: lens / 2,
+    borderWidth: 1, boxShadow: 'inset 1px 1px 2px rgba(255,255,255,0.38), 0 2px 5px rgba(20,25,46,0.08)',
+    alignItems: 'center', justifyContent: 'center' },
 })

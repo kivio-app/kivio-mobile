@@ -95,7 +95,7 @@ function validate(value: unknown, key: string, environmentId: string): asserts v
     shape(
       r,
       'agent agentId model reasoningEffort runId cwd warning botId projectId setId providerId',
-      '',
+      'replyModelCount',
       'archived runtimeLocked',
     )
     if (r.todos !== undefined) {

@@ -1133,7 +1133,7 @@ export function synthesizeAutoWorkReply(
  * Extracts `art_...` artifact IDs referenced via Markdown `[label](artifact:art_...)` or
  * `![alt](artifact://art_...)` while ignoring fenced code blocks and inline code spans.
  */
-export function extractInlineArtifactIds(markdown: string): Set<string> {
+export function extractInlineArtifactIds(markdown: string, imagesOnly = false): Set<string> {
   const ids = new Set<string>()
   if (!markdown || !markdown.includes('artifact:')) return ids
   // Strip fenced code blocks and inline code spans before scanning links
@@ -1143,7 +1143,19 @@ export function extractInlineArtifactIds(markdown: string): Set<string> {
   const re = /!?\[[^\]\n]{0,240}\]\(<?artifact:(?:\/\/)?(art_[a-z0-9_-]+)>?\)/gi
   let m: RegExpExecArray | null
   while ((m = re.exec(withoutCode))) {
-    if (m[1]) ids.add(m[1])
+    if (m[1] && (!imagesOnly || m[0].startsWith('!'))) ids.add(m[1])
   }
   return ids
+}
+
+export function generatedImageIds(tool: MessageTool): string[] | undefined {
+  if (kivioMcpInvocation(tool)?.name !== 'kivio_generate_image') return
+  const images = kivioMcpResult(tool)?.images
+  const ids = Array.isArray(images)
+    ? images.flatMap(image => {
+        const id = asRecord(image).id
+        return typeof id === 'string' && /^art_[a-z0-9_-]+$/i.test(id) ? [id] : []
+      })
+    : [...extractInlineArtifactIds(kivioMcpResultText(tool) ?? '')]
+  return ids.length ? ids : undefined
 }

@@ -18,6 +18,26 @@ class ReasoningTest {
       .put("endpoint","https://api.deepseek.com/v1/chat/completions")).values)
   }
 
+  @Test fun independentOffAndProviderLevelsUseTheirRealWireValues(){
+    assertEquals(listOf("none","low","medium","high","xhigh","max"),
+      Efforts.resolve(profile("gateway/gpt-5.6")).values)
+    assertFalse("none" in Efforts.resolve(profile("gpt-6.1-terra")).values)
+    assertEquals(listOf("none"),Efforts.resolve(profile("glm-5.1")).values)
+    assertEquals("none",activeProvider(profile("gpt-5.6").put("effort","none")).getString("effort"))
+    val catalog=parseCatalog("""{"data":[
+      {"id":"a","effort":{"supported_levels":["low","max"]},"thinkingOff":true},
+      {"id":"b","capabilities":{"supports":{"reasoning_effort":["medium","xhigh"]}}},
+      {"id":"c","capabilities":{"effort":{"high":{"supported":true},"low":{"supported":false}}}},
+      {"id":"d","reasoning_effort_levels":["none","high"],"thinkingOff":false},
+      {"id":"e","capabilities":{"effort":{"supported":false}}}
+    ]}""")
+    assertEquals(listOf("none","low","max"),catalog.efforts["a"]?.values)
+    assertEquals(listOf("medium","xhigh"),catalog.efforts["b"]?.values)
+    assertEquals(listOf("high"),catalog.efforts["c"]?.values)
+    assertEquals(listOf("high"),catalog.efforts["d"]?.values)
+    assertEquals(Efforts.unavailable,catalog.efforts["e"])
+  }
+
   @Test fun catalogOverridesBundledAndDoesNotInventNames(){
     val catalog=parseCatalog("""{"data":[
       {"id":"gpt-5.2","reasoningEfforts":[]},

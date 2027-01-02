@@ -14,6 +14,7 @@ import {
 } from 'react-native'
 import { requireNativeViewManager } from 'expo-modules-core'
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg'
+import { useDockHandoff } from './dockTransition'
 import { PortableDock } from './portableDock'
 import { ReservePaneSwipe } from './paneGesture'
 import { phone } from '../../modules/kivio-agent'
@@ -136,7 +137,11 @@ export function NavPill({ active, open, expand, select, hidden, left, compose, c
       ]),
     [c.glass, c.glassBorder, c.dockActive, c.text, c.secondary, c.shadowStrong, zh, tabs],
   )
-  const mode = computerChat || visual === 'Home' ? (open && home ? -1 : 0) : tabs.indexOf(visual)
+  const { leavingFor, reveal: handoff } = useDockHandoff()
+  const opacity = useMemo(() => Animated.multiply(alpha, handoff), [alpha, handoff])
+  const selectedMode = computerChat || visual === 'Home' ? (open && home ? -1 : 0) : tabs.indexOf(visual)
+  // Let the outgoing native spring start the turn while its editor retracts.
+  const mode = leavingFor ? (leavingFor === 'Home' ? 0 : Math.max(1, normalTabs.indexOf(leavingFor))) : selectedMode
 
   function reveal(s: Hold) {
     if (s.held) return
@@ -244,7 +249,7 @@ export function NavPill({ active, open, expand, select, hidden, left, compose, c
         style={[
           s.hitArea,
           {
-            opacity: alpha,
+            opacity,
             transform: [
               {
                 translateY: alpha.interpolate({

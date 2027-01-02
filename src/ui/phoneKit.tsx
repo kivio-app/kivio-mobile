@@ -11,6 +11,7 @@ import { starterPresentation } from './starterMotion'
 import { projectWelcome, welcomeLayout } from './adaptive'
 import { chatFrame, editorHeight, mobileEditor } from './chatLayout'
 import { ComposerHint } from './composerHint'
+import { useComposerMotion } from './dockTransition'
 import { usePhoneShortcutBar } from './phoneShortcutBar'
 import type { ComposerShortcuts } from './phoneComposerShortcuts'
 import React, { useEffect, useRef, useState } from 'react'
@@ -1023,18 +1024,7 @@ export function Composer({
   }
   const expanded = focused || keyboard
   const space = useRef(new Animated.Value(expanded ? 0 : 1)).current
-  const entrance = useRef(new Animated.Value(reduceMotion ? 1 : 0)).current
-  useEffect(() => {
-    const animation = Animated.timing(entrance, {
-      toValue: 1,
-      duration: reduceMotion ? 0 : 210,
-      delay: reduceMotion ? 0 : 48,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: true,
-    })
-    animation.start()
-    return () => animation.stop()
-  }, [entrance, reduceMotion])
+  const entrance = useComposerMotion(navOnLeft(state.prefs.navSide))
   useEffect(() => {
     const animation = Animated.timing(space, {
       toValue: expanded ? 0 : 1,
@@ -1106,8 +1096,7 @@ export function Composer({
         style={[
           row,
           {
-            opacity: entrance,
-            transform: [{ translateY: entrance.interpolate({ inputRange: [0, 1], outputRange: [9, 0] }) }],
+            ...entrance,
             flexDirection: editing || navOnLeft(state.prefs.navSide) ? 'row' : 'row-reverse',
             alignItems: editing ? 'center' : 'flex-end',
             marginTop: 6,

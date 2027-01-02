@@ -14,6 +14,8 @@ export const chatFrame = {
   userBubble: { borderRadius: corners.card, paddingHorizontal: 17, paddingVertical: 12 },
   composer: { minHeight: 56, borderRadius: corners.card, paddingHorizontal: 6, paddingVertical: 6, borderWidth: 1 },
   composerMargin: 12,
+  statusText: { fontSize: 13, lineHeight: 18, fontWeight: '500', includeFontPadding: false,
+    fontVariant: ['tabular-nums'] as 'tabular-nums'[] },
   composerBottom: 10,
   field: { minHeight: 40, paddingHorizontal: 4, paddingVertical: 8, fontSize: 15.5, lineHeight: 22 },
   title: { fontSize: 16.5, fontWeight: '600' },
@@ -27,6 +29,19 @@ export const mobileEditor = {
   disc: 40,
   inset: 3,
 } as const
+
+// Keep the status and the checklist readable before adding secondary text.
+// A plan icon occupies a 44dp target plus the gap to its neighbour.
+export function workStatusLayout(width: number, fontScale: number, hasRun: boolean, hasTodos: boolean, hasPlan: boolean) {
+  const space = width / Math.min(1.35, Math.max(1, fontScale))
+  const room = space - (hasPlan ? 52 : 0)
+  const clock = room - (hasTodos ? 88 : 0)
+  return {
+    clock: clock >= 244 ? 'units' : clock >= 164 ? 'short' : 'hidden',
+    showTodoTitle: !hasRun || room >= 288,
+    showPlanTitle: !hasRun || room >= (hasTodos ? 366 : 278),
+  } as const
+}
 
 export function queueLayout(count: number, folded: boolean, width: number, fontScale: number) {
   const scale = Math.max(1, fontScale)

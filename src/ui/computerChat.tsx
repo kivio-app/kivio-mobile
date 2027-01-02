@@ -20,9 +20,11 @@ import { useKeyboardOpen, useTypingViewport } from './keyboardView'
 import { chatFrame, modelLabelWidth } from './chatLayout'
 import { LocalTabs, usePhoneSwitch } from './phoneContext'
 import { NavPill } from './phoneDock'
+import { useComposerMotion } from './dockTransition'
 import { ActionMenu, MotionPress, type MenuActions } from './phoneMotion'
 import type { AnchorRect } from './popupPlacement'
-import { compactEffort, effortTitle, navOnLeft, navWidth, type PhonePage } from './phoneSelection'
+import { effortBadgeWidth, compactEffort, effortTitle, navOnLeft, navWidth, type PhonePage } from './phoneSelection'
+import { PersistentMark } from './effortLens'
 import { effortInk } from './desktopPalette'
 
 type RuntimeControl = { anchor?: AnchorRect; effortOnly?: boolean; initialAgents?: boolean }
@@ -125,6 +127,7 @@ export function useComputerDock(blocked: boolean, extraPad: number) {
 
 export function ComputerEditorRow({ reserve, children }: { reserve: boolean; children: ReactNode }) {
   const { settings, reduceMotion } = useKit()
+  const motion = useComposerMotion(navOnLeft(settings.navSide))
   const space = useRef(new Animated.Value(reserve ? 1 : 0)).current
   useEffect(() => {
     const transition = Animated.timing(space, {
@@ -137,12 +140,12 @@ export function ComputerEditorRow({ reserve, children }: { reserve: boolean; chi
     return () => transition.stop()
   }, [reserve, reduceMotion, space])
   return (
-    <View
-      style={{ flexDirection: navOnLeft(settings.navSide) ? 'row' : 'row-reverse', alignItems: 'flex-end' }}
+    <Animated.View
+      style={{ ...motion, flexDirection: navOnLeft(settings.navSide) ? 'row' : 'row-reverse', alignItems: 'flex-end' }}
     >
       <Animated.View pointerEvents="none" style={{ width: Animated.multiply(space, navWidth + 8) }} />
       <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
-    </View>
+    </Animated.View>
   )
 }
 
@@ -275,16 +278,16 @@ export function ComputerChatHeader({
               disabled={!pick}
               onPress={() => open(true)}
               accessibilityLabel={t('思考强度', 'Reasoning effort') + ' · ' + effortTitle(value)}
-              style={[styles.choice, { paddingLeft: 7, paddingRight: 10, gap: 7 }]}
+              style={[styles.choice, { width: effortBadgeWidth, flexShrink: 0, paddingLeft: 6, paddingRight: 8, gap: 4 }]}
             >
               <View style={{ height: 15, width: StyleSheet.hairlineWidth, backgroundColor: c.border }} />
-              <Text
+              {value === 'persistent' ? <PersistentMark size={22} /> : <Text
                 numberOfLines={1}
                 maxFontSizeMultiplier={1.2}
-                style={{ fontSize: 12, fontWeight: '700', color: effortInk(value, c, dark) }}
+                style={{ flex: 1, textAlign: 'center', fontSize: 12, fontWeight: '700', color: effortInk(value, c, dark) }}
               >
                 {compactEffort(value)}
-              </Text>
+              </Text>}
             </MotionPress>
           )}
         </View>

@@ -6,6 +6,7 @@ export type QueuedFollowUp = {
   uploads: Upload[]
   skillId?: string
   skillName?: string
+  persistent?: boolean
   createdAt: number
   host?: 'pending' | 'submitted' | 'uncertain' | 'restoring' | 'paused'
   offered?: { runId: string; mode: 'queue' | 'steer' }
@@ -17,9 +18,10 @@ export type ActiveTurnSendMode = 'queue' | 'steer' | 'interrupt'
 // sessions only. Built-in and Chat require the ordinary send/upload path.
 export function canInjectFollowUp(
   agentId: string | undefined,
-  item: Pick<QueuedFollowUp, 'skillId' | 'uploads'>,
+  item: Pick<QueuedFollowUp, 'skillId' | 'uploads' | 'persistent'>,
 ) {
-  return !item.skillId && (!item.uploads.length || (agentId !== 'builtin' && agentId !== 'chat'))
+  // A Persistent task must start its own run via chat_send_message.
+  return !item.persistent && !item.skillId && (!item.uploads.length || (agentId !== 'builtin' && agentId !== 'chat'))
 }
 
 export type SendButtonPresentation = {
@@ -144,6 +146,7 @@ export function enqueueFollowUp(
     uploads?: Upload[]
     skillId?: string
     skillName?: string
+    persistent?: boolean
     createdAt?: number
   },
   mode: ActiveTurnSendMode = 'queue',
@@ -155,6 +158,7 @@ export function enqueueFollowUp(
     uploads: input.uploads ? input.uploads.slice() : [],
     ...(input.skillId ? { skillId: input.skillId } : {}),
     ...(input.skillName ? { skillName: input.skillName } : {}),
+    ...(input.persistent ? { persistent: true } : {}),
     createdAt: input.createdAt ?? Date.now(),
   }
   const prev = getQueuedFollowUps(scope)

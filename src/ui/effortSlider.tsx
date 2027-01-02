@@ -3,20 +3,52 @@ import { ReservePaneSwipe } from './paneGesture'
 import { MotionPress as Pressable } from './phoneMotion'
 import React, { useEffect, useRef, useState } from 'react'
 import { StyleSheet, Text, View, type GestureResponderEvent } from 'react-native'
-import { ChevronRight, Minus, Plus, RotateCcw } from 'lucide-react-native'
+import { ChevronRight } from 'lucide-react-native'
 import { useKit } from './kit'
 import { effortInk } from './desktopPalette'
-import { compactEffort, EffortGrip, effortTitle, type EffortOption } from './phoneSelection'
-import { LiquidTrack } from './liquidTrack'
-import { EndImpact } from './liquidMotion'
+import { compactEffort, effortThumb, effortTitle, effortValueWidth, effortGap, effortLabelInset, effortEndInset, type EffortOption } from './phoneSelection'
+import { EffortTrack } from './liquidTrack'
+import { beginEffortDrag, effortStops } from './effortDrag'
+import { PersistentToggle } from './persistent'
+import { withPersistentStop, type LinkEffort, type PersistentPicker } from './persistentMode'
 
-export const railPadding = 12
-export const railHeader = 48
+export const railHeader = 42
 export const railHeight = 54
-type Grip = { gesture: EffortGrip; signature: string }
+type Grip = { gesture: NonNullable<ReturnType<typeof beginEffortDrag>>; signature: string; last: number }
+// Present the same endpoint as the editable rail, without a gesture
+// responder, accessibility actions or a callback that can write a level.
+export function RunningEffort({ effort }: { effort: LinkEffort }) {
+  const { c, dark, t } = useKit()
+  const [width, measure] = useState(0)
+  const level = effort.display || 'default'
+  const title = effortTitle(level)
+  const hint = effort.turn
+    ? t('本轮正在持续执行，结束后可调整思考强度。', 'Persistent is running. Adjust reasoning after this turn.')
+    : t('本轮结束后可调整思考强度。', 'Adjust reasoning after this turn.')
+  const { end } = effortStops([], true, true)
+  return (
+    <View accessible accessibilityRole="text" accessibilityLabel={title + '. ' + hint}
+      style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 4 }}>
+      <View style={[styles.footer, { borderTopWidth: 0 }]}>
+        <Text numberOfLines={1} maxFontSizeMultiplier={1.2} adjustsFontSizeToFit minimumFontScale={0.8}
+          style={[styles.value, { color: effortInk(level, c, dark), width: effort.turn ? effortValueWidth : '100%' }]}>
+          {title}
+        </Text>
+        {effort.turn && (
+          <View style={{ flex: 1 }} onLayout={e => measure(e.nativeEvent.layout.width)}>
+            <EffortTrack width={width} level={level} ratio={1} held={false} stops={[]} end={end} mode />
+          </View>
+        )}
+      </View>
+      <Text style={{ color: c.secondary, fontSize: 13, paddingHorizontal: effortLabelInset }}>{hint}</Text>
+    </View>
+  )
+}
+
 export function EffortSlider({
-  steps,
-  reset,
+  steps: levels,
+  reset: defaultLevel,
+  persistent,
   model,
   switchModel,
   external,
@@ -24,49 +56,39 @@ export function EffortSlider({
 }: {
   steps: EffortOption[]
   reset: EffortOption | undefined
+  persistent?: PersistentPicker
   model: string
   switchModel?: () => void
   external?: number
   compact?: boolean
 }) {
-  const { c, dark, t, feedback, reduceMotion } = useKit()
+  const { c, dark, t, feedback } = useKit()
+  const { levels: steps, reset } = withPersistentStop(levels, defaultLevel, persistent)
   const reserveSwipe = React.useContext(ReservePaneSwipe)
   const [width, measure] = useState(0)
-  const [drag, preview] = useState<number>()
-  const [burst, burstOnce] = useState(0)
+  const [drag, preview] = useState<{ index: number; ratio: number }>()
   const touch = useRef<Grip | undefined>(undefined)
-  const selected = steps.findIndex((s) => s.checked)
-  const index = drag ?? external ?? selected
+  const checked = steps.findIndex(s => s.checked)
+  const selected = checked >= 0 ? checked : steps.findIndex(s => s.suggested)
   const count = steps.length
-  const nearest =
-    drag !== undefined
-      ? (touch.current?.gesture.hit ?? Math.round(index))
-      : Math.min(count - 1, Math.round(index))
+  const mode = count > levels.length
+  const config = levels.map(s => compactEffort(s.key) === 'OFF' ? 'off' : s.key)
+  const { stops, end } = effortStops(config.map(value => ({ value, disabled: false })), mode, false)
+  const signature = JSON.stringify([model, persistent?.scope, config, mode, width])
+  const index = external ?? selected
+  const nearest = drag?.index ?? Math.min(count - 1, Math.round(index))
   const step = steps[nearest] ?? reset
-  const signature = JSON.stringify([model, steps.map((s) => s.key)])
-  const impact = useRef(new EndImpact(selected === count - 1))
-  const held = drag !== undefined || external !== undefined
+  const held = !!drag || external !== undefined
   const active = compactEffort(step?.key ?? 'default')
-  const title = effortTitle(step?.key ?? 'default')
+  const title = step?.display ?? effortTitle(step?.key ?? 'default')
   const tone = effortInk(step?.key ?? 'default', c, dark)
-  const ratio = count === 1 ? (index < 0 ? 0 : 1) : Math.max(0, index) / Math.max(1, count - 1)
+  const before = stops[Math.floor(index)]?.ratio ?? 0
+  const after = stops[Math.ceil(index)]?.ratio ?? before
+  const ratio = drag?.ratio ?? before + (after - before) * (index - Math.floor(index))
   useEffect(() => {
     touch.current = undefined
     preview(undefined)
-    impact.current = new EndImpact(selected === count - 1)
-  }, [signature, count])
-  useEffect(() => {
-    if (!touch.current) impact.current = new EndImpact(selected === count - 1)
-  }, [selected, count])
-  function strike(x: number) {
-    if (count < 2 || !impact.current.sample(x, Date.now())) return false
-    if (!reduceMotion) burstOnce((v) => v + 1)
-    feedback('confirm')
-    return true
-  }
-  useEffect(() => {
-    if (external !== undefined && count > 1) strike(external / (count - 1))
-  }, [external, count])
+  }, [signature])
   if (!count)
     return compact ? null : (
       <Pressable
@@ -83,83 +105,49 @@ export function EffortSlider({
         <ChevronRight size={15} color={c.muted} />
       </Pressable>
     )
-  const commit = (i: number, signal = true) => {
+  const commit = (i: number, tap = false) => {
     const next = i < 0 ? reset : steps[i]
     if (!next) return
-    if (signal && !strike(i / Math.max(1, count - 1))) feedback('select')
-    if (next.checked) return
-    next.run()
+    if (tap && mode && i === levels.length && next.checked) {
+      persistent?.toggle()
+    } else if (!next.checked) next.run()
   }
-  const move = (e: GestureResponderEvent) => {
-    const point = touch.current
-    if (!point || point.signature !== signature) return
-    const { pageX, touches } = e.nativeEvent
-    if (touches?.length > 1) {
+  const sample = (e: GestureResponderEvent, release: boolean) => {
+    const grip = touch.current
+    if (!grip || grip.signature !== signature || e.nativeEvent.touches?.length > 1) {
       touch.current = undefined
       preview(undefined)
       return
     }
-    const old = point.gesture.hit
-    const hit = point.gesture.sample(pageX)
-    const position = point.gesture.position
-    const impactNow = strike(position / Math.max(1, count - 1))
-    if (old !== hit && !impactNow && hit !== count - 1) feedback('select')
-    preview(position)
+    const result = grip.gesture.sample(e.nativeEvent.pageX, e.timeStamp, release)
+    if (result.index !== grip.last) feedback(result.index === count - 1 ? 'confirm' : 'select')
+    grip.last = result.index
+    if (release) {
+      touch.current = undefined
+      preview(undefined)
+      commit(result.index, !result.moved)
+    } else preview(result)
   }
   const adjust = (delta: number) => commit(nearest + delta)
-  const arrow = (delta: number) => {
-    const I = delta < 0 ? Minus : Plus
-    const disabled = !steps[nearest + delta]
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={
-          delta < 0 ? t('降低思考强度', 'Decrease effort') : t('提高思考强度', 'Increase effort')
-        }
-        disabled={disabled}
-        onPress={() => adjust(delta)}
-        style={({ pressed }) => [
-          styles.arrow,
-          { opacity: disabled ? 0.27 : pressed ? 0.55 : 1, backgroundColor: pressed ? c.hover : 'transparent' },
-        ]}
-      >
-        <I size={17} strokeWidth={1.8} color={c.muted} />
-      </Pressable>
-    )
-  }
   const label = (
     <Pressable
       accessibilityRole="button"
-      disabled={nearest < 0}
-      accessibilityLabel={t('恢复模型默认强度', 'Restore model default')}
-      onPress={() => commit(-1)}
-      hitSlop={compact ? 4 : 3}
-      style={({ pressed }) => [
-        styles.label,
-        { opacity: pressed ? 0.65 : 1, width: compact ? 75 : undefined, maxWidth: '100%' },
-      ]}
+      disabled={!reset || (nearest < 0 && !!reset.checked)}
+      accessibilityLabel={persistent?.active ? t('关闭持续模式', 'Turn off Persistent') : t('恢复模型默认强度', 'Restore model default')}
+      onPress={persistent?.active ? persistent.toggle : () => commit(-1)}
+      style={({ pressed }) => [styles.label, { opacity: pressed ? 0.65 : 1 }]}
     >
-      <Text
-        numberOfLines={1}
-        maxFontSizeMultiplier={1.23}
-        style={{
-          fontWeight: '600',
-          fontSize: compact ? 13 : 17,
-          color: tone,
-          flexShrink: 1,
-          letterSpacing: -0.23,
-        }}
-      >
-        {title}
+      <Text numberOfLines={1} maxFontSizeMultiplier={1.2} adjustsFontSizeToFit minimumFontScale={0.8}
+        style={[styles.value, { width: '100%', color: tone }]}>
+        {active === '∞' ? t('持续', 'Persistent') : title}
       </Text>
-      {nearest >= 0 && <RotateCcw size={compact ? 12 : 13} strokeWidth={1.85} color={c.muted} />}
     </Pressable>
   )
   const rail = (
     <View
       accessible
       accessibilityRole="adjustable"
-      accessibilityLabel={t('思考强度', 'Reasoning effort')}
+      accessibilityLabel={persistent ? t('思考强度与持续模式', 'Reasoning effort and Persistent') : t('思考强度', 'Reasoning effort')}
       accessibilityValue={
         nearest < 0
           ? { text: reset?.title ?? 'DEFAULT' }
@@ -173,7 +161,8 @@ export function EffortSlider({
       style={{
         height: railHeight,
         justifyContent: 'center',
-        flex: compact ? 1 : undefined,
+        flex: 1,
+        minWidth: 0,
         opacity: width ? 1 : 0,
       }}
       onLayout={(e) => measure(e.nativeEvent.layout.width)}
@@ -181,69 +170,45 @@ export function EffortSlider({
       onStartShouldSetResponder={() => width > 0}
       onResponderGrant={(e) => {
         const p = e.nativeEvent
-        touch.current = { gesture: new EffortGrip(p.pageX, p.locationX, width, count, selected), signature }
-        move(e)
+        const travel = Math.max(1, width - 2 * effortThumb)
+        // At phone widths the hit boxes for two neighbouring stops can touch.
+        // Never claim the neighbouring stop just because the lens covers it.
+        const start = p.pageX - p.locationX + effortThumb
+        const gesture = beginEffortDrag(stops, mode ? levels.length : -1, start, travel, p.pageX, e.timeStamp, -1)
+        if (!gesture) return
+        touch.current = { gesture, signature, last: gesture.index }
+        if (gesture.index !== selected) feedback('select')
+        preview(gesture)
       }}
-      onResponderMove={move}
+      onResponderMove={e => sample(e, false)}
       onResponderTerminationRequest={() => false}
       onResponderTerminate={() => {
         touch.current = undefined
         preview(undefined)
       }}
-      onResponderRelease={(e) => {
-        move(e)
-        const grip = touch.current
-        touch.current = undefined
-        preview(undefined)
-        if (grip && grip.signature === signature) {
-          if (grip.gesture.hit === count - 1) strike(1)
-          commit(grip.gesture.hit, false)
-        }
-      }}
+      onResponderRelease={e => sample(e, true)}
     >
-      <LiquidTrack
-        width={width}
-        code={active}
-        ratio={ratio}
-        count={count}
-        held={held}
-        reduced={reduceMotion}
-        burst={burst}
+      <EffortTrack
+        width={width} level={active === 'OFF' ? 'off' : active === 'ON' ? 'high' : step?.key ?? 'default'} ratio={ratio} held={held}
+        stops={mode ? stops.slice(0, -1) : stops} end={end} mode={mode}
       />
     </View>
   )
-  return compact ? (
-    <View style={[styles.footer, { borderTopColor: c.glassBorder }]}>
-      {label}
-      {rail}
-    </View>
-  ) : (
-    <View style={{ paddingHorizontal: railPadding, paddingBottom: 3, paddingTop: 4 }}>
-      <View style={styles.header}>
-        {arrow(-1)}
-        <View style={{ flex: 1, alignItems: 'center', gap: 3 }}>
-          {label}
-          <Pressable
-            style={{ flexDirection: 'row', alignItems: 'center', maxWidth: '100%', gap: 2 }}
-            hitSlop={4}
-            accessibilityRole="button"
-            accessibilityLabel={t('切换模型', 'Switch model')}
-            onPress={switchModel}
-          >
-            <Text
-              numberOfLines={1}
-              maxFontSizeMultiplier={1.2}
-              ellipsizeMode="middle"
-              style={{ flexShrink: 1, fontSize: 12, color: c.muted }}
-            >
-              {model}
-            </Text>
-            <ChevronRight size={12} color={c.muted} />
-          </Pressable>
-        </View>
-        {arrow(1)}
+  return (
+    <View>
+      {!compact && (
+        <Pressable style={styles.header} onPress={switchModel}
+          accessibilityRole="button" accessibilityLabel={t('切换模型', 'Switch model')}>
+          <Text numberOfLines={1} maxFontSizeMultiplier={1.2} ellipsizeMode="middle"
+            style={{ flex: 1, fontWeight: '500', fontSize: 14, color: c.text }}>{model}</Text>
+          <ChevronRight size={15} color={c.muted} />
+        </Pressable>
+      )}
+      <View style={[styles.footer, { borderTopColor: c.glassBorder }]}>
+        {label}
+        {rail}
+        {persistent && !mode && <PersistentToggle picker={persistent} />}
       </View>
-      {rail}
     </View>
   )
 }
@@ -257,20 +222,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   header: {
-    height: railHeader,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginHorizontal: -7,
+    height: railHeader, flexDirection: 'row', alignItems: 'center',
+    paddingLeft: effortLabelInset, paddingRight: effortEndInset, gap: effortGap,
   },
   footer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    marginTop: 4,
-    paddingHorizontal: 9,
-    height: 60,
+    flexDirection: 'row', alignItems: 'center', borderTopWidth: StyleSheet.hairlineWidth,
+    paddingLeft: effortLabelInset, paddingRight: effortEndInset, gap: effortGap, height: railHeight,
   },
-  arrow: { width: 40, height: 40, borderRadius: corners.pill, alignItems: 'center', justifyContent: 'center' },
-  label: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  value: { fontWeight: '600', fontSize: 13, letterSpacing: 0.13, fontVariant: ['tabular-nums'] },
+  label: { width: effortValueWidth, flexShrink: 0, height: 44, justifyContent: 'center' },
 })

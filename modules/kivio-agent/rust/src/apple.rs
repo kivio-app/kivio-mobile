@@ -107,6 +107,7 @@ fn effort_options(row: &Value, secret: &str) -> Option<Value> {
         let group = [
             "supported_efforts",
             "supportedEfforts",
+            "reasoning_effort_levels",
             "reasoning_efforts",
             "reasoningEfforts",
             "supported_reasoning_efforts",
@@ -133,6 +134,15 @@ fn effort_options(row: &Value, secret: &str) -> Option<Value> {
             .take(if scoped { 7 } else { 4 })
             .filter_map(|name| meta.get(name))
             .find(|value| value.is_array() || value.is_object())
+        });
+        let group = group.or_else(|| {
+            if scoped {
+                return None;
+            }
+            source
+                .pointer("/effort/supported_levels")
+                .or_else(|| source.pointer("/supports/reasoning_effort"))
+                .filter(|levels| levels.is_array())
         });
         let Some(spec) = group else { continue };
         let list = spec.as_array().or_else(|| {
@@ -188,6 +198,17 @@ fn effort_options(row: &Value, secret: &str) -> Option<Value> {
             })
             .filter(|v| values.contains(v));
         return Some(json!({"values":values,"nested":scoped,"default":default}));
+    }
+    let effort = &caps["effort"];
+    if effort["supported"] == false {
+        return Some(json!({"values":[]}));
+    }
+    let levels: Vec<_> = ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|key| effort[*key]["supported"] == true)
+        .collect();
+    if !levels.is_empty() {
+        return Some(json!({"values":levels}));
     }
     row["reasoning"].is_object().then(|| json!({"values":[]}))
 }

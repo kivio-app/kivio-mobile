@@ -11,6 +11,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -81,6 +82,8 @@ import {
   type PickedAsset,
 } from './attachmentFlow'
 import { composeState, localCompletion } from './composition'
+import { PersistentHint, persistentHelp, usePersistentDraft } from './persistent'
+import { linkMessage, type PersistentPicker } from './persistentMode'
 import {
   hasComposerTokenTrigger,
   mayTriggerComposerSuggestion,
@@ -366,6 +369,8 @@ export const ComposerPopoverContext = createContext<((node: ReactNode) => void) 
 
 export type ComposerProps = {
   host: Host
+  botId?: string
+  onPersistentChange?: (picker?: PersistentPicker) => void
   id: string
   viewport: number
   recording: boolean
@@ -379,7 +384,7 @@ export type ComposerProps = {
   onOpenInfo?: () => void
   onOpenRuntime?: () => void
   onQueueFollowUp?: (
-    item: { text: string; uploads: Upload[]; skillId?: string; skillName?: string },
+    item: { text: string; uploads: Upload[]; skillId?: string; skillName?: string; persistent?: boolean },
     mode: ActiveTurnSendMode,
   ) => boolean | 'stale'
   onSent?: () => void
@@ -417,6 +422,8 @@ function sameConversationItems<T extends { conversationId: string }>(
 function sameComposerProps(prev: ComposerProps, next: ComposerProps) {
   if (
     prev.id !== next.id ||
+    prev.botId !== next.botId ||
+    prev.onPersistentChange !== next.onPersistentChange ||
     prev.viewport !== next.viewport ||
     prev.recording !== next.recording ||
     prev.canStop !== next.canStop ||
@@ -465,6 +472,8 @@ function sameComposerProps(prev: ComposerProps, next: ComposerProps) {
     ca?.reasoningEffort === cb?.reasoningEffort &&
     ca?.runtimeLocked === cb?.runtimeLocked &&
     ca?.botId === cb?.botId &&
+    ca?.plan?.mode === cb?.plan?.mode &&
+    ca?.replyModelCount === cb?.replyModelCount &&
     Boolean(ca?.messages.length) === Boolean(cb?.messages.length) &&
     lastPlainUserMessageId(ca) === lastPlainUserMessageId(cb)
   )
@@ -485,6 +494,8 @@ function useDelayedFlag(active: boolean, delayMs: number): boolean {
 
 export const Composer = memo(function Composer({
   host: h,
+  botId,
+  onPersistentChange,
   id,
   viewport,
   recording,
@@ -536,9 +547,21 @@ export const Composer = memo(function Composer({
   const uploads = h.uploads[id] || []
   const chat = h.chats[id]
 
-  const composedPayload = quotedPassage
-    ? [formatQuotedMarkdown(quotedPassage), text.trim()].filter(Boolean).join('\n\n')
-    : text
+  const runtime = {
+    agentId: chat?.agentId, botId: botId || chat?.botId, plan: chat?.plan, replyModelCount: chat?.replyModelCount,
+  }
+  const mode = usePersistentDraft(
+    composerScopeKey(h.key, h.environmentId, id), runtime,
+    h.writable && h.status === 'online' && !chat?.archived && !chat?.runId, text, edit,
+  )
+  useLayoutEffect(() => {
+    onPersistentChange?.(mode.picker)
+    return () => onPersistentChange?.(undefined)
+  }, [onPersistentChange, mode.picker])
+  const { content: composedPayload, issue } = linkMessage(
+    runtime, text, mode.selected, quotedPassage ? formatQuotedMarkdown(quotedPassage) : '',
+  )
+  const persistent = mode.selected || mode.command
 
   const {
     offline,
@@ -767,6 +790,7 @@ export const Composer = memo(function Composer({
           trigger: activeToken.trigger === '$' ? '$' : '/',
           query: activeToken.query,
           atMessageStart: isTokenAtMessageStart(text, activeToken),
+          persistent: runtime.agentId === 'builtin' && !runtime.botId,
           zh,
           canDock,
           canTerminal,
@@ -892,7 +916,7 @@ export const Composer = memo(function Composer({
   )
   const turnBusy = running || hasInFlightSend
   const canGuide = Boolean(
-    running && !stopping && mobile.steer && canInjectFollowUp(chat?.agentId, { uploads, skillId: skill?.id }),
+    running && !stopping && mobile.steer && canInjectFollowUp(chat?.agentId, { uploads, skillId: skill?.id, persistent }),
   )
   const guideDefault = canGuide && settings.followUp === 'guide'
   const showOfflineNotice = useDelayedFlag(offline, 2200)
@@ -1171,24 +1195,37 @@ export const Composer = memo(function Composer({
     }
   }
 
-  function submitFollowUp(mode: ActiveTurnSendMode) {
+  function checkDraft() {
+    if (!issue) return true
+    show(undefined)
+    if (issue === 'alias') {
+      mode.expandAlias()
+      fail('')
+    } else {
+      fail(persistentHelp(issue, t))
+    }
+    return false
+  }
+
+  function submitFollowUp(sendMode: ActiveTurnSendMode) {
     if (!onQueueFollowUp || !hasContent || busy || editingFiles || recording) return
     if (
       presentation.role !== 'queue' || !presentation.enabled ||
       (menu === 'sendMode' && choosingFor.current !== chat?.runId) ||
-      (mode === 'steer' && !canGuide) ||
-      (mode === 'interrupt' && !presentation.canInterruptAndSend)
+      (sendMode === 'steer' && !canGuide) ||
+      (sendMode === 'interrupt' && !presentation.canInterruptAndSend)
     ) {
       show(undefined)
       fail(t('当前任务已变更，输入已保留。', 'The active turn changed. Your draft was kept.'))
       return
     }
+    if (!checkDraft()) return
     const payload = composedPayload
     const queuedUploads = uploads.slice()
     const activeSkill = skill
     const result = onQueueFollowUp(
-      { text: payload, uploads: queuedUploads, skillId: activeSkill?.id, skillName: activeSkill?.name },
-      mode,
+      { text: payload, uploads: queuedUploads, skillId: activeSkill?.id, skillName: activeSkill?.name, persistent },
+      sendMode,
     )
     if (result !== true) {
       show(undefined)
@@ -1201,13 +1238,14 @@ export const Composer = memo(function Composer({
     allowUndo(undefined)
     feedback('confirm')
     show(undefined)
+    mode.onSent()
     void edit('', true)
     if (queuedUploads.length) {
       void mobile.draftUploads(h.key, id, [], h.uploads[id] ?? null).catch(() => {})
     }
     setQuotedPassage('')
     select(undefined)
-    if (mode === 'interrupt') onSent?.()
+    if (sendMode === 'interrupt') onSent?.()
   }
 
   function send(followUpMode?: ActiveTurnSendMode) {
@@ -1223,7 +1261,7 @@ export const Composer = memo(function Composer({
       submitFollowUp(followUpMode ?? (guideDefault ? 'steer' : 'queue'))
       return
     }
-    if (!presentation.enabled || !hasContent) return
+    if (!presentation.enabled || !hasContent || !checkDraft()) return
     if (picking.current || listening.current) {
       fail(problem('STALE', t))
       return
@@ -1233,6 +1271,8 @@ export const Composer = memo(function Composer({
     if (
       !current ||
       current.status !== h.status ||
+      current.chats[id]?.agentId !== chat?.agentId ||
+      (persistent && !!linkMessage(current.chats[id] ?? {}, text, mode.selected).issue) ||
       current.uploads[id] !== h.uploads[id] ||
       !composeState(current, id, stage, skill?.id, payload).eligible
     ) {
@@ -1245,7 +1285,7 @@ export const Composer = memo(function Composer({
     const targetOutboxKey = outboxKey
     const sentUploads = uploads.slice()
     const sentSkillId = skill?.id
-    const sentRawText = text
+    const sentRawText = mode.selected ? linkMessage(runtime, text, true).content : text
     const sentQuote = quotedPassage
     const afterMessageId = current.chats[id]?.messages.at(-1)?.id
 
@@ -1258,6 +1298,7 @@ export const Composer = memo(function Composer({
       createdAt: Date.now(),
       afterMessageId,
     })
+    mode.onSent()
     void edit('', true)
     if (sentQuote) setQuotedPassage('')
     if (skill) select(undefined)
@@ -1791,6 +1832,7 @@ export const Composer = memo(function Composer({
 
   return (
     <View style={backdropStyle}>
+      <PersistentHint picker={mode.picker} disabled={busy || recording} />
       {!!error && (
         <Txt kind="meta" numberOfLines={1} ellipsizeMode="tail" accessibilityRole="alert" style={{ color: c.danger, paddingHorizontal: 8 }}>
           {error}

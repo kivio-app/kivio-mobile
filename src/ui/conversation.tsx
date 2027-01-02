@@ -8,6 +8,7 @@ import { errorCode, formatAgentName } from '../core/decode'
 import {
   createContext,
   memo,
+  use,
   useCallback,
   useContext,
   useEffect,
@@ -70,7 +71,6 @@ import {
   RotateCcw,
   ScanText,
   Square,
-  Target,
   Terminal,
   Users,
   X,
@@ -83,7 +83,6 @@ import {
   type Bot,
   type CompactionMarker,
   type Host,
-  type HtmlRenderRef,
   type Message,
   type Pending,
   type Subagent,
@@ -132,7 +131,6 @@ import { relevantQuestions } from './routes'
 import { useTimeline } from './timelineView'
 import { parseBotTurn, unwrapCodexQuestionReply } from './botTurn'
 import {
-  extractInlineArtifactIds,
   extractWorkRequestTarget,
   partitionTurnTools,
   synthesizeAutoWorkReply,
@@ -183,7 +181,6 @@ import {
   ContextUsageCard,
   ConversationLifecycleRows,
   ConversationRenameSheet,
-  GoalSetupSheet,
   RuntimePickerSheet,
   SubagentHubSheet,
   WorkProgressStrip,
@@ -208,7 +205,9 @@ import {
 } from './conversationLayout'
 import { Composer, ComposerPopoverContext } from './composer'
 import { segmentUserMessageTokens } from './composerTokens'
-import { draftText, fillLiveStarter, flushLiveDraft, quoteIntoLiveDraft, replaceLiveDraft } from './draft'
+import { composerScopeKey, draftText, fillLiveStarter, flushLiveDraft, quoteIntoLiveDraft, replaceLiveDraft } from './draft'
+import { persistentAction } from './persistent'
+import { linkEffort, persistentRestriction, persistentTurn, type PersistentPicker } from './persistentMode'
 import { shouldUpdateViewportState } from './keyboardMath'
 import { useKeyboardOpen } from './keyboardView'
 import { composeState } from './composition'
@@ -266,7 +265,7 @@ import {
   TopSyncBar,
   useMotionActive,
 } from './chatLoading'
-import { TurnWorkLog } from './turnWorkLog'
+import { TurnWorkLog, TurnWorkDetails } from './turnWorkLog'
 import { isTransientSyncError } from './localStability'
 import { useOptimisticChatRuntime } from './useLocalStability'
 
@@ -1128,8 +1127,6 @@ const PacedReply = memo(function PacedReply({
 
 const EMPTY_TOOLS: NonNullable<Message['tools']> = []
 const EMPTY_RECEIPTS: readonly { toolId: string; receipt: McpActionReceiptData }[] = []
-const EMPTY_HTML_RENDERS: HtmlRenderRef[] = []
-const EMPTY_ARTIFACTS: Artifact[] = []
 const EMPTY_TASK_RUN_HINTS: ReadonlyMap<string, { taskName?: string; trigger?: string }> = new Map()
 const scheduleRunHintCache = new Map<string, Map<string, { taskName: string; trigger?: string }>>()
 const MAINTAIN_VISIBLE_POSITION = { minIndexForVisible: 0 } as const
@@ -1368,9 +1365,6 @@ const MessageRow = memo(function MessageRow({
   onOpenActions?: (message: Message) => void
 }) {
   const { c, dark, t, feedback, reduceMotion } = useKit()
-  const [expanded, expand] = useState(false)
-  const userToggledRef = useRef(false)
-  const wasStreamingRef = useRef(!!m.streaming)
   const hadWaitingPhaseRef = useRef(Boolean(m.role !== 'user' && m.streaming && !m.content))
   const user = m.role === 'user'
   const partitionedTools = useMemo(() => (user ? null : partitionTurnTools(m.tools)), [user, m.tools])
@@ -1380,61 +1374,6 @@ const MessageRow = memo(function MessageRow({
     const out = workTools.filter(isToolActive)
     return out.length ? out : EMPTY_TOOLS
   }, [workTools])
-  const htmlRenders = useMemo(() => {
-    if (!m.tools?.length) return EMPTY_HTML_RENDERS
-    let seen: Set<string> | undefined
-    let out: HtmlRenderRef[] | undefined
-    for (const tool of m.tools) {
-      const hr = tool.htmlRender
-      if (hr) {
-        seen ??= new Set()
-        if (!seen.has(hr.attachmentId)) {
-          seen.add(hr.attachmentId)
-          out ??= []
-          out.push(hr)
-        }
-      }
-    }
-    return out ?? EMPTY_HTML_RENDERS
-  }, [m.tools])
-  const inlineArtifactIds = useMemo(() => {
-    if (user) return undefined
-    const parts: string[] = []
-    if (m.content) parts.push(m.content)
-    if (partitionedTools?.sendToUserTexts.length) {
-      for (const s of partitionedTools.sendToUserTexts) parts.push(s.text)
-    }
-    if (m.segments?.length) {
-      for (const seg of m.segments) {
-        if (seg.kind === 'text' && seg.text) parts.push(seg.text)
-      }
-    }
-    const combined = parts.join('\n\n')
-    const ids = extractInlineArtifactIds(combined)
-    return ids.size ? ids : undefined
-  }, [user, m.content, m.segments, partitionedTools?.sendToUserTexts])
-  const allArtifacts = useMemo(() => {
-    if (!m.artifacts?.length && !m.tools?.length) return EMPTY_ARTIFACTS
-    let seen: Set<string> | undefined
-    let out: Artifact[] | undefined
-    const push = (list?: Artifact[]) => {
-      if (!list?.length) return
-      for (const a of list) {
-        if (a.id && inlineArtifactIds?.has(a.id)) continue
-        const key = a.id || a.path || a.name
-        seen ??= new Set()
-        if (seen.has(key)) continue
-        seen.add(key)
-        out ??= []
-        out.push(a)
-      }
-    }
-    push(m.artifacts)
-    if (m.tools?.length) {
-      for (const tool of m.tools) push(tool.artifacts)
-    }
-    return out ?? EMPTY_ARTIFACTS
-  }, [m.artifacts, m.tools, inlineArtifactIds])
   const event = useMemo(
     () =>
       user
@@ -1487,27 +1426,29 @@ const MessageRow = memo(function MessageRow({
     () => dedupeTurnReceipts(partitionedTools?.receipts ?? EMPTY_RECEIPTS, delegations),
     [partitionedTools?.receipts, delegations],
   )
+  // Only cross-turn presentations need to subscribe to the conversation
+  // attachment index. Ordinary rows remain memoized during streaming.
+  const history = workTools.some(tool => tool.structured) ? use(ReplyArtifactsContext) : undefined
   const interleavedBlocks = useMemo(
-    () => (user || event || subagentNotice ? null : buildInterleavedTurnBlocks(m.segments, workTools, m.reasoning)),
-    [user, event, subagentNotice, m.segments, workTools, m.reasoning],
+    () => user || event || subagentNotice ? null : buildInterleavedTurnBlocks(m.segments, workTools, m.reasoning, {
+      content: m.content, streaming: m.streaming, artifacts: m.artifacts, history, sent: partitionedTools?.sendToUserTexts,
+    }),
+    [user, event, subagentNotice, m.segments, workTools, m.reasoning, m.content, m.streaming, m.artifacts, history, partitionedTools],
   )
+  const viewer = useMemo(() => ({ hostId, conversationId: id, online, onOpenFile }), [hostId, id, online, onOpenFile])
+  const [manualOpen, setManualOpen] = useState<boolean>()
+  const expanded = manualOpen ?? (!!m.streaming || m.streamOutcome === 'cancelled')
+  const toggleTools = useCallback(() => setManualOpen(!expanded), [expanded])
+  const summary = useMemo(() => {
+    if (!interleavedBlocks) return { tools: workTools, reasoning: m.reasoning }
+    const groups = interleavedBlocks.filter(b => b.kind === 'work')
+    return {
+      tools: groups.flatMap(group => group.tools),
+      reasoning: groups.map(group => group.reasoning).filter(Boolean).join('\n\n'),
+    }
+  }, [interleavedBlocks, workTools, m.reasoning])
   const botAvatarLeading = useMemo(() => (bot ? <BotFace bot={bot} size={20} /> : undefined), [bot])
 
-  // Auto-collapse tool details once a live streaming turn finishes (unless the
-  // user explicitly tapped to inspect them). Avoid global LayoutAnimation here
-  // so inverted FlatList cells never jump or overshoot mid-stream.
-  useEffect(() => {
-    const prev = wasStreamingRef.current
-    wasStreamingRef.current = !!m.streaming
-    if (prev && !m.streaming && !userToggledRef.current) {
-      expand(false)
-    }
-  }, [m.streaming])
-
-  const toggleTools = useCallback(() => {
-    userToggledRef.current = true
-    expand((v) => !v)
-  }, [])
   const openDiff = useCallback(() => onOpenTools('diff', m.diffId), [onOpenTools, m.diffId])
   const handleQuoteMsg = useCallback(() => onQuote?.(m.content), [onQuote, m.content])
   const handleSelectMsg = useCallback(() => onSelectText?.(m), [onSelectText, m])
@@ -1596,7 +1537,8 @@ const MessageRow = memo(function MessageRow({
     promotedReceipts.length > 0 ||
     promotedSendTexts.length > 0 ||
     promotedSteers.length > 0 ||
-    Boolean(autoWorkReply)
+    Boolean(autoWorkReply) ||
+    !!interleavedBlocks?.some(block => block.kind === 'delivery')
   const hasReasoning = Boolean(!user && m.reasoning?.trim())
   const hasDelegations = Boolean(!user && delegations?.length)
   const hasActiveDelegation = Boolean(delegations?.some((d) => isDelegationLive(d, online, Boolean(hasActiveRun))))
@@ -1624,9 +1566,7 @@ const MessageRow = memo(function MessageRow({
     !waitingAfterTools &&
     !hasPromotedItems
   const showInterrupted = !user && !m.streaming && (m.streamOutcome === 'cancelled' || m.streamOutcome === 'interrupted')
-  const hasLeadingWorkLog = Boolean(
-    !user && (interleavedBlocks ? interleavedBlocks[0]?.kind === 'work' : hasReasoning || totalTools > 0),
-  )
+  const hasLeadingWorkLog = !user && !!(summary.reasoning?.trim() || summary.tools.length)
   const isLiveWaitIndicator = Boolean(!user && m.streaming && (waitingForFirstToken || waitingAfterTools))
   const hasVisibleAssistantBody = Boolean(
     !user &&
@@ -1635,8 +1575,7 @@ const MessageRow = memo(function MessageRow({
         hasPromotedItems ||
         hasDelegations ||
         inlineSubagentSegments?.length ||
-        htmlRenders.length ||
-        allArtifacts.length ||
+        m.artifacts?.length ||
         m.attachments?.length ||
         m.degraded ||
         m.error ||
@@ -1668,9 +1607,36 @@ const MessageRow = memo(function MessageRow({
         </Txt>
       )}
       {botHeaderMode === 'standalone' && bot && <BotTurnHeader bot={bot} working={m.streaming} />}
+      {hasLeadingWorkLog && (
+        <TurnWorkLog
+          reasoning={summary.reasoning}
+          tools={summary.tools}
+          streaming={!!m.streaming}
+          hasReplyBody={Boolean(m.content)}
+          createdAt={m.createdAt}
+          duration={m.streaming ? undefined : formatDurationMs(m.replyUsage?.durationMs)}
+          color={botInk ?? c.accent}
+          leading={botHeaderMode === 'work_log' ? botAvatarLeading : undefined}
+          divider={botHeaderMode === 'work_log'}
+          expanded={expanded}
+          onToggle={toggleTools}
+        />
+      )}
       {interleavedBlocks ? (
         interleavedBlocks.map((block, idx) =>
-          block.kind === 'text' ? (
+          block.kind === 'delivery' ? (
+            <View key={block.id} style={{ gap: 6 }}>
+              {!!block.caption && <Txt>{block.caption}</Txt>}
+              {!!block.artifacts.length && (
+                <ArtifactStrip hostId={hostId} conversationId={id} artifacts={block.artifacts}
+                  online={online} onOpenFile={onOpenFile} />
+              )}
+              {block.html && (
+                <InlineHtmlRenderCard hostId={hostId} conversationId={id} reference={block.html}
+                  online={online} onSendPrompt={onSendPrompt} />
+              )}
+            </View>
+          ) : block.kind === 'text' ? (
             idx === 0 ? (
               <FirstTokenHandoff key={block.id} animate={hadWaitingPhaseRef.current}>
                 <PacedReply
@@ -1686,36 +1652,12 @@ const MessageRow = memo(function MessageRow({
               />
             )
           ) : (
-            <TurnWorkLog
-              key={block.id}
-              reasoning={block.reasoning}
-              tools={block.tools}
-              streaming={!!m.streaming && (idx === interleavedBlocks.length - 1 || block.tools.some(isToolActive))}
-              hasReplyBody={Boolean(m.content)}
-              createdAt={m.createdAt}
-              color={botInk ?? c.accent}
-              leading={botHeaderMode === 'work_log' && idx === 0 ? botAvatarLeading : undefined}
-              divider={botHeaderMode === 'work_log' && idx === 0}
-              expanded={expanded}
-              onToggle={toggleTools}
-            />
+            expanded && <TurnWorkDetails viewer={viewer} key={block.id} reasoning={block.reasoning}
+              tools={block.tools} createdAt={m.createdAt} />
           ),
         )
-      ) : (
-        (hasReasoning || totalTools > 0) && (
-          <TurnWorkLog
-            reasoning={user ? undefined : m.reasoning}
-            tools={workTools}
-            streaming={!!m.streaming}
-            hasReplyBody={Boolean(m.content)}
-            createdAt={m.createdAt}
-            color={botInk ?? c.accent}
-            leading={botHeaderMode === 'work_log' ? botAvatarLeading : undefined}
-            divider={botHeaderMode === 'work_log'}
-            expanded={expanded}
-            onToggle={toggleTools}
-          />
-        )
+      ) : hasLeadingWorkLog && expanded && (
+        <TurnWorkDetails viewer={viewer} reasoning={m.reasoning} tools={workTools} createdAt={m.createdAt} />
       )}
       {!user &&
         promotedSteers.map((entry) => (
@@ -1822,25 +1764,9 @@ const MessageRow = memo(function MessageRow({
           {m.turnModel}
         </Txt>
       )}
-      {!user &&
-        htmlRenders.map((hr) => (
-          <InlineHtmlRenderCard
-            key={hr.attachmentId}
-            hostId={hostId}
-            conversationId={id}
-            reference={hr}
-            online={online}
-            onSendPrompt={onSendPrompt}
-          />
-        ))}
-      {allArtifacts.length > 0 && (
-        <ArtifactStrip
-          hostId={hostId}
-          conversationId={id}
-          artifacts={allArtifacts}
-          online={online}
-          onOpenFile={onOpenFile}
-        />
+      {(user || event || subagentNotice) && !!m.artifacts?.length && (
+        <ArtifactStrip hostId={hostId} conversationId={id} artifacts={m.artifacts}
+          online={online} onOpenFile={onOpenFile} />
       )}
       {!!m.attachments?.length && (
         <MessageAttachments
@@ -2098,8 +2024,8 @@ function useTurnControls(
         if (warning)
           notice(
             t(
-              '已停止，请在电脑上核对停止标记和目标状态。',
-              'Stopped. Check the stop marker and goal on your computer.',
+              '已停止，请在电脑上核对本轮状态。',
+              'Stopped. Check this turn on your computer.',
             ),
           )
       },
@@ -2811,20 +2737,14 @@ const JumpToLatestOverlayInner = memo(function JumpToLatestOverlayInner({
   onJumpLatest: () => void
   onHidden: () => void
 }) {
-  const { t } = useKit()
-  const added = mark ? messages.findIndex((m) => m.id === mark.id) : 0
+  const added = mark?.id ? messages.findIndex((m) => m.id === mark.id) : 0
   const grew = Boolean(mark && added === 0 && (messages[0]?.content.length ?? 0) > mark.size)
-  const hasUnread = added > 0 || grew || hasActiveRun
-  const jumpLabel = join(
-    t('回到最新', 'Jump to latest'),
-    added > 0 ? t(added + ' 条新消息', added + ' new') : grew && t('有新内容', 'Updated'),
-  )
-
   return (
     <JumpToLatest
       visible={Boolean(mark && !answeringInput)}
-      hasUnread={hasUnread}
-      jumpLabel={jumpLabel}
+      added={added}
+      grew={grew}
+      running={hasActiveRun}
       onJumpLatest={onJumpLatest}
       onHidden={mark ? undefined : onHidden}
     />
@@ -3005,7 +2925,6 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     close: closeRuntime,
   } = useComputerRuntime()
   const [renameOpen, setRenameOpen] = useState(false)
-  const [goalSetupOpen, setGoalSetupOpen] = useState(false)
   const [subagentHubOpen, setSubagentHubOpen] = useState(false)
   const [subagentHubInitialId, setSubagentHubInitialId] = useState<string | null>(null)
   const [nativeRoster, setNativeRoster] = useState<NativeSubagentEntry[]>([])
@@ -3026,6 +2945,9 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     [h.bots, id, chat?.botId, thread?.botId],
   )
   const botId = bot?.id || chat?.botId || thread?.botId
+  const [draftMode, setDraftMode] = useState<PersistentPicker>()
+  const draftPicker = draftMode?.scope === composerScopeKey(h.key, h.environmentId, id) &&
+    !chat?.archived && !botId && h.writable && h.status === 'online' ? draftMode : undefined
   const tint = useMemo(
     () => (bot ? botTint(resolveBotColor(bot, routesOf(mobile.snapshot())), bot.avatar || bot.id, dark) : undefined),
     [bot, dark],
@@ -3067,6 +2989,11 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     [chat?.messages, h.deliveries, localSends, id, chatLoaded, hasMore],
   )
   const messages = timelineProjection.invertedMessages
+  const effortState = linkEffort(
+    chat?.reasoningEffort, draftPicker, chat?.runId,
+    h.status === 'online' && !botId ? persistentTurn(chat, messages, timelineProjection.issuesByMessageId) : undefined,
+  )
+  const { turn: persistent, picker } = effortState
   const prevSubagentsRef = useRef<{
     byMessageId: ReadonlyMap<string, readonly Subagent[]>
     headerSubagents: readonly Subagent[]
@@ -3710,7 +3637,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
 
   const handleQueueFollowUp = useCallback(
     (
-      queued: { text: string; uploads: Host['uploads'][string]; skillId?: string; skillName?: string },
+      queued: { text: string; uploads: Host['uploads'][string]; skillId?: string; skillName?: string; persistent?: boolean },
       mode: ActiveTurnSendMode,
     ) => {
       const current = hostRef.current
@@ -3781,6 +3708,11 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     if (!composeState(h, id, stage, head.skillId, head.text).eligible) return
 
     if (!mobile.canReleaseFollowUp(h.key, h.environmentId, id)) return
+    if (head.persistent && (chat?.agentId !== 'builtin' || botId || persistentRestriction(chat))) {
+      pauseFollowUp(queueKey, head)
+      notice(t('当前对话已不支持持续模式，消息已保留。', 'Persistent is unavailable. The queued message was kept.'))
+      return
+    }
     const popped = removeQueuedFollowUp(queueKey, head.id)
     if (!popped) return
     drainingQueueRef.current = true
@@ -3825,6 +3757,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
     queueKey,
     outboxKey,
     chat?.runId,
+    botId,
     chat?.archived,
     pending.length,
     h,
@@ -4262,8 +4195,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
   const hasWorkProgress = Boolean(
     chat?.todos?.length ||
       chat?.plan?.plan?.trim() ||
-      chat?.plan?.mode === 'plan' ||
-      (chat?.goal && (chat.goal.objective?.trim() || chat.goal.criteria.length > 0)),
+      chat?.plan?.mode === 'plan',
   )
 
   return (
@@ -4274,7 +4206,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
         onBack={flow.back}
         onTitle={openDetails}
         model={chat?.model || runtimeLabel || agent || t('默认模型','Default model')}
-        effort={chat?.reasoningEffort}
+        effort={effortState.display}
         target={runtimeTarget}
         pick={canSwitchRuntime ? pickRuntime : undefined}
         quick={needsHostAction ? <HostAction host={h} compact /> : inlineFiles ?
@@ -4288,6 +4220,7 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
           stage >= 2 && (!inlineFiles || needsHostAction) &&
             {icon:FolderOpen,label:t('项目文件','Project files'),run:()=>tools('files')},
           stage >= 2 && {icon:FolderGit2, label:t('当前改动','Current changes'),run:()=>tools('diff')},
+          persistentAction(picker, t),
           stage >= 3 && h.full && h.writable && isOnline &&
             {icon: Terminal, label:t('交互终端','Terminal'), run:()=>tools('terminal')},
           stage >= 2 && {icon:FileText, label:t('只读输出','Read-only output'),run:()=>tools('output')},
@@ -4470,15 +4403,16 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
               {t(`Hook 警告 · ${chat.hookWarning}`, `Hook warning · ${chat.hookWarning}`)}
             </Txt>
           )}
-          {!hasRelevant && hasWorkProgress && (
+          {(persistent || (!hasRelevant && hasWorkProgress)) && (
             <WorkProgressStrip
+              key={composerScopeKey(h.key, h.environmentId, id)}
+              status={persistent && { ...persistent, stopping: !!turn.stopping }}
               hostKey={h.key}
               conversationId={id}
               writable={h.writable}
               online={isOnline}
-              todos={chat?.todos}
-              plan={chat?.plan}
-              goal={chat?.goal}
+              todos={hasRelevant ? undefined : chat?.todos}
+              plan={hasRelevant ? undefined : chat?.plan}
               running={hasActiveRun}
             />
           )}
@@ -4504,6 +4438,8 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
           <ComposerPopoverContext.Provider value={setComposerPopover}>
             <Composer
               host={composerHost}
+              botId={botId}
+              onPersistentChange={setDraftMode}
               id={id}
               viewport={answeringInput ? viewport : Math.max(0, viewport - controlHeight)}
               recording={recording}
@@ -4639,24 +4575,6 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
               }}
             />
           )}
-          {!chat?.archived && h.status === 'online' && h.writable && !!mobile.goalControl && (
-            <Row
-              icon={Target}
-              title={
-                chat?.goal && chat.goal.status !== 'completed' && chat.goal.status !== 'cancelled'
-                  ? t('编辑持久目标', 'Edit active goal')
-                  : t('启动持久目标', 'Start persistent goal')
-              }
-              subtitle={
-                chat?.goal?.objective ||
-                t('设定终态目标与验收标准，代理持续迭代直至达成', 'Run autonomously against verified acceptance criteria')
-              }
-              onPress={() => {
-                show(false)
-                setGoalSetupOpen(true)
-              }}
-            />
-          )}
           {showSubagentMenuItem && (
             <Row
               icon={Users}
@@ -4702,19 +4620,6 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
           close={() => setRenameOpen(false)}
         />
       )}
-      {goalSetupOpen && (
-        <GoalSetupSheet
-          hostKey={h.key}
-          conversationId={id}
-          initialObjective={
-            chat?.goal && chat.goal.status !== 'completed' && chat.goal.status !== 'cancelled'
-              ? chat.goal.objective
-              : ''
-          }
-          isEdit={Boolean(chat?.goal && chat.goal.status !== 'completed' && chat.goal.status !== 'cancelled')}
-          close={() => setGoalSetupOpen(false)}
-        />
-      )}
       {subagentHubOpen && (
         <SubagentHubSheet
           hostKey={h.key}
@@ -4736,15 +4641,14 @@ export function Conversation({ host: h, page }: { host: Host; page: ChatPage }) 
       {runtimeOpen && (
         <RuntimePickerSheet
           host={h}
+          effort={effortState}
           conversationId={id}
           projectId={chat?.projectId || thread?.projectId}
           currentAgentId={chat?.agentId}
           currentAgentName={agent}
           currentModel={chat?.model}
           currentProviderId={chat?.providerId}
-          currentReasoning={chat?.reasoningEffort}
           runtimeLocked={chat?.runtimeLocked}
-          running={Boolean(chat?.runId)}
           anchor={runtimeOpen.anchor}
           effortOnly={runtimeOpen.effortOnly}
           close={closeRuntime}

@@ -1573,35 +1573,6 @@ export function createMobile(native: Transport, uuid: () => string, stage: numbe
       void s.open(cid, undefined, true, false).catch(ignored)
       void s.resync()
     },
-    async goalControl(key, cid, action) {
-      const s = session(key)
-      id(cid)
-      check(s.state.writable, 'DENIED')
-      let cmd: string
-      let args: Record<string, unknown> = { conversationId: cid }
-      switch (action.kind) {
-        case 'start':
-        case 'edit': {
-          const objective = action.objective.trim()
-          check(objective.length > 0 && objective.length <= 4000, 'INVALID')
-          cmd = action.kind === 'start' ? 'chat_start_goal' : 'chat_edit_goal'
-          args = { conversationId: cid, objective }
-          break
-        }
-        case 'pause':
-          cmd = 'chat_pause_goal'
-          break
-        case 'resume':
-          cmd = 'chat_resume_goal'
-          break
-        case 'cancel':
-          cmd = 'chat_cancel_goal'
-          break
-      }
-      await s.request(true)(cmd, args, uuid())
-      await s.open(cid, undefined, true, false)
-      void s.resync()
-    },
     async subagentRoster(key, cid) {
       const s = session(key)
       id(cid)

@@ -296,6 +296,19 @@ function parseReceiptStructured(
   serverName?: string,
 ): Record<string, unknown> | undefined {
   if (!record(raw)) return undefined
+  if (source === 'native' && raw.type === 'image_read') return { type: raw.type }
+  // Presentation IDs are part of the desktop timeline. Keep only the
+  // display fields of the native envelope (never arbitrary tool payloads).
+  if (source === 'native' && toolName === 'present_artifacts' && raw.type === 'artifact_presentation') {
+    const ids = raw.artifactIds ?? raw.artifact_ids
+    if (!Array.isArray(ids)) return undefined
+    return {
+      type: raw.type,
+      artifactIds: [...new Set(ids.flatMap(id => typeof id === 'string' && id.trim() ? [id.trim()] : []))],
+      ...(raw.mode === 'prepare' || raw.mode === 'preview' ? { mode: raw.mode } : {}),
+      ...(typeof raw.caption === 'string' && raw.caption.trim() ? { caption: raw.caption.trim() } : {}),
+    }
+  }
   const hasExplicitReceipt =
     'botDirectMessage' in raw ||
     'kivioMcpResult' in raw ||
@@ -760,7 +773,9 @@ export function readWindow(raw: unknown, conversationId: string): Window {
   const result = object(raw)
   const c = object(result.conversation)
   check(result.success === true && c.id === conversationId)
-  const runtime = record(c.agent_runtime) ? c.agent_runtime : {}
+  const rawRuntime = c.agent_runtime ?? c.agentRuntime
+  const runtime = record(rawRuntime) ? rawRuntime : {}
+  const replyModels = c.reply_models ?? c.replyModels
   const revision = integer(c.revision)
   const start = integer(result.history_start)
   const gap = record(result.history_gap)
@@ -805,6 +820,7 @@ export function readWindow(raw: unknown, conversationId: string): Window {
       messages: list,
       agent: agent(runtime),
       ...(runtimeAgentId ? { agentId: runtimeAgentId } : {}),
+      ...(Array.isArray(replyModels) ? { replyModelCount: replyModels.length } : {}),
       model: str(runtime.externalModel ?? runtime.external_model ?? c.model),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(runtimeLocked ? { runtimeLocked: true } : {}),

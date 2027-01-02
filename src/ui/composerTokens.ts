@@ -252,6 +252,7 @@ export function buildSlashSuggestions(opts: {
   trigger: '/' | '$'
   query: string
   atMessageStart?: boolean
+  persistent?: boolean
   zh: boolean
   canDock: boolean
   canTerminal: boolean
@@ -411,16 +412,16 @@ export function buildSlashSuggestions(opts: {
           },
         ]
       : []),
-    {
-      id: 'cli:goal',
-      slash: '/goal',
-      label: 'goal',
-      title: '/goal',
-      description: t('持续推进直至验收目标达成', 'Run persistently until goal passes'),
+    ...(opts.persistent ? [{
+      id: 'cli:persistent',
+      slash: '/persistent' as const,
+      label: 'persistent',
+      title: '/persistent',
+      description: t('在本轮持续推进并复查结果', 'Keep working and check the result this turn'),
       category: 'Agent',
-      kind: 'cli',
-      keywords: ['goal', 'objective', '目标', '持续执行'],
-    },
+      kind: 'cli' as const,
+      keywords: ['persistent', 'goal', 'objective', '目标', '持续模式', '持续执行'],
+    }] : []),
   ]
 
   const seenSlash = new Set<string>()
@@ -441,6 +442,8 @@ export function buildSlashSuggestions(opts: {
     const isSkill = isDollar || !!ext.isSkill || ext.name.startsWith('skill:')
     if (trigger === '$' && !isSkill) continue
     if (!isSkill && !atMessageStart) continue
+    // An older host catalog may still advertise the retired built-in alias.
+    if (opts.persistent && !isSkill && /^(goal|persistent)$/i.test(cleanName)) continue
     if (!isSkill && cleanName === 'clear') continue // handled by local `/clear`
     if (!isSkill && cleanName === 'compact' && !hasMessages) continue
     const prefix: '/' | '$' = trigger === '$' ? '$' : isDollar ? '$' : '/'

@@ -353,11 +353,14 @@ export function PhoneTimeline({
       latest: onJumpLatest,
     }
   }, [drag, limit, list, offset, viewport, onJumpLatest, reduceMotion])
-  const mark = useRef(turns.length)
+  const tail = (active && live?.text) || turns.at(-1)?.text || ''
+  const mark = useRef({ id, count: turns.length, size: tail.length })
   useLayoutEffect(() => {
-    if (!reading) mark.current = turns.length
-  }, [reading, turns.length])
-  const newer = Math.max(0, turns.length - mark.current)
+    if (!reading || mark.current.id !== id) mark.current = { id, count: turns.length, size: tail.length }
+  }, [id, reading, turns.length, tail.length])
+  const same = mark.current.id === id
+  const newer = same ? Math.max(0, turns.length - mark.current.count) : 0
+  const grew = same && turns.length === mark.current.count && tail.length > mark.current.size
   const lastSend = useRef(sent)
   const latestRequest = turns[turns.length - 1]?.art?.ticket
   const lastRequest = useRef(latestRequest)
@@ -396,15 +399,9 @@ export function PhoneTimeline({
       </LiveProgress.Provider>
       <JumpToLatest
         visible={reading}
-        hasUnread={newer > 0 || !!active}
-        jumpLabel={
-          newer
-            ? t(
-                `回到最新，${newer} 条新消息`,
-                `Jump to latest, ${newer} new ${newer === 1 ? 'message' : 'messages'}`,
-              )
-            : t('回到最新', 'Jump to latest')
-        }
+        added={newer}
+        grew={grew}
+        running={!!active}
         onJumpLatest={onJumpLatest}
       />
     </View>

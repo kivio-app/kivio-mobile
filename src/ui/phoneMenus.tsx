@@ -30,8 +30,8 @@ import { useKit } from './kit'
 import { Icon } from './phoneKit'
 import {ActionMenu, type MenuActions,usePressPulse, MotionPress, usePopupTransition} from './phoneMotion'
 import { effortInk } from './desktopPalette'
-import { EffortSlider, railHeader, railPadding, railHeight } from './effortSlider'
-import { compactEffort, slideIndex, effortStops, effortPosition } from './phoneSelection'
+import { EffortSlider, railHeader, railHeight } from './effortSlider'
+import { compactEffort, slideIndex, effortStops, effortPosition, effortBadgeWidth, effortRailStart, effortRailWidth } from './phoneSelection'
 
 type Slot = 'mode' | 'model' | 'access'
 export type MenuChoice = {
@@ -219,7 +219,7 @@ export function ChatHeader({
     Math.ceil((key === 'model' ? 55 : key === 'access' ? 59 : 44) * Math.max(1, fontScale))
   const maxHeight = Math.max(52, room - barHeight - 30)
   const w = (key: Slot) =>
-    Math.min(Math.max(1, width - 20), key === 'mode' ? 294 : key === 'access' ? 286 : 318)
+    Math.min(Math.max(1, width - 20), key === 'mode' ? 344 : key === 'access' ? 286 : 318)
   function left(key: Slot) {
     const x = startX(key)
     const button = frames.current[key]?.width ?? 100
@@ -284,7 +284,7 @@ export function ChatHeader({
         }}
         style={{
           flexShrink: k === 'model' ? 1 : 0,
-          maxWidth: badge ? '46%' : undefined,
+          width: badge ? effortBadgeWidth : undefined,
           alignSelf: 'center',
         }}
       >
@@ -307,9 +307,10 @@ export function ChatHeader({
               const pos =
                 over && stops.length > 0
                   ? effortPosition(
-                      local - padding - railPadding,
-                      w(k) - 2 * (padding + railPadding),
+                      local - padding - effortRailStart,
+                      effortRailWidth(w(k) - 2 * padding),
                       stops.length,
+                      stops[0].key,
                     )
                   : undefined
               setPreview(pos)
@@ -328,7 +329,8 @@ export function ChatHeader({
           }}
           style={{
             height: hitHeight,
-            minWidth: badge || access ? 44 : undefined,
+            width: badge ? effortBadgeWidth : undefined,
+            minWidth: access ? 44 : undefined,
             justifyContent: 'center',
             alignItems: 'center',
             paddingHorizontal: access ? 8 : badge ? 8 : 0,
@@ -360,6 +362,7 @@ export function ChatHeader({
                 maxFontSizeMultiplier={1.2}
                 style={{
                   flexShrink: 1,
+                  ...(badge ? { flex: 1, textAlign: 'center' as const } : {}),
                   fontSize: badge ? 12 : 13,
                   fontWeight: badge ? '700' : '500',
                   color: badge ? effortInk(titles.mode, c, dark) : on ? c.accent : c.text,

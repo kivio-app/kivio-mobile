@@ -1,5 +1,5 @@
 import { corners } from './corners'
-import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react'
 import { Animated, ScrollView, StyleSheet, View } from 'react-native'
 import * as Clipboard from 'expo-clipboard'
 import {
@@ -30,7 +30,10 @@ import {
   reasoningTail,
   resolveToolDisplay,
 } from './streamMotion'
+import { ArtifactStrip } from './richMedia'
+import { readImages } from './turnLayout'
 
+type Viewer = Omit<ComponentProps<typeof ArtifactStrip>, 'artifacts'>
 type ToolItem = NonNullable<Message['tools']>[number]
 
 function toolGlyph(name: string): LucideIcon {
@@ -84,7 +87,9 @@ const MiniCopyButton = memo(function MiniCopyButton({ text, label }: { text: str
 const WorkLogToolRow = memo(function WorkLogToolRow({
   tool,
   createdAt,
+  viewer,
 }: {
+  viewer: Viewer
   tool: ToolItem
   createdAt: number
 }) {
@@ -111,7 +116,8 @@ const WorkLogToolRow = memo(function WorkLogToolRow({
   const hasRawArgs = Boolean(
     tool.arguments?.trim() || (resolved.innerArgs && Object.keys(resolved.innerArgs).length > 0),
   )
-  const hasPayload = Boolean(hasRawArgs || tool.output || tool.error)
+  const images = useMemo(() => readImages(tool), [tool])
+  const hasPayload = Boolean(images.length || hasRawArgs || tool.output || tool.error)
   // Lazily parse & format full arguments only when the user actually expands this tool row.
   const cleanedArgs = useMemo(
     () =>
@@ -169,7 +175,7 @@ const WorkLogToolRow = memo(function WorkLogToolRow({
               flexShrink: detail ? 0 : 1,
             }}
           >
-            {verb}
+            {images.length ? t(`查看了 ${images.length} 张图片`, `Viewed ${images.length} image${images.length === 1 ? '' : 's'}`) : verb}
           </Txt>
           {!!detail && (
             <Txt
@@ -217,6 +223,7 @@ const WorkLogToolRow = memo(function WorkLogToolRow({
             </Txt>
             <RunStatus value={tool.status} />
           </View>
+          {!!images.length && <ArtifactStrip {...viewer} artifacts={images} />}
           {!!cleanedArgs && (
             <Txt kind="mono" selectable style={{ fontSize: 12, lineHeight: 17.5, color: c.secondary }}>
               {cleanedArgs}
@@ -358,7 +365,11 @@ export const TurnWorkLog = memo(function TurnWorkLog({
   divider = false,
   expanded,
   onToggle,
+  duration,
 }: {
+  expanded: boolean
+  onToggle: () => void
+  duration?: string
   reasoning?: string
   tools?: ToolItem[]
   streaming: boolean
@@ -367,8 +378,6 @@ export const TurnWorkLog = memo(function TurnWorkLog({
   color?: string
   leading?: ReactNode
   divider?: boolean
-  expanded: boolean
-  onToggle: () => void
 }) {
   const { c, t, feedback, reduceMotion } = useKit()
   const chevronStyle = useRotation(expanded, reduceMotion, '0deg', '90deg')
@@ -420,8 +429,9 @@ export const TurnWorkLog = memo(function TurnWorkLog({
   const liveTail = isLiveInitialThinking ? reasoningTail(trimmedReasoning, 1) : ''
 
   // Build concise single-line settled fold label.
-  const settledLabel =
-    hasReasoning && totalTools > 0
+  const settledLabel = duration
+    ? t(`已处理 ${duration}`, `Worked for ${duration}`)
+    : hasReasoning && totalTools > 0
       ? t(`已思考 · ${totalTools} 步`, `Thought · ${totalTools} ${totalTools === 1 ? 'step' : 'steps'}`)
       : hasReasoning
         ? t('思考过程', 'Thought')
@@ -578,38 +588,6 @@ export const TurnWorkLog = memo(function TurnWorkLog({
         </Txt>
       )}
 
-      {/* Expanded T3-style borderless WorkLogRows */}
-      {expanded && (
-        <RevealMotion animate reduce={reduceMotion} offset={-4} duration={135}>
-          <View style={{ paddingTop: 4, paddingBottom: 4, gap: 2 }}>
-          {hasReasoning && (
-            totalTools === 0 ? (
-              <View
-                style={{
-                  marginLeft: 6,
-                  paddingLeft: 12,
-                  borderLeftWidth: 1.5,
-                  borderColor: c.border,
-                  paddingVertical: 2,
-                }}
-              >
-                <ScrollView nestedScrollEnabled style={{ maxHeight: 260 }}>
-                  <Txt kind="meta" selectable style={{ fontSize: 13, lineHeight: 19.5, color: c.secondary }}>
-                    {trimmedReasoning}
-                  </Txt>
-                </ScrollView>
-              </View>
-            ) : (
-              <ExpandedReasoningRow trimmedReasoning={trimmedReasoning} />
-            )
-          )}
-
-          {toolList.map((tool) => (
-            <WorkLogToolRow key={tool.id} tool={tool} createdAt={createdAt} />
-          ))}
-          </View>
-        </RevealMotion>
-      )}
       {divider && (
         <View
           pointerEvents="none"
@@ -621,5 +599,49 @@ export const TurnWorkLog = memo(function TurnWorkLog({
         />
       )}
     </View>
+  )
+})
+
+// The single header controls disclosure, but details stay between the same
+// text and delivery segments in both the live and restored message.
+export const TurnWorkDetails = memo(function TurnWorkDetails({ tools, reasoning, createdAt, viewer }: {
+  viewer: Viewer
+  tools: ToolItem[]; reasoning?: string; createdAt: number
+}) {
+  const { c, reduceMotion } = useKit()
+  const trimmedReasoning = reasoning?.trim() || ''
+  const hasReasoning = !!trimmedReasoning
+  const toolList = tools
+  const totalTools = tools.length
+  return (
+    <RevealMotion animate reduce={reduceMotion} offset={-4} duration={135}>
+      <View style={{ paddingTop: 4, paddingBottom: 4, gap: 2 }}>
+      {hasReasoning && (
+        totalTools === 0 ? (
+          <View
+            style={{
+              marginLeft: 6,
+              paddingLeft: 12,
+              borderLeftWidth: 1.5,
+              borderColor: c.border,
+              paddingVertical: 2,
+            }}
+          >
+            <ScrollView nestedScrollEnabled style={{ maxHeight: 260 }}>
+              <Txt kind="meta" selectable style={{ fontSize: 13, lineHeight: 19.5, color: c.secondary }}>
+                {trimmedReasoning}
+              </Txt>
+            </ScrollView>
+          </View>
+        ) : (
+          <ExpandedReasoningRow trimmedReasoning={trimmedReasoning} />
+        )
+      )}
+
+      {toolList.map((tool) => (
+        <WorkLogToolRow key={tool.id} tool={tool} createdAt={createdAt} viewer={viewer} />
+      ))}
+      </View>
+    </RevealMotion>
   )
 })

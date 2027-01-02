@@ -1125,12 +1125,21 @@ test('buildInterleavedTurnBlocks keeps layout stable when reasoning precedes [te
   assert.ok(blocks)
   assert.deepEqual(
     blocks.map((b) => b.kind),
-    ['work', 'text', 'work', 'text'],
+    ['work', 'text', 'work', 'work', 'text'],
   )
   assert.equal(blocks[0]?.kind === 'work' ? blocks[0].reasoning : '', '先检查配置文件')
   assert.equal(blocks[1]?.kind === 'text' ? blocks[1].text : '', '我先读取配置看下。')
-  assert.equal(blocks[2]?.kind === 'work' ? blocks[2].reasoning : '', '确认字段无误')
-  assert.equal(blocks[3]?.kind === 'text' ? blocks[3].text : '', '检查完成，一切正常。')
+  // One disclosure owns both groups. Opening it must not move the second
+  // thought above the tool that produced the evidence it talks about.
+  assert.equal(blocks[2]?.kind === 'work' ? blocks[2].tools[0]?.id : '', 'tool_1')
+  assert.equal(blocks[3]?.kind === 'work' ? blocks[3].reasoning : '', '确认字段无误')
+  assert.equal(blocks[4]?.kind === 'text' ? blocks[4].text : '', '检查完成，一切正常。')
+  for (const streaming of [true, false]) {
+    const replay = buildInterleavedTurnBlocks(segments, tools, undefined, {
+      streaming, content: '检查完成，一切正常。',
+    })
+    assert.deepEqual(replay, blocks)
+  }
 
   // Standard [work, text] turn without text-before-work stays non-interleaved (null)
   const simple = buildInterleavedTurnBlocks(

@@ -1,4 +1,4 @@
-import type { Message, MessageSegment, Pending, RetryStatus } from '../core/types'
+import type { Message, Pending, RetryStatus } from '../core/types'
 import { graphemeBoundaries } from './textBoundaries'
 
 export type Translate = (zh: string, en: string) => string
@@ -992,79 +992,7 @@ export function trimStreamingCodeBody(body: string): string {
   return body.replace(/\r?\n[ \t]{0,3}(?:\x60{1,2}|~{1,2})[ \t]*$/, '')
 }
 
-export type InterleavedTurnBlock =
-  | { kind: 'text'; id: string; text: string }
-  | { kind: 'work'; id: string; tools: NonNullable<Message['tools']>; reasoning?: string }
-
-export function buildInterleavedTurnBlocks(
-  segments: readonly MessageSegment[] | undefined,
-  tools: Message['tools'],
-  reasoning: string | undefined,
-): InterleavedTurnBlock[] | null {
-  if (!segments?.length || !tools?.length) return null
-  const toolById = new Map(tools.map((t) => [t.id, t]))
-  const placedTools = new Set<string>()
-  const blocks: InterleavedTurnBlock[] = []
-  const hasSegmentReasoning = segments.some((s) => s.kind === 'reasoning' && Boolean(s.text?.trim()))
-  let fallbackReasoningAttached = hasSegmentReasoning || !reasoning?.trim()
-
-  for (const seg of segments) {
-    if (seg.kind === 'text') {
-      const txt = seg.text ?? ''
-      if (!txt.trim()) continue
-      const prev = blocks.at(-1)
-      if (prev?.kind === 'text') {
-        prev.text = `${prev.text}${txt}`
-      } else {
-        blocks.push({ kind: 'text', id: seg.id, text: txt })
-      }
-    } else if (seg.kind === 'tool' && seg.toolCallId) {
-      const matched = toolById.get(seg.toolCallId)
-      if (!matched || placedTools.has(matched.id)) continue
-      placedTools.add(matched.id)
-      const attachReasoning = !fallbackReasoningAttached ? reasoning : undefined
-      fallbackReasoningAttached = true
-      const prev = blocks.at(-1)
-      if (prev?.kind === 'work') {
-        prev.tools.push(matched)
-        if (attachReasoning && !prev.reasoning) prev.reasoning = attachReasoning
-      } else {
-        blocks.push({
-          kind: 'work',
-          id: seg.id,
-          tools: [matched],
-          ...(attachReasoning ? { reasoning: attachReasoning } : {}),
-        })
-      }
-    } else if (seg.kind === 'reasoning') {
-      const text = seg.text?.trim() ? seg.text : !fallbackReasoningAttached ? reasoning : undefined
-      if (text?.trim()) {
-        if (!seg.text?.trim()) fallbackReasoningAttached = true
-        const prev = blocks.at(-1)
-        if (prev?.kind === 'work') {
-          prev.reasoning = prev.reasoning ? `${prev.reasoning}\n\n${text}` : text
-        } else {
-          blocks.push({ kind: 'work', id: seg.id, tools: [], reasoning: text })
-        }
-      }
-    }
-  }
-
-  // Switch to interleaved layout whenever text genuinely precedes a tool/work block
-  // (including when an initial reasoning block sits at index 0 before `[text, work, text]`).
-  const firstTextIdx = blocks.findIndex((b) => b.kind === 'text')
-  if (firstTextIdx < 0) return null
-  const hasWorkAfterText = blocks.some((b, idx) => b.kind === 'work' && idx > firstTextIdx)
-  if (!hasWorkAfterText) return null
-
-  const leftover = tools.filter((t) => !placedTools.has(t.id))
-  if (leftover.length) {
-    const lastWork = [...blocks].reverse().find((b): b is Extract<InterleavedTurnBlock, { kind: 'work' }> => b.kind === 'work')
-    if (lastWork) lastWork.tools.push(...leftover)
-    else blocks.push({ kind: 'work', id: 'seg_work_tail', tools: leftover })
-  }
-  return blocks
-}
+export { buildInterleavedTurnBlocks, type InterleavedTurnBlock } from './turnLayout'
 
 export interface AutoHistoryParams {
   offset: number

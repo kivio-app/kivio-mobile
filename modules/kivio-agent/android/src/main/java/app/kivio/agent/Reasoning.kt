@@ -40,7 +40,7 @@ internal data class Efforts(val values:List<String>,val default:String?=null,val
             .firstNotNullOfOrNull { entry.opt(it) as? String }
           else -> null
         }
-        word?.takeIf { token.matches(it) && it.lowercase() !in setOf("persistent","default") }
+        word?.trim()?.takeIf { token.matches(it) && it.lowercase() !in setOf("persistent","default") }
       }.distinct().take(24)
     }
     fun decode(obj:JSONObject):Efforts {
@@ -54,16 +54,37 @@ internal data class Efforts(val values:List<String>,val default:String?=null,val
       val caps=item.optJSONObject("capabilities")
       if(item.opt("reasoning")==false || caps?.opt("reasoning")==false) return unavailable
       val sources=listOfNotNull(reasoning,caps?.optJSONObject("reasoning"),item,caps)
+      val toggle=sources.firstNotNullOfOrNull { obj ->
+        (obj.opt("thinkingOff") ?: obj.opt("thinking_off")) as? Boolean
+      }
+      fun declaredOptions(values:List<String>,default:String?=null,nested:Boolean=openRouter):Efforts {
+        val off=setOf("none","off","disabled")
+        val names=when {
+          toggle==false -> values.filterNot { it.lowercase() in off }
+          toggle==true && values.none { it.lowercase() in off } -> listOf("none")+values
+          else -> values
+        }
+        return Efforts(names,default?.takeIf { it in names },nested)
+      }
       for(obj in sources) {
         val nested=openRouter || obj===reasoning || obj===caps?.optJSONObject("reasoning")
         val fields=listOf("supported_efforts","supportedEfforts","reasoning_efforts","reasoningEfforts",
           "supported_reasoning_efforts","supportedReasoningEfforts","supported_reasoning_levels",
-          "supportedReasoningLevels","reasoning_levels","reasoningLevels","efforts")
+          "supportedReasoningLevels","reasoning_effort_levels","reasoning_levels","reasoningLevels","efforts")
         val declared=fields.find { obj.has(it) }
         val scoped=obj===reasoning || obj===caps?.optJSONObject("reasoning")
         val keys=listOf("reasoning_effort","reasoningEffort","reasoning_level","reasoningLevel")+
           if(scoped) listOf("effort","levels","level") else emptyList()
-        val field=declared ?: keys.find { obj.opt(it) is JSONArray || obj.opt(it) is JSONObject } ?: continue
+        val field=declared ?: keys.find { obj.opt(it) is JSONArray || obj.opt(it) is JSONObject }
+        if(field==null) {
+          val descriptor=obj.optJSONObject("effort")
+          val list=descriptor?.optJSONArray("supported_levels") ?: obj.optJSONObject("supports")?.optJSONArray("reasoning_effort")
+          if(list!=null) return declaredOptions(levels(list),descriptor?.optString("default"))
+          if(descriptor?.opt("supported")==false) return unavailable
+          val flags=(standard+listOf("xhigh","max")).filter { descriptor?.optJSONObject(it)?.optBoolean("supported")==true }
+          if(flags.isNotEmpty()) return declaredOptions(flags)
+          continue
+        }
         val spec=obj.optJSONObject(field)
         val list=spec?.optJSONArray("enum") ?: spec?.optJSONArray("values") ?: spec?.optJSONArray("options")
           ?: obj.optJSONArray(field)
@@ -71,8 +92,9 @@ internal data class Efforts(val values:List<String>,val default:String?=null,val
         val default=listOfNotNull(spec?.opt("default") as? String) + listOf("default_effort","defaultEffort",
           "default_reasoning_effort","defaultReasoningEffort","defaultReasoningLevel","default_reasoning_level")
           .mapNotNull { obj.opt(it) as? String }
-        return Efforts(names,default.firstOrNull { it in names },nested)
+        return declaredOptions(names,default.firstOrNull { it in names },nested)
       }
+      if(toggle==true) return declaredOptions(emptyList())
       return if(openRouter || reasoning!=null) unavailable else null
     }
 
@@ -83,16 +105,15 @@ internal data class Efforts(val values:List<String>,val default:String?=null,val
       if(endpoint=="device") return unavailable
       profile.optJSONObject("efforts")?.let {return decode(it)}
       val host=runCatching {URI(endpoint).host}.getOrNull().orEmpty()
-      val model=profile.optString("model").lowercase()
+      val model=profile.optString("model").trim().lowercase()
       val base=model.replace(snapshots,"")
-      val known=bundled[model] ?: bundled[base]
+      val unqualified=model.substringAfterLast('/')
+      val known=bundled[model] ?: bundled[base] ?: bundled[unqualified] ?: bundled[unqualified.replace(snapshots,"")]
       if(host.equals("openrouter.ai",true)) return known?.copy(nested=true) ?: unavailable
       // Prefer exact database matches. These exceptions cover older IDs and
       // restrictions on direct provider endpoints that vary across gateways.
       if(host.equals("api.openai.com",true) && base in setOf("gpt-5.2-pro","gpt-5.4-pro","gpt-5.5-pro"))
         return Efforts(listOf("medium","high","xhigh"))
-      if(host.equals("api.deepseek.com",true) && base in setOf("deepseek-flash","deepseek-v4-flash","deepseek-v4-flash-vision-exp","deepseek-v4-pro"))
-        return Efforts(listOf("none","low","high","max"))
       return known ?: when(base) {
         "o1","o3","o3-mini","o4-mini" -> Efforts(standard)
         else -> unavailable

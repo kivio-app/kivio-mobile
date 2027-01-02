@@ -101,3 +101,23 @@ test('insets, split widths and oversized scrolling content stay clear of the edg
             assert.ok(p.pivotX >= 0 && p.pivotX <= p.width)
           }
 })
+
+test('composer checklists grow upward even when a short list fits below', () => {
+  const button = { x: 201, y: 506, width: 92, height: 42 }
+  for (const listHeight of [84, 212, 600]) {
+    const card = popupPlacement(room, button, 'above', 336, listHeight)
+    assert.equal(card.flip, true)
+    assert.equal(card.top + Math.min(listHeight, card.maxHeight), button.y - 4)
+    assert.ok(card.top >= 46)
+  }
+  assert.equal(popupPlacement(room, button, 'details', 336, 84).flip, false)
+})
+
+test('a narrow checklist stays in its safe pane when the keyboard is open', () => {
+  const available = pickerRoom({ ...room, width: 304 }, { open: true, screenY: 386, height: 454 })
+  const button = { x: 230, y: 274, width: 64, height: 42 }
+  const card = popupPlacement(available, button, 'above', 336, 330)
+  assert.equal(card.flip, true)
+  assert.ok(card.left >= 11 && card.left + card.width <= 293)
+  assert.ok(card.top >= 46 && card.top + card.maxHeight < button.y)
+})

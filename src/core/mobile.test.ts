@@ -11,6 +11,7 @@ import { Journal, baseline, canResume, submit, isPlain } from './journal'
 import { applyDirectory, orderThreads } from './directory'
 import { applyEvent, appendHistory, eventValue, pendingRows, readWindow, recover, syncValue } from './chat'
 import { automations, schedules } from './work'
+import { linkMessage } from '../ui/persistentMode'
 
 const rawChat = (cid = 'conv', revision = 2) => ({
   success: true,
@@ -209,6 +210,27 @@ function environment(stage = 3) {
     },
   }
 }
+
+test('Link sends Persistent through one journalled message, leaving the next send and effort untouched', async t => {
+  const { mobile, start, host, calls } = environment()
+  t.after(() => mobile.stop())
+  await start()
+  await mobile.open('A', 'conv')
+  const chat = host('A').chats.conv
+  const userMessageId = 'msg_' + randomUUID()
+  await mobile.send('A', 'conv', linkMessage(chat, 'Review the changes', true).content, [], 'review', undefined, userMessageId)
+  // Like the conversation screen, wait for the acknowledged window. A second
+  // write racing the first receipt must never bypass revision checks.
+  await mobile.open('A', 'conv')
+  assert.equal(mobile.canReleaseFollowUp('A', 'A', 'conv'), true)
+  await mobile.send('A', 'conv', linkMessage(host('A').chats.conv, 'Next task').content)
+  const sends = calls.filter(c => c.cmd === 'chat_send_message')
+  assert.deepEqual(sends.map(c => c.args.content), ['/persistent Review the changes', 'Next task'])
+  assert.equal(sends[0].args.userMessageId, userMessageId)
+  assert.equal(sends[0].args.activeSkillId, 'review')
+  assert.ok(sends[0].commandId)
+  assert.equal(calls.some(c => c.cmd.endsWith('_goal') || c.cmd === 'chat_update_conversation'), false)
+})
 
 test('switching effort on a bound desktop conversation respects the provider and explicitly resets to default', async (t) => {
   const { mobile, native, start, host } = environment()
@@ -4842,13 +4864,11 @@ for (const [mode, change] of [
   })
 }
 
-test('mobile steer, followUp, protocol segments, lifecycle actions, and Plan/Goal/Subagent controls', async (t) => {
+test('mobile steer, followUp, lifecycle, Plan/Subagent controls and historical goal metadata', async (t) => {
   const e = environment()
   t.after(() => e.mobile.stop())
   const calls: Array<{ cmd: string; args: Record<string, unknown> }> = []
   let planMode: 'act' | 'plan' = 'act'
-  let goalObj = ''
-  let goalStatus = 'active'
   let convTitle = 'Initial'
   let convArchived = false
   let convPinned = false
@@ -4876,17 +4896,13 @@ test('mobile steer, followUp, protocol segments, lifecycle actions, and Plan/Goa
             plan: planMode === 'plan' ? '# Test Plan' : null,
             updated_at: 2,
           },
-          ...(goalObj
-            ? {
-                goal_state: {
-                  id: 'g1',
-                  objective: goalObj,
-                  status: goalStatus,
-                  criteria: [{ id: 'c1', text: 'Pass checks', verified: false }],
-                  updated_at: 2,
-                },
-              }
-            : {}),
+          goal_state: {
+            id: 'g1',
+            objective: 'Historical goal',
+            status: 'paused',
+            criteria: [{ id: 'c1', text: 'Pass checks', verified: false }],
+            updated_at: 2,
+          },
           messages: [{ id: 'm1', role: 'user', content: 'Hello', timestamp: 2 }],
         },
       }
@@ -4908,23 +4924,6 @@ test('mobile steer, followUp, protocol segments, lifecycle actions, and Plan/Goa
       return { success: true }
     }
     if (cmd === 'chat_execute_agent_plan') return { success: true }
-    if (cmd === 'chat_start_goal' || cmd === 'chat_edit_goal') {
-      goalObj = String(args.objective ?? '')
-      goalStatus = 'active'
-      return { id: 'conv' }
-    }
-    if (cmd === 'chat_pause_goal') {
-      goalStatus = 'paused'
-      return { id: 'conv' }
-    }
-    if (cmd === 'chat_resume_goal') {
-      goalStatus = 'active'
-      return { id: 'conv' }
-    }
-    if (cmd === 'chat_cancel_goal') {
-      goalStatus = 'cancelled'
-      return { id: 'conv' }
-    }
     if (cmd === 'chat_subagent_snapshot') {
       return {
         agents: [
@@ -5132,20 +5131,17 @@ test('mobile steer, followUp, protocol segments, lifecycle actions, and Plan/Goa
   assert(calls.some((c) => c.cmd === 'chat_steer_message' && c.args.content === 'Focus on security'))
   assert(calls.some((c) => c.cmd === 'chat_follow_up_message' && c.args.content === 'Then add tests'))
 
-  // Plan & Goal & Subagent controls
+  // Old desktop data is readable, but no longer controls the active run.
   await e.mobile.setPlanMode?.('A', 'conv', 'plan')
   assert.equal(e.host('A').chats.conv?.plan?.mode, 'plan')
   await e.mobile.executePlan?.('A', 'conv')
   assert(calls.some((c) => c.cmd === 'chat_execute_agent_plan'))
+  // Join executePlan's background reload before asserting the refreshed metadata.
+  await e.mobile.open('A', 'conv')
 
-  await e.mobile.goalControl?.('A', 'conv', { kind: 'start', objective: 'Ship unified parity' })
-  assert.equal(e.host('A').chats.conv?.goal?.objective, 'Ship unified parity')
-  await e.mobile.goalControl?.('A', 'conv', { kind: 'pause' })
+  assert.equal(e.host('A').chats.conv?.goal?.objective, 'Historical goal')
   assert.equal(e.host('A').chats.conv?.goal?.status, 'paused')
-  await e.mobile.goalControl?.('A', 'conv', { kind: 'resume' })
-  assert.equal(e.host('A').chats.conv?.goal?.status, 'active')
-  await e.mobile.goalControl?.('A', 'conv', { kind: 'cancel' })
-  assert.equal(e.host('A').chats.conv?.goal?.status, 'cancelled')
+  assert.equal(calls.some(c => c.cmd.endsWith('_goal')), false)
 
   const roster = await e.mobile.subagentRoster?.('A', 'conv')
   assert.equal(roster?.agents[0]?.displayName, 'Research Worker')

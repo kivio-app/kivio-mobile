@@ -77,6 +77,24 @@ struct Online {
     model: String,
     effort: Option<String>,
 }
+// Chat Completions is also used by providers whose on/off switch is
+// independent of the effort enum. Match the desktop request adapter.
+fn native_thinking_switch(url: &reqwest::Url, model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    match url.host_str() {
+        Some(
+            "api.deepseek.com" | "api.moonshot.cn" | "api.moonshot.ai" | "api.z.ai"
+            | "open.bigmodel.cn",
+        ) => !name.starts_with("kimi-k3") && !name.starts_with("kimi-k2.7"),
+        Some("hyper.charm.land") => name.starts_with("deepseek-"),
+        _ => false,
+    }
+}
+
 fn online(provider: Provider, decision: bool) -> Result<Online, &'static str> {
     if provider.chatgpt {
         // The subscription transport is always streamed, even for a single decision.
@@ -97,7 +115,9 @@ fn online(provider: Provider, decision: bool) -> Result<Online, &'static str> {
     let mut config = OpenAiChatConfig::new(url.clone());
     config.api_key = Some(provider.key);
     if let Some(level) = provider.effort.filter(|s| !s.is_empty()) {
-        if provider.nested_effort && !official {
+        if level == "none" && native_thinking_switch(&url, &provider.model) {
+            config.options.extra_body = json!({"thinking":{"type":"disabled"}});
+        } else if provider.nested_effort && !official {
             config.options.extra_body = json!({"reasoning":{"effort":level}});
         } else {
             effort = Some(level);

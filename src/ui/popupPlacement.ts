@@ -4,7 +4,7 @@ export type PopupRoom = {
   height: number
   insets?: { left: number; right: number; top: number; bottom: number }
 }
-export type PopupIntent = 'actions' | 'details' | 'picker'
+export type PopupIntent = 'actions' | 'details' | 'picker' | 'above'
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(n, hi))
 
 /** Phone keyboards report either a top edge (Android) or overlap (iOS).
@@ -56,7 +56,10 @@ export function popupPlacement(
   const y = anchor.y + anchor.height * 0.5
   const above = anchor.y - topBound - gap
   const below = bottomBound - anchor.y - anchor.height - gap
-  const flip = below < desiredHeight && above > below
+  // A composer popup stays above the trigger even when a short list
+  // would fit below it. Prefer scrolling in place to covering the editor.
+  const flip = goal === 'above' ? above >= Math.min(96, desiredHeight) || above > below
+    : below < desiredHeight && above > below
   // A keyboard can leave half a list row next to a mid-screen control.
   // In this case let the picker overlap its trigger. Keep the original
   // pivot so that the animation still comes from the tapped control.

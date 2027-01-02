@@ -162,6 +162,7 @@ import { PhonePermissions } from './phonePermissions'
 import { navOnLeft, type PhonePage } from './phoneSelection'
 import { ChatHeader } from './phoneMenus'
 import { NavPill } from './phoneDock'
+import { DockScene } from './dockTransition'
 import { AppPicker, Providers } from './phoneLists'
 import { ModelSettings, RolePicker } from './modelRoleList'
 import { assignmentValue, phoneModels } from './modelRoles'
@@ -472,7 +473,7 @@ export function PhoneEntry({
         show(true)
       }}
     >
-      {local ? (
+      <DockScene visible={local} destination="Home">
         <PhoneScreen
           initialPage={entry?'chat':returnPage??launchPhone(settings.resume, settings.phoneHome)}
           protectForm={protectForm}
@@ -489,9 +490,10 @@ export function PhoneEntry({
             show(false)
           }}
         />
-      ) : (
-        children(remote, direct)
-      )}
+      </DockScene>
+      <DockScene visible={!local} destination={returnPage && isPhoneRoot(returnPage) ? rootTab(returnPage) : 'Home'}>
+        {children(remote, direct)}
+      </DockScene>
     </PhoneContext.Provider>
   )
 }
@@ -2266,9 +2268,7 @@ function PhoneScreen({
           <ReservePaneSwipe.Provider value={pane.reserveSwipe}>
           <Animated.View style={[{ flex: 1, zIndex: anchored ? 26 : 0 }, pane.positions.page]}>
           {/* Keep the bounded list and its reading position across tab changes. */}
-          <View style={{ flex: 1, display: page === 'chat' ? 'flex' : 'none', zIndex: anchored?26:0 }}
-            accessibilityElementsHidden={page !== 'chat'}
-            importantForAccessibility={page === 'chat' ? 'auto' : 'no-hide-descendants'}>
+          <DockScene visible={page === 'chat'} keepMounted raised={!!anchored}>
               {!(cardShown && imeTop!=null && imeTop-insets.top<240) && <ChatHeader
                   onTouch={leaveComposer}
                   title={state.title || draftGroup?.name || t("新对话","New chat")}
@@ -2481,7 +2481,7 @@ function PhoneScreen({
                   </>}
                 </>
               )}
-          </View>
+          </DockScene>
           {page === 'chat' || page === 'memory' || page === 'computers' || page === 'bots' || (page==='terminal' && terminalFocus) ? null : activeTab ? (
             <View style={[row, { paddingRight: 12 }]}>
               <Text

@@ -138,11 +138,16 @@ export function formatElapsed(ms: number) {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-export function useElapsed(since?: number, active = true) {
+export function useElapsedMillis(since?: number, active = true) {
   const enabled = Boolean(active && since && since > 0)
   const focused = useScreenFocused(enabled)
   const now = useSecondClock(enabled && focused)
   if (!enabled || !since) return undefined
   const current = now > 0 ? now : Date.now()
-  return formatElapsed(Math.max(0, current - since))
+  return Math.max(0, current - since)
+}
+
+export function useElapsed(since?: number, active = true) {
+  const ms = useElapsedMillis(since, active)
+  return ms == null ? undefined : formatElapsed(ms)
 }

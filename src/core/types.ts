@@ -318,6 +318,7 @@ export interface Chat {
   agentId?: string
   model?: string
   reasoningEffort?: string
+  replyModelCount?: number
   runtimeLocked?: boolean
   cwd?: string
   warning?: string
@@ -686,11 +687,6 @@ export interface Mobile {
   deleteConversation?(key: string, conversationId: string): Promise<void>
   setPlanMode?(key: string, conversationId: string, mode: 'act' | 'plan'): Promise<void>
   executePlan?(key: string, conversationId: string, messageId?: string): Promise<void>
-  goalControl?(
-    key: string,
-    conversationId: string,
-    action: { kind: 'start' | 'edit'; objective: string } | { kind: 'pause' | 'resume' | 'cancel' },
-  ): Promise<void>
   subagentRoster?(
     key: string,
     conversationId: string,

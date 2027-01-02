@@ -43,29 +43,37 @@ function readable(ink: string, text: string, ...surfaces: string[]) {
 }
 
 // Use the same hue in the compact control and the expanded menu, even on a tinted skin.
-const effortColors: Record<string, readonly [string, string]> = {
-  A: ['#315f85', '#a6cbea'],
-  AD: ['#315f85', '#a6cbea'],
-  MIN: ['#45733b', '#aedc91'],
-  VL: ['#307157', '#9ae1bb'],
-  XL: ['#307157', '#9ae1bb'],
-  L: ['#007764', '#5cdec1'],
-  M: ['#175dc4', '#8dbaff'],
-  H: ['#7040c7', '#c0a2ff'],
-  XH: ['#ad248f', '#f999da'],
-  VH: ['#ad248f', '#f999da'],
-  MAX: ['#995500', '#ffc164'],
-  XM: ['#a4490b', '#ffad79'],
-  '∞': ['#8146a6','#e9bafd'],
-  ULT: ['#c22150', '#ff90ab'],
-  UH: ['#c22150', '#ff90ab'],
+// Same colour channels as the desktop effort surface. Pick legible text
+// independently of the gradients used by the track and the glass lens.
+function palette(index: number, depth: string, base: string, tint: string, glow: string, ink: string, night: string) {
+  return { index, depth, base, tint, glow, ink, night }
+}
+
+const palettes = {
+  neutral: palette(0, '#404452', '#68728a', '#9ca6b6', '#d7dbe4', '#565c6c', '#b3bfd7'),
+  low: palette(1, '#064543', '#008274', '#29d2b3', '#beffef', '#086b60', '#78e0c9'),
+  medium: palette(2, '#102e66', '#1555b4', '#36b6ee', '#ace7ff', '#1b5898', '#80caff'),
+  high: palette(3, '#151548', '#37329b', '#9155df', '#e6bdff', '#3c197f', '#c2a8ff'),
+  xhigh: palette(4, '#431545', '#8d2563', '#ee6598', '#ffc6d2', '#902355', '#ff9fc1'),
+  max: palette(5, '#78261c', '#d45118', '#ff9626', '#ffe090', '#974109', '#ffb86f'),
+  ultra: palette(6, '#0b174c', '#304bc9', '#82bdff', '#edfaff', '#21429a', '#b5d4ff'),
+  persistent: palette(7, '#141344', '#41389a', '#986ce7', '#92edff', '#412281', '#c5b6ff'),
+}
+const aliases: Record<string, keyof typeof palettes> = {
+  on: 'high', min: 'low', minimal: 'low', xlow: 'low', verylow: 'low', med: 'medium',
+  veryhigh: 'xhigh', extrahigh: 'xhigh', maximum: 'max', xmax: 'max', ultrahigh: 'ultra',
+}
+export function effortPaint(level?: string) {
+  const key = level?.toLowerCase().replace(/[-_ ]/g, '') ?? ''
+  const name = Object.hasOwn(aliases, key) ? aliases[key] : key
+  return Object.hasOwn(palettes, name) ? palettes[name as keyof typeof palettes] : palettes.neutral
 }
 
 export function effortInk(value: string, c: typeof light, dark: boolean) {
   const code = compactEffort(value)
   const neutral = code === 'D' || code === 'OFF'
-  const pair = Object.prototype.hasOwnProperty.call(effortColors, code) ? effortColors[code] : undefined
-  const ink = pair?.[dark ? 1 : 0] ?? (neutral ? c.muted : c.accent)
+  const paint = effortPaint(value)
+  const ink = neutral ? c.muted : dark ? paint.night : paint.ink
   return readable(ink, c.text, c.bg, c.surface, c.elevated, c.soft, c.hover)
 }
 

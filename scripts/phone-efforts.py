@@ -3,7 +3,7 @@ import json
 import pathlib
 import urllib.request
 
-REVISION = "de7866fc55e1dba6e4508eea2bc57a96d52efcce"
+REVISION = "36e13c7e24e0a1b4be266c2d90b533abf969d2e4"
 URL = f"https://raw.githubusercontent.com/kivio-app/kivio-models/{REVISION}/v1/modelDatabase.json"
 OUTPUT = pathlib.Path(__file__).resolve().parents[1] / "modules/kivio-agent/android/src/main/resources/kivio-efforts.json"
 
@@ -12,7 +12,12 @@ def extract(data):
     assert data["_meta"]["schemaVersion"] == 1
     groups = {}
     for model, entry in sorted(data.items()):
-        efforts = entry.get("reasoningEfforts")
+        # Off is an independent capability, not an additional reasoning level.
+        # The local OpenAI-compatible adapter encodes it as none. The Link
+        # protocol uses off and is resolved by the connected desktop instead.
+        efforts = list(entry.get("reasoningEfforts") or [])
+        if entry.get("thinkingOff") is True:
+            efforts.insert(0, "none")
         if not efforts or entry.get("capabilities", {}).get("reasoning") is False:
             continue
         assert all(isinstance(level, str) and level.isascii() and level.isalnum() for level in efforts)

@@ -6,6 +6,7 @@ import {
   dockOrderFor,
   compactEffort,
   effortPicker,
+  effortStops,
   slideIndex,
   above,
   dockLabel,
@@ -87,4 +88,28 @@ test('thumb follows each pixel, clamps beyond the ends and retains an explicit r
     [40, 27, 26, 25, 24, 23, 0, -40, -140].map((y) => pillDisplacement(y, 54, 3)),
     [0, 0, -1, -2, -3, -4, -27, -67, -162],
   )
+})
+
+test('switch-only controls resume the provider default without inventing a wire level', () => {
+  const sent: string[] = []
+  const picker = (selected: string) => effortStops(effortPicker({ values: ['none'], selected }, v => sent.push(v)).rows)
+  const on = picker('')
+  assert.deepEqual(on.map(s => s.key), ['none', 'on'])
+  assert.equal(on[1].checked, true)
+  on[0].run()
+  picker('none')[1].run()
+  assert.deepEqual(sent, ['none', ''])
+})
+
+test('a declared default anchors the lens without writing or suppressing a later explicit selection', () => {
+  const sent: string[] = []
+  const { rows } = effortPicker({ values: ['off', 'high'], selected: 'obsolete', default: 'high' }, v => sent.push(v))
+  const [off, high] = effortStops(rows)
+  assert.equal('suggested' in high && high.suggested, true)
+  assert.equal(high.checked, false)
+  assert.deepEqual(sent, [])
+  high.run()
+  off.run()
+  rows.at(-1)?.run()
+  assert.deepEqual(sent, ['high', 'off', ''])
 })

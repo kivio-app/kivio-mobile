@@ -913,3 +913,18 @@ async fn background_planning_is_scoped_to_one_observation() {
     }
     stub.join().unwrap();
 }
+
+#[test]
+fn thinking_off_matches_the_protocol_of_the_selected_endpoint() {
+    for (host, model, expected) in [
+        ("api.deepseek.com", "deepseek-v4-flash", true),
+        ("api.moonshot.ai", "kimi-k2.6", true),
+        ("api.moonshot.ai", "kimi-k3", false),
+        ("api.z.ai", "glm-5.1", true),
+        ("api.openai.com", "gpt-5.6", false),
+        ("api.deepseek.com.example.org", "deepseek-v4-flash", false),
+    ] {
+        let url = reqwest::Url::parse(&format!("https://{host}/v1/chat/completions")).unwrap();
+        assert_eq!(super::native_thinking_switch(&url, model), expected);
+    }
+}

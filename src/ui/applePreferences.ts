@@ -42,7 +42,7 @@ export function extractEfforts(raw?: string) {
 export function appleEfforts(profile: AppleProfile): EffortSpec {
   const empty = { values: [] }
   if (profile.enabled !== 'yes' || !profile.model) return empty
-  const model = profile.model.toLowerCase(),
+  const model = profile.model.trim().toLowerCase(),
     base = model.replace(/-\d{4}-\d{2}-\d{2}$/, '')
   const host = profile.base?.split('/')[2]?.toLowerCase()
   if (profile.levels) {
@@ -54,13 +54,9 @@ export function appleEfforts(profile: AppleProfile): EffortSpec {
   }
   if (host === 'api.openai.com' && ['gpt-5.2-pro', 'gpt-5.4-pro', 'gpt-5.5-pro'].includes(base))
     return { values: ['medium', 'high', 'xhigh'] }
-  if (
-    host === 'api.deepseek.com' &&
-    ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4-pro'].includes(base)
-  )
-    return { values: ['none', 'low', 'high', 'max'] }
-  const group =
-    catalog.groups.find((g) => g.models.includes(model)) ?? catalog.groups.find((g) => g.models.includes(base))
+  const bare = model.split('/').pop()!
+  const ids = [model, base, bare, bare.replace(/-\d{4}-\d{2}-\d{2}$/, '')]
+  const group = ids.map(id => catalog.groups.find(g => g.models.includes(id))).find(Boolean)
   if (group) return { ...decode(group)!, nested: host === 'openrouter.ai' || decode(group)?.nested }
   if (['o1', 'o3', 'o3-mini', 'o4-mini'].includes(base)) return { values: ['low', 'medium', 'high'] }
   return empty

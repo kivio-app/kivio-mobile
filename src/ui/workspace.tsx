@@ -89,7 +89,9 @@ import {
   useFlow,
   useLoad,
 } from './flow'
-import { replaceLiveDraft, useDraft } from './draft'
+import { composerScopeKey, replaceLiveDraft, useDraft } from './draft'
+import { PersistentHint, persistentAction, persistentHelp, usePersistentDraft } from './persistent'
+import { linkEffort, linkMessage } from './persistentMode'
 import { shortcutScope, intentDrafts, appendShortcutText, draftLifetime, draftAfterFailure, draftReviewSlot, type DraftReview } from './intentDrafts'
 import { shouldUpdateViewportState } from './keyboardMath'
 import {
@@ -1057,7 +1059,11 @@ export function NewConversation({
   const effort = userAgent ? pickedEffort : resolvedDefault.effort || ''
   const staleModel = (!!choice && !model) || (!userAgent && !!resolvedDefault.needsProvider)
   const { text, edit, flush, canFill } = useDraft(h, id)
+  const mode = usePersistentDraft(
+    composerScopeKey(h.key, h.environmentId, id), { agentId: agent?.id }, available, text, edit,
+  )
 
+  const effortState = linkEffort(effort, mode.picker)
   const latest = h.deliveries
     .slice()
     .reverse()
@@ -1290,6 +1296,12 @@ export function NewConversation({
       check()
       const currentText = await flush()
       check()
+      const { content, issue } = linkMessage({ agentId: agent.id }, currentText, mode.selected)
+      if (issue) {
+        if (issue === 'alias') mode.expandAlias()
+        else fail(persistentHelp(issue, t))
+        return
+      }
       const sentUploads = uploadsRef.current.slice()
       const conversationId = await mobile.create(h.key, {
         projectId,
@@ -1317,12 +1329,13 @@ export function NewConversation({
         }
       }
       check()
+      mode.onSent()
       setUploads([])
       const msgId = createClientMessageId()
       const outboxKey = localOutboxScope(h.key, h.environmentId, conversationId)
       beginLocalSend(outboxKey, {
         messageId: msgId,
-        text: currentText,
+        text: content,
         uploads: sentUploads,
         createdAt: Date.now(),
       })
@@ -1334,14 +1347,14 @@ export function NewConversation({
       if (flow.isVisible()) flow.replace({ name: 'chat', hostId: h.key, conversationId })
       let failure: ReturnType<typeof draftAfterFailure> | undefined
       void mobile
-        .send(h.key, conversationId, currentText, sentUploads, undefined, undefined, msgId)
+        .send(h.key, conversationId, content, sentUploads, undefined, undefined, msgId)
         .catch((err) => {
           const code = errorCode(err) || (err instanceof Error ? err.message : '')
           if (code === 'UNKNOWN') return
           const snap = routesOf(mobile.snapshot()).find((x) => x.key === h.key)
           failure = snap ? draftAfterFailure(snap, target) : 'changed'
           if (failure === 'restore' && snap) {
-            if (currentText && !snap.drafts[conversationId]) replaceLiveDraft(snap, conversationId, currentText, false)
+            if (content && !snap.drafts[conversationId]) replaceLiveDraft(snap, conversationId, content, false)
             if (sentUploads.length) {
               void mobile.draftUploads(h.key, conversationId, sentUploads, null).catch(() => {})
             }
@@ -1458,12 +1471,13 @@ export function NewConversation({
         onBack={flow.back}
         onTitle={switchProject}
         model={modelPillLabel}
-        effort={effort}
+        effort={effortState.display}
         alert={hasRunIssue}
         target={runtimeTarget}
         pick={busy || recording ? undefined : openRuntime}
         quick={h.status !== 'online' ? <HostAction host={h} compact /> : undefined}
         more={[
+          available && !busy && !recording && persistentAction(mode.picker, t),
           {
             icon: Folder,
             label: t('切换项目或集', 'Switch project or set'),
@@ -1613,6 +1627,7 @@ export function NewConversation({
               {t('正在准备附件…', 'Preparing attachments…')}
             </Txt>
           )}
+          <PersistentHint picker={mode.picker} disabled={busy || recording} />
           <ComputerEditorRow reserve={dock.reserve}>
             <NewConversationInputCapsule
             header={
@@ -1685,13 +1700,13 @@ export function NewConversation({
       {!!runtime && (
         <RuntimePickerSheet
           host={h}
+          effort={effortState}
           conversationId={id}
           projectId={projectId}
           currentAgentId={agent?.id}
           currentAgentName={agent?.name}
           currentModel={model?.id}
           currentProviderId={model?.providerId}
-          currentReasoning={effort}
           {...runtime}
           close={closeRuntime}
           onDraft={(next, picked, level) => {

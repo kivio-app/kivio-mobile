@@ -90,7 +90,7 @@ export function AnchorPopup({
   const didOpen = useRef(false)
   const next = useRef<(() => void) | undefined>(undefined)
   const keyboard = usePopupKeyboard()
-  const frame = intent === 'picker' ? pickerRoom(room, keyboard) : room
+  const frame = intent === 'picker' || intent === 'above' ? pickerRoom(room, keyboard) : room
   const catalog = intent === 'picker' && estimatedHeight > 175
   // A shallow phone window gets its own opaque surface. Keep the field and
   // the results mounted while the IME resizes it, even if one row remains.
